@@ -134,3 +134,59 @@ def synthesized_columns(raw_df: pd.DataFrame) -> list:
     if not ({"temp", "temperature", "ambient_temp_c", "ambient_temp"} & cols):
         out.append("环境温度（季节模型）")
     return out
+
+
+def validate_load_dataset(df: pd.DataFrame, *, expected_step_min: int = 15) -> dict:
+    """数据集质量体检报告（供公开真数据 NREL ComStock / 园区 CSV 导入前门禁）。"""
+    if df.empty or "timestamp" not in df.columns or "load_kw" not in df.columns:
+        return {
+            "ok": False,
+            "rows": int(len(df)),
+            "issues": ["缺少必需列 timestamp 或 load_kw，或数据集为空"],
+        }
+    ts = pd.to_datetime(df["timestamp"], errors="coerce")
+    load = pd.to_numeric(df["load_kw"], errors="coerce")
+    invalid_ts = int(ts.isna().sum())
+    dup_ts = int(ts.dropna().duplicated().sum())
+    missing_load = int(load.isna().sum())
+    negative_load = int((load < 0).sum())
+    zero_load = int((load == 0).sum())
+
+    ts_sorted = ts.dropna().sort_values().drop_duplicates()
+    diffs = ts_sorted.diff().dropna().dt.total_seconds() / 60.0
+    median_step = float(diffs.median()) if len(diffs) else 0.0
+    irregular_steps = int((np.abs(diffs - expected_step_min) > 1e-6).sum()) if len(diffs) else 0
+
+    valid_load = load.dropna()
+    spike_ratio = 0.0
+    if len(valid_load) > 10:
+        mu = float(valid_load.mean())
+        sd = float(valid_load.std(ddof=0))
+        if sd > 1e-9:
+            spike_ratio = float((np.abs(valid_load - mu) > 3.0 * sd).mean())
+
+    issues = []
+    if invalid_ts > 0:
+        issues.append(f"存在 {invalid_ts} 个非法时间戳")
+    if dup_ts > 0:
+        issues.append(f"存在 {dup_ts} 个重复时间戳")
+    if missing_load > 0:
+        issues.append(f"存在 {missing_load} 个缺失负荷值")
+    if negative_load > 0:
+        issues.append(f"存在 {negative_load} 个负负荷值")
+    if median_step > 0 and abs(median_step - expected_step_min) > 1e-3:
+        issues.append(f"中位采样步长为 {median_step:.1f} min，预期 {expected_step_min} min")
+
+    return {
+        "ok": len(issues) == 0,
+        "rows": int(len(df)),
+        "invalid_timestamps": invalid_ts,
+        "duplicate_timestamps": dup_ts,
+        "missing_load_ratio": round(missing_load / max(1, len(df)), 4),
+        "negative_load_rows": negative_load,
+        "zero_load_rows": zero_load,
+        "median_step_min": round(median_step, 2),
+        "irregular_step_count": irregular_steps,
+        "spike_3sigma_ratio": round(spike_ratio, 4),
+        "issues": issues,
+    }
