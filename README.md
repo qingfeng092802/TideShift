@@ -7,7 +7,7 @@
 把电池热损耗、温升约束与寿命衰减折算进 MILP 优化目标 —— 输出的不是好看的曲线，而是能落地的调度策略。
 
 ![Python](https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white)
-![Version](https://img.shields.io/badge/version-1.3.0-orange)
+![Version](https://img.shields.io/badge/version-2.0.0-orange)
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![Tests](https://github.com/qingfeng092802/TideShift/actions/workflows/ci.yml/badge.svg)
 ![Data](https://img.shields.io/badge/bundled%20data-synthetic%20demo-lightgrey)
@@ -43,8 +43,8 @@
 >
 > ⚠️ **只有这段录屏还是旧的**：录于 2026-09-19，早于电价改版（`e0bcae8`，09-20）与图标布局改版（1.2.0~1.2.2）。
 > 图里的侧栏版本号 `v2.4.4-fix30`（仓库从未发布过该版本，现由 `/api/bootstrap` 动态渲染、单一来源 `src/__init__.py`）、
-> 最高温 **48.3 ℃**、年化 **46.1 万元/年**、emoji 导航均已作废。**下面 5 张静态截图已于 2026-12-22 用
-> `tools/capture_screenshots.py` 重录**（v1.3.0、331 号文电价、精确分段积分口径、默认调度日 07-15）。
+> 最高温 **48.3 ℃**、年化 **46.1 万元/年**、emoji 导航均已作废。**下面 5 张静态截图与 GIF 已于 2026-12-22 用
+> `tools/capture_screenshots.py` + `tools/capture_demo_gif.py` 重录**（v2.0.0、331 号文电价、精确分段积分口径、默认调度日 07-15）。
 > GIF 重录待办：帧采集还没脚本化，静态图那条链路已经是一条命令的事。
 
 > **项目定位**：一个面向交流与教学的**参考实现 / 演示系统**（reference implementation），不是可直接投产的调度产品。
@@ -173,7 +173,7 @@
 </details>
 
 > 以上截图为真实界面：由 `tools/capture_screenshots.py` 驱动无头 Edge 完成**真实登录 + 真实 MILP 求解**后采集
-> （非设计稿、非摆拍），2026-12-22 重录，版本 `v1.3.0`。总览页含阶段 2 的「基本电费（需量/容量电价）」卡。
+> （非设计稿、非摆拍），2026-12-22 重录，版本 `v2.0.0`（已修复图表 X 轴右缘“时间(h)”裁切并同步重录演示 GIF）。总览页含阶段 2 的「基本电费（需量/容量电价）」卡。
 > 截图里的调度日是看板默认的 **2024-07-15**，所以净收益 1,336.51 / 最高温 44.7 ℃ / 年化 48.8 万元与主表（07-30）
 > 不同 —— 两组数的差异与成因统一见[量化成果](#量化成果)的**调度日口径**段。
 
@@ -1029,7 +1029,7 @@ MILP 要的是一条**可线性化的温度递推**，精度需求只到集总�
 **数据**
 
 - **内置 `data/` 只有电价有出处**：时段划分与四档比例按粤发改价格〔2021〕331 号实现（逐条对应关系见 [`data/README.md`](data/README.md)），但 **0.65 元/kWh 是示例平段基准价，不是任何一户的实际到户价**；`load_kw` 与 `ambient_temp_c` 是合成序列，不能用于结算或容量规划；
-- **演示 GIF 已作废、静态截图已重录**：5 张界面截图于 2026-12-22 用 `tools/capture_screenshots.py`（CDP 驱动无头浏览器，真实登录 + 真实求解，零新增依赖）重录为 v1.3.0 口径；`tideshift-demo.gif` 仍是 2026-09-19 所录，图内的假版本号 `v2.4.4-fix30`、最高温 48.3 ℃、年化 46.1 万元/年与 emoji 导航均已作废。GIF 重录待办 —— 差的是**帧采集与拼帧**那一段，静态图链路已经是一条命令；
+- **静态截图与演示 GIF 已全量脚本化重录**：5 张界面截图与 `tideshift-demo.gif` 已于 2026-12-22 由 `tools/capture_screenshots.py` 和 `tools/capture_demo_gif.py`（CDP 驱动无头 Edge + Pillow，真实登录 + 真实求解）重录为 `v2.0.0` 口径；
 
 **工程**
 

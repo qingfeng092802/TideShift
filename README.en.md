@@ -6,7 +6,7 @@
 Battery heat generation, temperature-rise limits and cycle-life degradation are priced into the MILP objective. What comes out is not a pretty curve — it is a dispatch plan a real battery can survive.
 
 ![Python](https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white)
-![Version](https://img.shields.io/badge/version-1.3.0-orange)
+![Version](https://img.shields.io/badge/version-2.0.0-orange)
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![Tests](https://github.com/qingfeng092802/TideShift/actions/workflows/ci.yml/badge.svg)
 ![Data](https://img.shields.io/badge/bundled%20data-synthetic%20demo-lightgrey)
@@ -114,7 +114,7 @@ Clicking "开始求解" ("Start solving") runs the full chain — load forecast 
 ![Welcome](docs/screenshots/01-welcome.png)
 
 </details>
-> Screenshots are of the real UI: `tools/capture_screenshots.py` drives a headless Edge/Chromium browser through an **actual login and an actual MILP solve** (no mockups, no staging), re-recorded 2026-12-22 on `v1.3.0`. The overview now includes the phase-2 "basic charge (capacity / maximum-demand tariff)" card. The dispatch day shown is the dashboard default **2024-07-15**, so net revenue 1,336.51 / peak temperature 44.7 ℃ / annualised 488k CNY differ from the 2024-07-30 headline table — see the **dispatch-day caliber** note under [Measured results](#measured-results).
+> Screenshots are of the real UI: `tools/capture_screenshots.py` drives a headless Edge/Chromium browser through an **actual login and an actual MILP solve** (no mockups, no staging), re-recorded 2026-12-22 on `v2.0.0` (with X-axis label padding fixed and `tideshift-demo.gif` rebuilt). The overview now includes the phase-2 "basic charge (capacity / maximum-demand tariff)" card. The dispatch day shown is the dashboard default **2024-07-15**, so net revenue 1,336.51 / peak temperature 44.7 ℃ / annualised 488k CNY differ from the 2024-07-30 headline table — see the **dispatch-day caliber** note under [Measured results](#measured-results).
 
 ## Core features
 
@@ -714,7 +714,7 @@ To scale out, externalise those three to Redis / a shared cache first. The curre
 
 **Data**
 - **Only the tariff has a documentary source**: the windows and the peak:flat:valley ratios implement 粤发改价格〔2021〕No. 331 (clause-by-clause mapping in [`data/README.md`](data/README.md)), but 0.65 CNY/kWh is an illustrative flat-rate base, and `load_kw` / `ambient_temp_c` are synthetic - none of it is usable for settlement or capacity planning;
-- **The demo GIF is stale; the static screenshots were re-recorded**: the five UI screenshots were captured on 2026-12-22 with `tools/capture_screenshots.py` (CDP-driven headless Edge/Chromium, real login + real solve, zero new dependencies) and now read `v1.3.0`. `tideshift-demo.gif` is still from 2026-09-19 — its fake sidebar version `v2.4.4-fix30`, 48.3 ℃ peak temperature, 461k CNY/year annualisation and emoji navigation are all superseded. Re-recording the GIF is open: what is missing is **frame capture and assembly**, which is not scripted yet;
+- **Static screenshots and demo GIF are both scripted and current**: the five UI screenshots and `tideshift-demo.gif` were regenerated on 2026-12-22 with `tools/capture_screenshots.py` and `tools/capture_demo_gif.py` (CDP headless Edge + Pillow, real login + real solve) at `v2.0.0`;
 
 **Engineering**
 - **Single-machine / intranet positioning**: public deployment means supplying your own reverse proxy, HTTPS, and password plus directory-permission hardening (the reason being that sessions, rate-limit counters and solve progress are all in-process state, so horizontal scaling requires externalising them first — see the last question of [Technology Choices](#technology-choices)).

@@ -197,7 +197,7 @@ function chartPowerSoc(el, d) {
   const hours = d.series.hours;
   mountChart(el, {
     ...chartOption(),
-    grid: [{ left: 56, right: 22, top: 40, height: "38%" }, { left: 56, right: 22, top: "60%", height: "30%" }],
+    grid: [{ left: 56, right: 52, top: 40, height: "38%" }, { left: 56, right: 52, top: "60%", height: "30%" }],
     legend: { top: 0, textStyle: { color: p.text, fontSize: 10.5 } },
     xAxis: [
       axis({ type: "category", data: hours, gridIndex: 0, axisLabel: { ...AX_TEXT(), interval: 11 } }),
@@ -231,7 +231,7 @@ function chartTemp(el, d, scope) {
   const pick = (arr) => arr.filter((_, i) => mask[i]);
   mountChart(el, {
     ...chartOption(),
-    grid: { left: 50, right: 20, top: 40, bottom: 30 },
+    grid: { left: 50, right: 52, top: 40, bottom: 30 },
     legend: { top: 0, textStyle: { color: p.text, fontSize: 10.5 } },
     xAxis: axis({ type: "category", data: hours, min: "dataMin", max: "dataMax",
       axisLabel: { ...AX_TEXT(), interval: 11 }, name: "时间(h)", nameTextStyle: { color: p.title, fontSize: 9.5 } }),
@@ -275,7 +275,7 @@ function chartLoad(el, d, withPhysZone = false, seriesKey = "eng") {
   }
   mountChart(el, {
     ...chartOption(),
-    grid: { left: 52, right: 18, top: 38, bottom: 30 },
+    grid: { left: 52, right: 52, top: 38, bottom: 30 },
     legend: { top: 0, textStyle: { color: p.text, fontSize: 10.5 } },
     xAxis: axis({ type: "category", data: s.hours, axisLabel: { ...AX_TEXT(), interval: 11 }, name: "时间(h)", nameTextStyle: { color: p.title, fontSize: 9.5 } }),
     yAxis: axis({ type: "value", name: "负荷(kW)", nameTextStyle: { color: p.title, fontSize: 9.5 } }),
@@ -347,7 +347,7 @@ function chartProfile(el, prof) {
   const p = chartPalette();
   mountChart(el, {
     ...chartOption(),
-    grid: { left: 52, right: 16, top: 38, bottom: 28 },
+    grid: { left: 52, right: 52, top: 38, bottom: 28 },
     legend: { top: 0, textStyle: { color: p.text, fontSize: 10.5 } },
     xAxis: axis({ type: "category", data: prof.hours, axisLabel: { ...AX_TEXT(), interval: 11 }, name: "时间(h)", nameTextStyle: { color: p.title, fontSize: 9.5 } }),
     yAxis: axis({ type: "value", name: "负荷(kW)", nameTextStyle: { color: p.title, fontSize: 9.5 } }),

@@ -1,0 +1,237 @@
+# -*- coding: utf-8 -*-
+"""SQLite WAL 时序存储与链式哈希防篡改审计日志（零外部依赖）。
+
+用于逐步替代全量 CSV 驻留内存与无序日志：
+- meter_series：按 (site_id, ts) 主键增量写入与 O(log N) 区间查询；
+- dispatch_runs：留存每次调度的口径版本、参数与报表 JSON；
+- mpc_shadow_log：留存滚动 MPC 每拍规划/实发/状态快照；
+- audit_log：链式 SHA-256 哈希，篡改任一行即可被 verify_audit_chain() 检出。
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sqlite3
+import threading
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Sequence
+
+import pandas as pd
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS meter_series (
+    site_id TEXT NOT NULL,
+    ts TEXT NOT NULL,
+    load_kw REAL NOT NULL,
+    price_yuan_per_kwh REAL NOT NULL,
+    ambient_temp_c REAL NOT NULL,
+    source TEXT DEFAULT 'csv',
+    PRIMARY KEY (site_id, ts)
+);
+CREATE TABLE IF NOT EXISTS dispatch_runs (
+    run_id TEXT PRIMARY KEY,
+    site_id TEXT NOT NULL,
+    date TEXT NOT NULL,
+    caliber_version INTEGER NOT NULL,
+    params_json TEXT NOT NULL,
+    report_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS mpc_shadow_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    ts TEXT NOT NULL,
+    planned_kw REAL NOT NULL,
+    executed_kw REAL NOT NULL,
+    soc REAL NOT NULL,
+    temp_c REAL NOT NULL,
+    grid_kw REAL NOT NULL,
+    fallback_used INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_mpc_run_ts ON mpc_shadow_log (run_id, ts);
+CREATE TABLE IF NOT EXISTS audit_log (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    action TEXT NOT NULL,
+    payload_hash TEXT NOT NULL,
+    prev_hash TEXT NOT NULL,
+    entry_hash TEXT NOT NULL,
+    detail_json TEXT NOT NULL
+);
+"""
+
+
+class TSStore:
+    """线程安全的本地 SQLite WAL 时序与审计仓库。"""
+
+    def __init__(self, db_path: str) -> None:
+        self.db_path = db_path
+        parent = os.path.dirname(os.path.abspath(db_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        self._lock = threading.Lock()
+        self._conn = sqlite3.connect(db_path, check_same_thread=False, timeout=30.0)
+        self._conn.execute("PRAGMA journal_mode=WAL;")
+        self._conn.execute("PRAGMA synchronous=NORMAL;")
+        self._conn.executescript(_SCHEMA)
+        self._conn.commit()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def upsert_meter_df(self, site_id: str, df: pd.DataFrame, *, source: str = "csv") -> int:
+        required = {"timestamp", "load_kw", "price_yuan_per_kwh", "ambient_temp_c"}
+        if not required.issubset(df.columns):
+            raise ValueError(f"缺少必需列：{sorted(required - set(df.columns))}")
+        rows = [
+            (
+                site_id,
+                pd.Timestamp(t).isoformat(),
+                float(lk),
+                float(pr),
+                float(at),
+                source,
+            )
+            for t, lk, pr, at in zip(
+                df["timestamp"],
+                df["load_kw"],
+                df["price_yuan_per_kwh"],
+                df["ambient_temp_c"],
+                strict=False,
+            )
+        ]
+        with self._lock:
+            self._conn.executemany(
+                """
+                INSERT INTO meter_series (site_id, ts, load_kw, price_yuan_per_kwh, ambient_temp_c, source)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(site_id, ts) DO UPDATE SET
+                    load_kw=excluded.load_kw,
+                    price_yuan_per_kwh=excluded.price_yuan_per_kwh,
+                    ambient_temp_c=excluded.ambient_temp_c,
+                    source=excluded.source
+                """,
+                rows,
+            )
+            self._conn.commit()
+        return len(rows)
+
+    def query_meter_df(
+        self,
+        site_id: str,
+        start_ts: Optional[str] = None,
+        end_ts: Optional[str] = None,
+    ) -> pd.DataFrame:
+        sql = "SELECT ts, load_kw, price_yuan_per_kwh, ambient_temp_c FROM meter_series WHERE site_id=?"
+        params: List[Any] = [site_id]
+        if start_ts is not None:
+            sql += " AND ts >= ?"
+            params.append(pd.Timestamp(start_ts).isoformat())
+        if end_ts is not None:
+            sql += " AND ts <= ?"
+            params.append(pd.Timestamp(end_ts).isoformat())
+        sql += " ORDER BY ts ASC"
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+        if not rows:
+            return pd.DataFrame(columns=["timestamp", "load_kw", "price_yuan_per_kwh", "ambient_temp_c"])
+        out = pd.DataFrame(rows, columns=["timestamp", "load_kw", "price_yuan_per_kwh", "ambient_temp_c"])
+        out["timestamp"] = pd.to_datetime(out["timestamp"])
+        return out
+
+    def record_dispatch_run(
+        self,
+        *,
+        run_id: str,
+        site_id: str,
+        date: str,
+        caliber_version: int,
+        params: Dict[str, Any],
+        report: Dict[str, Any],
+    ) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO dispatch_runs
+                    (run_id, site_id, date, caliber_version, params_json, report_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    site_id,
+                    date,
+                    int(caliber_version),
+                    json.dumps(params, ensure_ascii=False, sort_keys=True),
+                    json.dumps(report, ensure_ascii=False, sort_keys=True),
+                    now,
+                ),
+            )
+            self._conn.commit()
+
+    def append_shadow_rows(self, run_id: str, records: Sequence[Dict[str, Any]]) -> int:
+        rows = [
+            (
+                run_id,
+                str(r["timestamp"]),
+                float(r["planned_p_kw"]),
+                float(r["executed_p_kw"]),
+                float(r.get("soc_after", r.get("soc", 0.0))),
+                float(r.get("temp_after_c", r.get("temp_c", 0.0))),
+                float(r.get("actual_grid_kw", r.get("grid_kw", 0.0))),
+                1 if r.get("fallback_used") else 0,
+            )
+            for r in records
+        ]
+        with self._lock:
+            self._conn.executemany(
+                """
+                INSERT INTO mpc_shadow_log
+                    (run_id, ts, planned_kw, executed_kw, soc, temp_c, grid_kw, fallback_used)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                rows,
+            )
+            self._conn.commit()
+        return len(rows)
+
+    def append_audit(self, actor: str, action: str, detail: Dict[str, Any]) -> str:
+        ts = datetime.now(timezone.utc).isoformat()
+        detail_json = json.dumps(detail, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        payload_hash = hashlib.sha256(detail_json.encode("utf-8")).hexdigest()
+        with self._lock:
+            row = self._conn.execute("SELECT entry_hash FROM audit_log ORDER BY seq DESC LIMIT 1").fetchone()
+            prev_hash = str(row[0]) if row else "0" * 64
+            body = f"{prev_hash}|{ts}|{actor}|{action}|{payload_hash}"
+            entry_hash = hashlib.sha256(body.encode("utf-8")).hexdigest()
+            self._conn.execute(
+                """
+                INSERT INTO audit_log (ts, actor, action, payload_hash, prev_hash, entry_hash, detail_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (ts, actor, action, payload_hash, prev_hash, entry_hash, detail_json),
+            )
+            self._conn.commit()
+        return entry_hash
+
+    def verify_audit_chain(self) -> tuple[bool, int]:
+        """校验整条链式审计哈希，返回 (是否完整, 记录条数)。"""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT ts, actor, action, payload_hash, prev_hash, entry_hash, detail_json "
+                "FROM audit_log ORDER BY seq ASC"
+            ).fetchall()
+        expected_prev = "0" * 64
+        for ts, actor, action, payload_hash, prev_hash, entry_hash, detail_json in rows:
+            if prev_hash != expected_prev:
+                return False, len(rows)
+            if hashlib.sha256(detail_json.encode("utf-8")).hexdigest() != payload_hash:
+                return False, len(rows)
+            body = f"{prev_hash}|{ts}|{actor}|{action}|{payload_hash}"
+            if hashlib.sha256(body.encode("utf-8")).hexdigest() != entry_hash:
+                return False, len(rows)
+            expected_prev = entry_hash
+        return True, len(rows)

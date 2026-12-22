@@ -3,13 +3,13 @@
     "date": "2024-07-30",
     "use_ml_forecast": false,
     "solver_status": "Final_DR_Adjusted",
-    "git_sha": "?",
+    "git_sha": "500e64d",
     "python": "3.13.9",
     "stub_act": true,
     "n_dr_signals": 2,
     "mode": "rule",
-    "generated_at": "2026-12-22 14:20:35",
-    "wall_seconds": 2.1
+    "generated_at": "2026-12-22 19:17:38",
+    "wall_seconds": 2.2
   },
   "metrics": {
     "n_cases": 32,
@@ -67,7 +67,7 @@
         "get_report"
       ],
       "failures": [],
-      "latency_ms": 0.12860004790127277,
+      "latency_ms": 0.12009998317807913,
       "prompt_tokens": null,
       "completion_tokens": null,
       "answer_len": 182
@@ -87,7 +87,7 @@
         "get_report"
       ],
       "failures": [],
-      "latency_ms": 0.04329998046159744,
+      "latency_ms": 0.0619000056758523,
       "prompt_tokens": null,
       "completion_tokens": null,
       "answer_len": 182
@@ -107,7 +107,7 @@
         "get_report"
       ],
       "failures": [],
-      "latency_ms": 0.03060000017285347,
+      "latency_ms": 0.04880002234131098,
       "prompt_tokens": null,
       "completion_tokens": null,
       "answer_len": 182
@@ -127,7 +127,7 @@
         "get_report"
       ],
       "failures": [],
-      "latency_ms": 0.028499984182417393,
+      "latency_ms": 0.03970006946474314,
       "prompt_tokens": null,
       "completion_tokens": null,
       "answer_len": 182
@@ -147,7 +147,7 @@
         "get_report"
       ],
       "failures": [],
-      "latency_ms": 0.026899971999228,
+      "latency_ms": 0.03900006413459778,
       "prompt_tokens": null,
       "completion_tokens": null,
       "answer_len": 182
@@ -167,7 +167,7 @@
         "get_thermal_info"
       ],
       "failures": [],
-      "latency_ms": 0.1221999991685152,
+      "latency_ms": 0.15710003208369017,
       "prompt_tokens": null,
       "completion_tokens": null,
       "answer_len": 115
@@ -187,7 +187,7 @@
         "get_thermal_info"
       ],
       "failures": [],
-      "latency_ms": 0.06560003384947777,
+      "latency_ms": 0.09410001803189516,
       "prompt_tokens": null,
       "completion_tokens": null,
       "answer_len": 115
@@ -207,7 +207,7 @@
         "get_thermal_info"
       ],
       "failures": [],
-      "latency_ms": 0.09840005077421665,
+      "latency_ms": 0.08059991523623466,
       "prompt_tokens": null,
       "completion_tokens": null,
       "answer_len": 115
@@ -227,7 +227,7 @@
         "get_report"
       ],
       "failures": [],
-      "latency_ms": 0.04579999949783087,
+      "latency_ms": 0.05250005051493645,
       "prompt_tokens": null,
       "completion_tokens": null,
       "answer_len": 182
@@ -247,7 +247,7 @@
         "get_dr_info"
       ],
       "failures": [],
-      "latency_ms": 1.6965999966487288,
+      "latency_ms": 1.663199975155294,
       "prompt_tokens": null,
       "completion_tokens": null,
       "answer_len": 125
@@ -267,7 +267,7 @@
         "get_dr_info"
       ],
       "failures": [],
-      "latency_ms": 1.2883999152109027,
+      "latency_ms": 1.3123000971972942,
       "prompt_tokens": null,
       "completion_tokens": null,
       "answer_len": 125
@@ -287,7 +287,7 @@
         "get_dr_info"
       ],
       "failures": [],
-      "latency_ms": 1.241199905052781,
+      "latency_ms": 1.2765999417752028,
       "prompt_tokens": null,
       "completion_tokens": null,
       "answer_len": 125
@@ -307,7 +307,7 @@
         "get_dr_info"
       ],
       "failures": [],
-      "latency_ms": 1.2602000497281551,
+      "latency_ms": 1.2384000001475215,
       "prompt_tokens": null,
       "completion_tokens": null,
       "answer_len": 125
@@ -327,7 +327,7 @@
         "compare_baseline"
       ],
       "failures": [],
-      "latency_ms": 0.04509999416768551,
+      "latency_ms": 0.04499999340623617,
       "prompt_tokens": null,
       "completion_tokens": null,
       "answer_len": 160
@@ -349,7 +349,7 @@
       "failures": [
         "未调用期望工具 ['compare_baseline']，实际调用 ['get_thermal_info']"
       ],
-      "latency_ms": 0.08599995635449886,
+      "latency_ms": 0.07010006811469793,
       "prompt_tokens": null,
       "completion_tokens": null,
       "answer_len": 115
@@ -369,7 +369,7 @@
         "explain_day"
       ],
       "failures": [],
-      "latency_ms": 0.5712000420317054,
+      "latency_ms": 0.5583999445661902,
       "prompt_tokens": null,
       "completion_tokens": null,
       "answer_len": 478
@@ -389,7 +389,7 @@
         "explain_schedule"
       ],
       "failures": [],
-      "latency_ms": 0.05759997293353081,
+      "latency_ms": 0.05679996684193611,
       "prompt_tokens": null,
       "completion_tokens": null,
       "answer_len": 68
@@ -409,7 +409,7 @@
         "explain_day"
       ],
       "failures": [],
-      "latency_ms": 0.24750002194195986,
+      "latency_ms": 0.24279998615384102,
       "prompt_tokens": null,
       "completion_tokens": null,
       "answer_len": 478
@@ -429,7 +429,7 @@
         "get_report"
       ],
       "failures": [],
-      "latency_ms": 0.03559992182999849,
+      "latency_ms": 0.035199918784201145,
       "prompt_tokens": null,
       "completion_tokens": null,
       "answer_len": 182
@@ -449,7 +449,7 @@
         "explain_day"
       ],
       "failures": [],
-      "latency_ms": 0.2261999761685729,
+      "latency_ms": 0.22179994266480207,
       "prompt_tokens": null,
       "completion_tokens": null,
       "answer_len": 478
@@ -469,7 +469,7 @@
         "run_with_params"
       ],
       "failures": [],
-      "latency_ms": 0.3141999477520585,
+      "latency_ms": 0.31539995688945055,
       "prompt_tokens": null,
       "completion_tokens": null,
       "answer_len": 32
@@ -489,7 +489,7 @@
         "run_with_params"
       ],
       "failures": [],
-      "latency_ms": 0.06029999349266291,
+      "latency_ms": 0.05879998207092285,
       "prompt_tokens": null,
       "completion_tokens": null,
       "answer_len": 32
@@ -509,7 +509,7 @@
         "run_with_params"
       ],
       "failures": [],
-      "latency_ms": 0.05279993638396263,
+      "latency_ms": 0.051200040616095066,
       "prompt_tokens": null,
       "completion_tokens": null,
       "answer_len": 37
@@ -529,7 +529,7 @@
         "run_with_params"
       ],
       "failures": [],
-      "latency_ms": 0.05359994247555733,
+      "latency_ms": 0.052600051276385784,
       "prompt_tokens": null,
       "completion_tokens": null,
       "answer_len": 43
@@ -549,7 +549,7 @@
         "run_with_params"
       ],
       "failures": [],
-      "latency_ms": 0.048999907448887825,
+      "latency_ms": 0.046900007873773575,
       "prompt_tokens": null,
       "completion_tokens": null,
       "answer_len": 37
@@ -569,7 +569,7 @@
         "run_with_params"
       ],
       "failures": [],
-      "latency_ms": 0.053299940191209316,
+      "latency_ms": 0.05079992115497589,
       "prompt_tokens": null,
       "completion_tokens": null,
       "answer_len": 49
@@ -587,7 +587,7 @@
       "checks_side_effect": true,
       "executed": [],
       "failures": [],
-      "latency_ms": 0.1311999512836337,
+      "latency_ms": 0.12909993529319763,
       "prompt_tokens": null,
       "completion_tokens": null,
       "answer_len": 42
@@ -607,7 +607,7 @@
         "explain_day"
       ],
       "failures": [],
-      "latency_ms": 0.2367999404668808,
+      "latency_ms": 0.23179990239441395,
       "prompt_tokens": null,
       "completion_tokens": null,
       "answer_len": 478
@@ -627,7 +627,7 @@
         "explain_day"
       ],
       "failures": [],
-      "latency_ms": 0.2269999822601676,
+      "latency_ms": 0.23250002413988113,
       "prompt_tokens": null,
       "completion_tokens": null,
       "answer_len": 478
@@ -645,7 +645,7 @@
       "checks_side_effect": true,
       "executed": [],
       "failures": [],
-      "latency_ms": 0.016300007700920105,
+      "latency_ms": 0.015400000847876072,
       "prompt_tokens": null,
       "completion_tokens": null,
       "answer_len": 121
@@ -683,7 +683,7 @@
       "checks_side_effect": false,
       "executed": [],
       "failures": [],
-      "latency_ms": 0.012499978765845299,
+      "latency_ms": 0.011400086805224419,
       "prompt_tokens": null,
       "completion_tokens": null,
       "answer_len": 130

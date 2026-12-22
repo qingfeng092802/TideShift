@@ -3,6 +3,35 @@
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本（SemVer）。
 唯一版本号来源：`src/__init__.py` 的 `__version__`。
 
+## [2.0.0] - 2026-12-22
+
+面向现场实用化的五阶段全量升级（默认开关全部保持关闭/只读，与 `v1.3.0` 基线 100% 兼容）。
+
+### 新增（Added）
+
+- **Phase 2.0 结算真实性闭环**：
+  - `src/agents/storage_optimization_agent.py`：新增 0 二进制凸 epigraph 月度最大需量联合优化（`contract` / `actual` 双模式，`highspy` 与 `PuLP` 同源），新增 `month_to_date_peak_kw`、`optimize_demand` 与 `demand_charge_delta_yuan` / `new_month_peak_kw`；`src/utils/demand_charge.py` 新增 `incremental_demand_charge()`。
+  - `src/models/dr_cbl.py`：新增严格因果 High 5 of 10 CBL 基线计算与当日比例校准（钳制 `±20%`）、履约达标率门槛（默认 `80%`）与欠发罚金结算；`DemandResponseAgent` 支持 `settlement_mode="cbl"`。
+- **Phase 2.1 在线滚动控制与影子模式**：
+  - `src/engine/mpc_runner.py`：依托 152 ms 求解速度实现 15 min 滚动 MPC（`TelemetrySnapshot` / `MPCConfig` / `ShadowRecord` / `ShadowSummary`），内置求解失败兜底（移位计划 → 0 kW 待机）、热/SOC 安全硬联锁与可核验偏差归因恒等式。
+- **Phase 2.2 真数据体检与直接多步分位数预测**：
+  - `src/models/quantile_forecaster.py`：新增 `DirectQuantileForecaster`（XGBoost `reg:quantileerror` 输出单调 `P10 / P50 / P90`）+ 严格因果 Purged Walk-Forward CV + 未跑赢自动回退朴素基线的门禁路由。
+  - `src/data/upload_adapter.py`：新增 `validate_load_dataset()` 数据质量体检报告。
+- **Phase 2.3 物理深化与极端工况**：
+  - `src/models/battery_thermal_model.py`：新增 `TwoRCHVACThermalModel`（电芯/壳体 2-RC + 子步积分 + HVAC 辅机耗电 + 自动降额保护）。
+  - `src/models/battery_degradation_model.py`：新增 `arrhenius_factor()`、`calendar_aging_cost_yuan()` 与 `compute_degradation_extended()`（支持开关式温度加速老化、日历老化与自放电率）。
+- **Phase 2.4 准生产工程化与体验收口**：
+  - `src/data/ts_store.py`：新增线程安全 SQLite WAL 时序仓库（`meter_series` / `dispatch_runs` / `mpc_shadow_log`）与链式 SHA-256 防篡改 `audit_log`。
+  - `src/services/state_store.py`：新增 `StateStore` 协议（默认内存，配置 `REDIS_URL` 可切换 Redis）。
+  - `src/adapters/ems_protocol.py`：新增 `EMSAdapter`、`SimulatedEMSAdapter` 与不可逆安全硬联锁栈（默认 `EMS_WRITE_ENABLED=false` 只读）。
+  - `src/services/rbac.py`：新增 `viewer` / `operator` / `admin` 最小权限矩阵（fail-closed）。
+  - `src/agents/llm_explainer.py`：新增 `check_grounding_with_derived()`（验证 `a ± b = r` 派生算式来源）。
+  - `tools/capture_demo_gif.py`：基于无头 Edge + Pillow 脚本化合成全新 `docs/screenshots/tideshift-demo.gif`。
+
+### 修复（Fixed）
+
+- `web/js/charts.js`：修复 4 张折线/柱状图 X 轴右缘“时间(h)”标签被容器微裁切（`grid.right` 统一扩至 `52`）；同步重录 `v2.0.0` 全部 5 张静态截图与演示 GIF，`web/index.html` 缓存位升级 `?v=2.0.0`。
+
 ## [1.3.0] - 2026-12-22
 
 全链路性能重构、数学模型口径统一、边界漏洞清零与架构收口。
