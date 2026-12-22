@@ -261,8 +261,16 @@ def _hash_password(pwd: str, salt: bytes) -> str:
     return hashlib.pbkdf2_hmac("sha256", pwd.encode(), salt, _PBKDF2_ITERS).hex()
 
 
+# ---------------- 多用户与角色（RBAC 兼容） ----------------
+_VALID_ROLES = ("viewer", "operator", "admin")
+
+
 class AuthStore:
-    """config/auth.json：{username, salt, hash, must_change}"""
+    """config/auth.json：{username, salt, hash, must_change, [users]}
+
+    向后兼容：无 `users` 字段的老文件自动视为单账户 `admin`；
+    新增多用户只写入可选 `users` 映射，不破坏既有单账户结构。
+    """
 
     def __init__(self, auto_create: bool = True):
         """auto_create=False 时不因"文件缺失"而生成默认口令。
@@ -405,8 +413,46 @@ class AuthStore:
     def username(self) -> str:
         return self._state.get("username", "admin")
 
-    def must_change(self) -> bool:
-        return bool(self._state.get("must_change"))
+    def _users_map(self) -> dict:
+        users = self._state.get("users")
+        return users if isinstance(users, dict) else {}
+
+    def _user_record(self, username: Optional[str]) -> Optional[dict]:
+        uname = (username or "").strip()
+        if not uname:
+            return None
+        if uname == self.username:
+            return {
+                "username": self.username,
+                "salt": self._state.get("salt", ""),
+                "hash": self._state.get("hash", ""),
+                "must_change": bool(self._state.get("must_change")),
+                "role": "admin",
+            }
+        rec = self._users_map().get(uname)
+        if not isinstance(rec, dict):
+            return None
+        role = str(rec.get("role") or "viewer").strip().lower()
+        if role not in _VALID_ROLES:
+            role = "viewer"
+        return {
+            "username": uname,
+            "salt": str(rec.get("salt") or ""),
+            "hash": str(rec.get("hash") or ""),
+            "must_change": bool(rec.get("must_change")),
+            "role": role,
+        }
+
+    def role_of(self, username: Optional[str]) -> str:
+        """返回账户角色；未知账户返回空串（由 RBAC fail-closed 拒绝）。"""
+        rec = self._user_record(username)
+        return str(rec["role"]) if rec is not None else ""
+
+    def must_change(self, username: Optional[str] = None) -> bool:
+        if username is None:
+            return bool(self._state.get("must_change"))
+        rec = self._user_record(username)
+        return bool(rec["must_change"]) if rec is not None else False
 
     def verify(self, username: str, password: str) -> bool:
         """修复：compare_digest 前统一 encode 成 bytes。
@@ -415,27 +461,26 @@ class AuthStore:
         （实测 compare_digest('管理员','admin') → TypeError），中文用户名登录会 500。
         encode 后按字节比较，任何输入一律返回 False 而非抛异常。
         """
-        try:
-            user_ok = hmac.compare_digest((username or "").encode("utf-8"),
-                                          self.username.encode("utf-8"))
-        except (TypeError, ValueError):
-            return False
-        if not user_ok:
-            return False
+        uname = (username or "").strip()
         if self.password_managed_by_env:
-            # env 模式：与环境变量直接比对（无落盘哈希可比）
+            # env 模式：仅允许主管理员账号与环境变量直接比对
             try:
+                user_ok = hmac.compare_digest(uname.encode("utf-8"), self.username.encode("utf-8"))
+                if not user_ok:
+                    return False
                 return hmac.compare_digest((password or "").encode("utf-8"),
                                            env_password().encode("utf-8"))
             except (TypeError, ValueError):
                 return False
-        salt = bytes.fromhex(self._state.get("salt", ""))
+        rec = self._user_record(uname)
+        if rec is None or not rec.get("salt") or not rec.get("hash"):
+            return False
         try:
-            hash_ok = hmac.compare_digest(_hash_password(password or "", salt).encode("ascii"),
-                                          str(self._state.get("hash", "")).encode("ascii"))
+            salt = bytes.fromhex(rec["salt"])
+            return hmac.compare_digest(_hash_password(password or "", salt).encode("ascii"),
+                                       str(rec["hash"]).encode("ascii"))
         except (TypeError, ValueError):
             return False
-        return hash_ok
 
     def _remove_initial_pwd_file(self):
         """首启随机口令是一次性凭据：改密成功后立即删除，避免长期留在磁盘上。"""
@@ -447,13 +492,85 @@ class AuthStore:
             log.warning("删除一次性初始口令文件失败（请手动删除 %s）：%s",
                         self.initial_pwd_file, e)
 
-    def set_password(self, new_password: str):
+    def set_password(self, new_password: str, username: Optional[str] = None):
         if self.password_managed_by_env:
             raise AuthModeError(
                 "当前为 env 认证模式：口令由环境变量 ADMIN_INITIAL_PASSWORD 管理，"
                 "应用内改密不会生效。请修改该环境变量后重启服务。")
+        target = (username or self.username).strip()
         salt = secrets.token_bytes(16)
-        self._state.update({"salt": salt.hex(), "hash": _hash_password(new_password, salt),
-                            "must_change": False})
+        pwd_hash = _hash_password(new_password, salt)
+        if target == self.username:
+            self._state.update({"salt": salt.hex(), "hash": pwd_hash, "must_change": False})
+            self._save()
+            self._remove_initial_pwd_file()
+            return
+        users = dict(self._users_map())
+        if target not in users:
+            raise KeyError(f"用户不存在：{target}")
+        rec = dict(users[target])
+        rec.update({"salt": salt.hex(), "hash": pwd_hash, "must_change": False})
+        users[target] = rec
+        self._state["users"] = users
         self._save()
-        self._remove_initial_pwd_file()
+
+    def list_users(self) -> list:
+        """返回脱敏后的账户清单（不含 salt / hash）。"""
+        out = [{
+            "username": self.username,
+            "role": "admin",
+            "must_change": bool(self._state.get("must_change")),
+            "primary": True,
+        }]
+        if not self.password_managed_by_env:
+            for uname in sorted(self._users_map()):
+                rec = self._user_record(uname)
+                if rec is not None:
+                    out.append({
+                        "username": uname,
+                        "role": rec["role"],
+                        "must_change": rec["must_change"],
+                        "primary": False,
+                    })
+        return out
+
+    def upsert_user(self, username: str, password: str, role: str, must_change: bool = False) -> dict:
+        """新增或更新 RBAC 子账号（仅 persistent 模式）。"""
+        if self.password_managed_by_env:
+            raise AuthModeError("当前为 env 认证模式，不支持应用内管理多用户。")
+        uname = (username or "").strip()
+        if not uname or len(uname) > 64:
+            raise ValueError("用户名长度须在 1~64 之间")
+        if uname == self.username:
+            raise ValueError("主管理员账号请使用改密接口修改，不可在此覆盖角色")
+        r = (role or "").strip().lower()
+        if r not in _VALID_ROLES:
+            raise ValueError(f"非法角色 {role!r}，可选：{_VALID_ROLES}")
+        if len(password or "") < 8:
+            raise ValueError("口令至少 8 位")
+        salt = secrets.token_bytes(16)
+        users = dict(self._users_map())
+        users[uname] = {
+            "salt": salt.hex(),
+            "hash": _hash_password(password, salt),
+            "role": r,
+            "must_change": bool(must_change),
+        }
+        self._state["users"] = users
+        self._save()
+        return {"username": uname, "role": r, "must_change": bool(must_change), "primary": False}
+
+    def delete_user(self, username: str) -> bool:
+        """删除 RBAC 子账号（禁止删除主管理员）。"""
+        if self.password_managed_by_env:
+            raise AuthModeError("当前为 env 认证模式，不支持应用内管理多用户。")
+        uname = (username or "").strip()
+        if uname == self.username:
+            raise ValueError("禁止删除主管理员账号")
+        users = dict(self._users_map())
+        if uname not in users:
+            return False
+        users.pop(uname)
+        self._state["users"] = users
+        self._save()
+        return True

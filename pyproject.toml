@@ -74,6 +74,11 @@ dev = [
     # 这类检查，1.x 合法的写法在 2.x 报错。详见 requirements-dev.txt 的说明。
     "mypy>=1.17.1,<2.0",
 ]
+# Phase 3.0 预留可选扩展依赖组（核心运行保持零外部中间件依赖）
+redis = ["redis>=5.0,<6.0"]
+edge = ["pymodbus>=3.7,<4.0", "paho-mqtt>=2.1,<3.0"]
+postgres = ["psycopg[binary]>=3.2,<4.0"]
+ocpp = ["ocpp>=1.0,<2.0", "websockets>=13.0,<15.0"]
 
 [project.scripts]
 # 与 README 里的 `python backend/server.py` 等价，只是不必先 cd 到项目根。

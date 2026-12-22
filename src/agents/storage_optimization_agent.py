@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pulp
@@ -35,8 +35,9 @@ from src.models.battery_degradation_model import (
     soc_degradation_segments,
 )
 from src.models.battery_thermal_model import BatteryThermalModel
-from src.utils.config import active_config, heat_pwl_breakpoints
-from src.utils.demand_charge import effective_contract_kw, incremental_demand_charge
+from src.models.pv_model import normalize_pv_profile
+from src.utils.config import DeferrableLoadConfig, active_config, heat_pwl_breakpoints
+from src.utils.demand_charge import check_backfeed_violation, effective_contract_kw, incremental_demand_charge
 from src.utils.logger import get_logger
 
 _log = get_logger("storage_optimization")
@@ -83,6 +84,26 @@ class ScheduleResult:
     # Phase 2.0：月度最大需量联合优化输出
     demand_charge_delta_yuan: float = 0.0  # 因今日峰值推高本月峰值而新增的基本电费（元）
     new_month_peak_kw: float = 0.0         # 执行今日调度后的本月新最大需量（kW）
+    # Phase 3.1：光储充一体化与可平移负荷输出（未启用时保持零/None）
+    pv_used_kwh: float = 0.0
+    pv_curtailed_kwh: float = 0.0
+    self_consumption_rate: float = 0.0
+    deferrable_unserved_kwh: float = 0.0
+    backfeed_violation_steps: int = 0
+    microgrid_bill_yuan: float = 0.0       # 含光伏/可平移负荷后的电网净电费账单（元，正为支出）
+    grid_import_kw: Optional[np.ndarray] = None
+    grid_export_kw: Optional[np.ndarray] = None
+    deferrable_schedule_kw: Optional[np.ndarray] = None
+
+
+@dataclass
+class _SolveExtras:
+    """Phase 3.1 微网附加解（未启用时全部为 None）。"""
+    grid_import_kw: Optional[np.ndarray] = None
+    grid_export_kw: Optional[np.ndarray] = None
+    pv_curtail_kw: Optional[np.ndarray] = None
+    deferrable_kw: Optional[np.ndarray] = None
+    deferrable_unserved_kwh: float = 0.0
 
 
 @dataclass
@@ -110,6 +131,16 @@ class _ProblemInputs:
     demand_over_mult: float = 1.0
     demand_weight: float = 1.0
     initial_temp_c: Optional[float] = None
+    # Phase 3.1：光储充与可平移负荷（全默认关闭，确保 v2.2 零回归）
+    use_microgrid: bool = False
+    pv_arr: Optional[np.ndarray] = None
+    export_price_arr: Optional[np.ndarray] = None
+    deferrable_loads: Tuple[DeferrableLoadConfig, ...] = ()
+    transformer_limit_kw: Optional[float] = None
+    allow_export: bool = False
+    export_limit_kw: float = 0.0
+    curtail_penalty: float = 0.0
+    grid_mutex_steps: Tuple[int, ...] = ()
 
 
 def _fixed_soc_decomp(
@@ -169,6 +200,13 @@ class StorageOptimizationAgent:
         month_to_date_peak_kw: Optional[float] = None,
         optimize_demand: Optional[bool] = None,
         initial_temp_c: Optional[float] = None,
+        pv_profile_kw: Optional[np.ndarray] = None,
+        deferrable_loads: Optional[Sequence[DeferrableLoadConfig]] = None,
+        export_price_profile: Optional[np.ndarray] = None,
+        transformer_limit_kw: Optional[float] = None,
+        allow_export: Optional[bool] = None,
+        export_limit_kw: Optional[float] = None,
+        curtail_penalty_yuan_per_kwh: Optional[float] = None,
     ) -> ScheduleResult:
         """执行储能日优化调度，返回 ScheduleResult。"""
         inp = self._prepare_inputs(
@@ -183,12 +221,19 @@ class StorageOptimizationAgent:
             month_to_date_peak_kw=month_to_date_peak_kw,
             optimize_demand=optimize_demand,
             initial_temp_c=initial_temp_c,
+            pv_profile_kw=pv_profile_kw,
+            deferrable_loads=deferrable_loads,
+            export_price_profile=export_price_profile,
+            transformer_limit_kw=transformer_limit_kw,
+            allow_export=allow_export,
+            export_limit_kw=export_limit_kw,
+            curtail_penalty_yuan_per_kwh=curtail_penalty_yuan_per_kwh,
             time_limit_s=time_limit_s,
             mip_gap=mip_gap,
         )
 
         if highspy is not None:
-            charge_p, discharge_p, soc_val, deg_obj, solver_status, time_limit_hit = (
+            charge_p, discharge_p, soc_val, deg_obj, solver_status, time_limit_hit, extras = (
                 self._solve_highspy(
                     inp=inp,
                     include_thermal_constraint=include_thermal_constraint,
@@ -200,7 +245,7 @@ class StorageOptimizationAgent:
             )
         else:  # pragma: no cover
             _log.warning("highspy 不可用，回退 PuLP/CBC（数学模型同源，但求解明显更慢）")
-            charge_p, discharge_p, soc_val, deg_obj, solver_status, time_limit_hit = (
+            charge_p, discharge_p, soc_val, deg_obj, solver_status, time_limit_hit, extras = (
                 self._solve_pulp(
                     inp=inp,
                     include_thermal_constraint=include_thermal_constraint,
@@ -220,6 +265,7 @@ class StorageOptimizationAgent:
             solver_status=solver_status,
             time_limit_hit=time_limit_hit,
             mip_gap=float(mip_gap),
+            extras=extras,
         )
 
     # ------------------------------------------------------------------ #
@@ -239,6 +285,13 @@ class StorageOptimizationAgent:
         month_to_date_peak_kw: Optional[float],
         optimize_demand: Optional[bool],
         initial_temp_c: Optional[float],
+        pv_profile_kw: Optional[np.ndarray],
+        deferrable_loads: Optional[Sequence[DeferrableLoadConfig]],
+        export_price_profile: Optional[np.ndarray],
+        transformer_limit_kw: Optional[float],
+        allow_export: Optional[bool],
+        export_limit_kw: Optional[float],
+        curtail_penalty_yuan_per_kwh: Optional[float],
         time_limit_s: int,
         mip_gap: float,
     ) -> _ProblemInputs:
@@ -277,7 +330,16 @@ class StorageOptimizationAgent:
         opt_demand = bool(dem_cfg.optimize_demand_charge if optimize_demand is None else optimize_demand)
         if opt_demand and load_profile_kw is None:
             raise ValueError("启用 optimize_demand 时必须提供 load_profile_kw")
-        if not opt_demand and (demand_cap_kw is None) != (load_profile_kw is None):
+        if (
+            not opt_demand
+            and pv_profile_kw is None
+            and not deferrable_loads
+            and not self.cfg.deferrable_loads
+            and transformer_limit_kw is None
+            and not self.cfg.transformer.enable_dynamic_capacity
+            and not (allow_export if allow_export is not None else self.cfg.pv.allow_export)
+            and (demand_cap_kw is None) != (load_profile_kw is None)
+        ):
             raise ValueError(
                 "demand_cap_kw 与 load_profile_kw 必须成对给出："
                 "没有负荷曲线就无从定义电网取电，只给上限会静默退化成"
@@ -378,6 +440,68 @@ class StorageOptimizationAgent:
             init_temp = float(initial_temp_c)
             if not math.isfinite(init_temp):
                 raise ValueError(f"initial_temp_c 须为有限数，收到 {initial_temp_c!r}")
+
+        # Phase 3.1：光储充与可平移负荷校验（默认全部关闭）
+        pv_cfg = self.cfg.pv
+        def_loads = tuple(deferrable_loads) if deferrable_loads is not None else tuple(self.cfg.deferrable_loads)
+        for dl in def_loads:
+            if not (0 <= int(dl.start_idx) < int(dl.end_idx) <= n):
+                raise ValueError(f"可平移负荷 {dl.name!r} 时间窗越界：[{dl.start_idx}, {dl.end_idx})")
+            if dl.max_power_kw < 0.0 or dl.energy_kwh < 0.0:
+                raise ValueError(f"可平移负荷 {dl.name!r} 功率/电量须非负")
+            max_e = dl.max_power_kw * (dl.end_idx - dl.start_idx) * cfg.time_step_hours
+            if not dl.flexible and dl.energy_kwh > max_e + 1e-6:
+                raise ValueError(f"刚性可平移负荷 {dl.name!r} 需求电量超出窗口最大可供电量")
+
+        pv_arr: Optional[np.ndarray] = None
+        if pv_profile_kw is not None:
+            pv_arr = normalize_pv_profile(pv_profile_kw, n)
+
+        xfmr_lim: Optional[float] = None
+        if transformer_limit_kw is not None:
+            xfmr_lim = float(transformer_limit_kw)
+            if not math.isfinite(xfmr_lim) or xfmr_lim <= 0.0:
+                raise ValueError(f"transformer_limit_kw 须为正有限数，收到 {transformer_limit_kw!r}")
+        elif self.cfg.transformer.enable_dynamic_capacity:
+            xfmr_lim = float(dem_cfg.transformer_kva * self.cfg.transformer.power_factor)
+
+        eff_allow_exp = bool(pv_cfg.allow_export if allow_export is None else allow_export)
+        if export_limit_kw is not None:
+            eff_exp_lim = float(export_limit_kw)
+            if not math.isfinite(eff_exp_lim) or eff_exp_lim < 0.0:
+                raise ValueError(f"export_limit_kw 须为非负有限数，收到 {export_limit_kw!r}")
+        else:
+            eff_exp_lim = float(pv_cfg.export_limit_kw) if eff_allow_exp else 0.0
+        if not eff_allow_exp:
+            eff_exp_lim = 0.0
+
+        curt_pen = float(
+            pv_cfg.curtail_penalty_yuan_per_kwh
+            if curtail_penalty_yuan_per_kwh is None
+            else curtail_penalty_yuan_per_kwh
+        )
+        if not math.isfinite(curt_pen) or curt_pen < 0.0:
+            raise ValueError(f"curtail_penalty_yuan_per_kwh 须非负，收到 {curt_pen!r}")
+
+        use_mg = (
+            pv_arr is not None
+            or bool(def_loads)
+            or xfmr_lim is not None
+            or (eff_allow_exp and eff_exp_lim > 0.0)
+        )
+        exp_price_arr: Optional[np.ndarray] = None
+        grid_mutex: Tuple[int, ...] = ()
+        if use_mg:
+            if export_price_profile is not None:
+                ea = np.asarray(export_price_profile, dtype=float)
+                if ea.ndim != 1 or ea.size != n or not np.isfinite(ea).all():
+                    raise ValueError(f"export_price_profile 须为长度 {n} 的有限一维数组")
+                exp_price_arr = ea
+            else:
+                exp_price_arr = np.full(n, float(pv_cfg.feed_in_tariff_yuan_per_kwh), dtype=float)
+            if eff_exp_lim > 0.0:
+                grid_mutex = tuple(t for t in range(n) if exp_price_arr[t] >= price[t] - 1e-9)
+
         return _ProblemInputs(
             price=price,
             ambient=ambient,
@@ -401,6 +525,15 @@ class StorageOptimizationAgent:
             demand_over_mult=float(dem_cfg.over_band_price_multiplier),
             demand_weight=float(dem_cfg.demand_penalty_weight),
             initial_temp_c=init_temp,
+            use_microgrid=use_mg,
+            pv_arr=pv_arr,
+            export_price_arr=exp_price_arr,
+            deferrable_loads=def_loads,
+            transformer_limit_kw=xfmr_lim,
+            allow_export=eff_allow_exp,
+            export_limit_kw=eff_exp_lim,
+            curtail_penalty=curt_pen,
+            grid_mutex_steps=grid_mutex,
         )
 
     # ------------------------------------------------------------------ #
@@ -415,7 +548,7 @@ class StorageOptimizationAgent:
         soc_weighted_degradation: bool,
         time_limit_s: float,
         mip_gap: float,
-    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float, str, bool]:
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float, str, bool, _SolveExtras]:
         cfg = self.battery_cfg
         n = cfg.num_steps
         dt = cfg.time_step_hours
@@ -489,6 +622,35 @@ class StorageOptimizationAgent:
                 idx_o_new = off
                 off += 1
 
+        # Phase 3.1：光储充与可平移负荷变量（仅启用微网时分配，零回归）
+        idx_g_imp: List[int] = []
+        idx_g_exp: List[int] = []
+        idx_p_curt: List[int] = []
+        idx_p_def: List[Dict[int, int]] = []
+        idx_s_def: List[Optional[int]] = []
+        idx_z_grid: Dict[int, int] = {}
+        if inp.use_microgrid:
+            idx_g_imp = list(range(off, off + n))
+            off += n
+            idx_g_exp = list(range(off, off + n))
+            off += n
+            idx_p_curt = list(range(off, off + n))
+            off += n
+            for dl in inp.deferrable_loads:
+                dmap = {}
+                for t in range(int(dl.start_idx), int(dl.end_idx)):
+                    dmap[t] = off
+                    off += 1
+                idx_p_def.append(dmap)
+                if dl.flexible:
+                    idx_s_def.append(off)
+                    off += 1
+                else:
+                    idx_s_def.append(None)
+            for t in inp.grid_mutex_steps:
+                idx_z_grid[t] = off
+                off += 1
+
         nvar = off
         col_lb = np.zeros(nvar, dtype=float)
         col_ub = np.full(nvar, inf, dtype=float)
@@ -498,8 +660,29 @@ class StorageOptimizationAgent:
         # -------- 变量边界与目标系数 --------
         col_ub[idx_pc] = pmax
         col_ub[idx_pd] = pmax
-        col_cost[idx_pc] = -inp.price * dt
-        col_cost[idx_pd] = inp.price * dt
+        if inp.use_microgrid:
+            pv_avail = np.zeros(n, dtype=float) if inp.pv_arr is None else inp.pv_arr
+            exp_price = np.zeros(n, dtype=float) if inp.export_price_arr is None else inp.export_price_arr
+            col_cost[idx_g_imp] = -inp.price * dt
+            col_cost[idx_g_exp] = exp_price * dt
+            col_ub[idx_g_exp] = inp.export_limit_kw if inp.allow_export else 0.0
+            if inp.transformer_limit_kw is not None:
+                col_ub[idx_g_imp] = inp.transformer_limit_kw
+            col_ub[idx_p_curt] = pv_avail
+            col_cost[idx_p_curt] = -inp.curtail_penalty * dt
+            for k, dl in enumerate(inp.deferrable_loads):
+                for _t, c_col in idx_p_def[k].items():
+                    col_ub[c_col] = float(dl.max_power_kw)
+                sc = idx_s_def[k]
+                if sc is not None:
+                    col_ub[sc] = float(dl.energy_kwh)
+                    col_cost[sc] = -float(dl.unserved_penalty_yuan_per_kwh)
+            for z_col in idx_z_grid.values():
+                col_ub[z_col] = 1.0
+                integrality[z_col] = highspy.HighsVarType.kInteger
+        else:
+            col_cost[idx_pc] = -inp.price * dt
+            col_cost[idx_pd] = inp.price * dt
 
         if inp.has_dr:
             for t in range(inp.dr_start, inp.dr_end):
@@ -629,12 +812,51 @@ class StorageOptimizationAgent:
                         [idx_x[t + 1][k], idx_x[t][k], idx_dxp[t][k], idx_dxm[t][k]],
                         [1.0, -1.0, -1.0, 1.0],
                     )
-            # 需量上限
-            if inp.demand_cap_kw is not None and inp.load_arr is not None:
-                add_row(-inf, float(inp.demand_cap_kw - inp.load_arr[t]), [idx_pc[t], idx_pd[t]], [1.0, -1.0])
-            # 月度最大需量联合优化 epigraph：d_new - pc[t] + pd[t] >= load[t]
-            if use_dem_epigraph and idx_d_new is not None and inp.load_arr is not None:
-                add_row(float(inp.load_arr[t]), inf, [idx_d_new, idx_pc[t], idx_pd[t]], [1.0, -1.0, 1.0])
+            # 需量上限与月度最大需量 epigraph
+            if inp.use_microgrid:
+                pv_t = 0.0 if inp.pv_arr is None else float(inp.pv_arr[t])
+                ld_t = 0.0 if inp.load_arr is None else float(inp.load_arr[t])
+                c_bal = [idx_g_imp[t], idx_g_exp[t], idx_pc[t], idx_pd[t], idx_p_curt[t]]
+                v_bal = [1.0, -1.0, -1.0, 1.0, -1.0]
+                for k in range(len(inp.deferrable_loads)):
+                    dc = idx_p_def[k].get(t)
+                    if dc is not None:
+                        c_bal.append(dc)
+                        v_bal.append(-1.0)
+                add_row(ld_t - pv_t, ld_t - pv_t, c_bal, v_bal)
+                if t in idx_z_grid:
+                    big_m_imp = (
+                        float(inp.transformer_limit_kw)
+                        if inp.transformer_limit_kw is not None
+                        else max(1e5, float(ld_t + pmax + 1e4))
+                    )
+                    big_m_exp = min(
+                        float(inp.export_limit_kw),
+                        max(1e5, float(pv_t + pmax + 1e4)),
+                    )
+                    zc = idx_z_grid[t]
+                    add_row(-inf, big_m_imp, [idx_g_imp[t], zc], [1.0, big_m_imp])
+                    add_row(-inf, 0.0, [idx_g_exp[t], zc], [1.0, -big_m_exp])
+                if inp.demand_cap_kw is not None:
+                    add_row(-inf, float(inp.demand_cap_kw), [idx_g_imp[t]], [1.0])
+                if use_dem_epigraph and idx_d_new is not None:
+                    add_row(0.0, inf, [idx_d_new, idx_g_imp[t]], [1.0, -1.0])
+            else:
+                if inp.demand_cap_kw is not None and inp.load_arr is not None:
+                    add_row(-inf, float(inp.demand_cap_kw - inp.load_arr[t]), [idx_pc[t], idx_pd[t]], [1.0, -1.0])
+                # 月度最大需量联合优化 epigraph：d_new - pc[t] + pd[t] >= load[t]
+                if use_dem_epigraph and idx_d_new is not None and inp.load_arr is not None:
+                    add_row(float(inp.load_arr[t]), inf, [idx_d_new, idx_pc[t], idx_pd[t]], [1.0, -1.0, 1.0])
+
+        if inp.use_microgrid:
+            for k, dl in enumerate(inp.deferrable_loads):
+                c_dl = list(idx_p_def[k].values())
+                v_dl = [dt] * len(c_dl)
+                sc = idx_s_def[k]
+                if sc is not None:
+                    c_dl.append(sc)
+                    v_dl.append(1.0)
+                add_row(float(dl.energy_kwh), float(dl.energy_kwh), c_dl, v_dl)
 
         if use_dem_epigraph and idx_d_new is not None and idx_o_new is not None:
             # 合同制超额部分：o_new - d_new >= -band_kw
@@ -721,7 +943,24 @@ class StorageOptimizationAgent:
             avg_coeff = float(np.mean(list(cfg.degradation_coeff.values())))
             deg_obj = float(np.sum(charge_p * dt * eta_c + discharge_p * dt / eta_d) * avg_coeff * unit_cost)
 
-        return charge_p, discharge_p, soc_val, float(deg_obj), status_str, time_limit_hit
+        extras = _SolveExtras()
+        if inp.use_microgrid:
+            def_kw = np.zeros(n, dtype=float)
+            unserved = 0.0
+            for k in range(len(inp.deferrable_loads)):
+                for t, c_col in idx_p_def[k].items():
+                    def_kw[t] += max(0.0, float(sol[c_col]))
+                sc = idx_s_def[k]
+                if sc is not None:
+                    unserved += max(0.0, float(sol[sc]))
+            extras = _SolveExtras(
+                grid_import_kw=np.maximum(sol[idx_g_imp], 0.0),
+                grid_export_kw=np.maximum(sol[idx_g_exp], 0.0),
+                pv_curtail_kw=np.maximum(sol[idx_p_curt], 0.0),
+                deferrable_kw=def_kw,
+                deferrable_unserved_kwh=float(unserved),
+            )
+        return charge_p, discharge_p, soc_val, float(deg_obj), status_str, time_limit_hit, extras
 
     # ------------------------------------------------------------------ #
     #  阶段 2B：PuLP 回退路径（与 highspy 路径数学模型完全同源）
@@ -735,7 +974,7 @@ class StorageOptimizationAgent:
         soc_weighted_degradation: bool,
         time_limit_s: int,
         mip_gap: float,
-    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float, str, bool]:  # pragma: no cover
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float, str, bool, _SolveExtras]:  # pragma: no cover
         cfg = self.battery_cfg
         n = cfg.num_steps
         dt = cfg.time_step_hours
@@ -750,7 +989,43 @@ class StorageOptimizationAgent:
         P_discharge = [pulp.LpVariable(f"P_discharge_{t}", lowBound=0, upBound=pmax) for t in range(n)]
         SOC = [pulp.LpVariable(f"SOC_{t}", lowBound=cfg.soc_min, upBound=cfg.soc_max) for t in range(n + 1)]
 
-        arb_expr = pulp.lpSum([(P_discharge[t] - P_charge[t]) * float(inp.price[t]) * dt for t in range(n)])
+        mg_g_imp: List[Any] = []
+        mg_g_exp: List[Any] = []
+        mg_curt: List[Any] = []
+        mg_def: List[Dict[int, Any]] = []
+        mg_slack: List[Optional[Any]] = []
+        if inp.use_microgrid:
+            pv_avail = np.zeros(n, dtype=float) if inp.pv_arr is None else inp.pv_arr
+            exp_price = np.zeros(n, dtype=float) if inp.export_price_arr is None else inp.export_price_arr
+            exp_ub = float(inp.export_limit_kw) if inp.allow_export else 0.0
+            mg_g_imp = [
+                pulp.LpVariable(f"g_imp_{t}", lowBound=0, upBound=inp.transformer_limit_kw)
+                for t in range(n)
+            ]
+            mg_g_exp = [pulp.LpVariable(f"g_exp_{t}", lowBound=0, upBound=exp_ub) for t in range(n)]
+            mg_curt = [pulp.LpVariable(f"p_curt_{t}", lowBound=0, upBound=float(pv_avail[t])) for t in range(n)]
+            unserved_terms = []
+            for k, dl in enumerate(inp.deferrable_loads):
+                dmap = {
+                    t: pulp.LpVariable(f"p_def_{k}_{t}", lowBound=0, upBound=float(dl.max_power_kw))
+                    for t in range(int(dl.start_idx), int(dl.end_idx))
+                }
+                mg_def.append(dmap)
+                if dl.flexible:
+                    sv = pulp.LpVariable(f"s_def_{k}", lowBound=0, upBound=float(dl.energy_kwh))
+                    mg_slack.append(sv)
+                    unserved_terms.append(sv * float(dl.unserved_penalty_yuan_per_kwh))
+                    prob += pulp.lpSum(list(dmap.values())) * dt + sv == float(dl.energy_kwh)
+                else:
+                    mg_slack.append(None)
+                    prob += pulp.lpSum(list(dmap.values())) * dt == float(dl.energy_kwh)
+            arb_expr = pulp.lpSum([
+                (mg_g_exp[t] * float(exp_price[t]) - mg_g_imp[t] * float(inp.price[t])
+                 - mg_curt[t] * float(inp.curtail_penalty)) * dt
+                for t in range(n)
+            ]) - (pulp.lpSum(unserved_terms) if unserved_terms else 0)
+        else:
+            arb_expr = pulp.lpSum([(P_discharge[t] - P_charge[t]) * float(inp.price[t]) * dt for t in range(n)])
         dr_expr: object = 0
         if inp.has_dr:
             if inp.dr_type == "valley_filling":
@@ -861,10 +1136,33 @@ class StorageOptimizationAgent:
                 prob += T_batt[t + 1] == T_batt[t] + heat_coeff * Q_var[t] - diss_coeff * (
                     T_batt[t] - float(inp.ambient[t])
                 )
-            if inp.demand_cap_kw is not None and inp.load_arr is not None:
-                prob += float(inp.load_arr[t]) + P_charge[t] - P_discharge[t] <= inp.demand_cap_kw
-            if d_new_var is not None and inp.load_arr is not None:
-                prob += d_new_var >= float(inp.load_arr[t]) + P_charge[t] - P_discharge[t]
+            if inp.use_microgrid:
+                pv_t = 0.0 if inp.pv_arr is None else float(inp.pv_arr[t])
+                ld_t = 0.0 if inp.load_arr is None else float(inp.load_arr[t])
+                def_sum = pulp.lpSum([mg_def[k][t] for k in range(len(inp.deferrable_loads)) if t in mg_def[k]])
+                prob += (
+                    mg_g_imp[t] - mg_g_exp[t]
+                    == ld_t + def_sum + P_charge[t] - P_discharge[t] - (pv_t - mg_curt[t])
+                )
+                if t in inp.grid_mutex_steps:
+                    big_m_imp = (
+                        float(inp.transformer_limit_kw)
+                        if inp.transformer_limit_kw is not None
+                        else max(1e5, float(ld_t + pmax + 1e4))
+                    )
+                    big_m_exp = min(float(inp.export_limit_kw), max(1e5, float(pv_t + pmax + 1e4)))
+                    z = pulp.LpVariable(f"z_grid_{t}", cat="Binary")
+                    prob += mg_g_imp[t] <= big_m_imp * (1 - z)
+                    prob += mg_g_exp[t] <= big_m_exp * z
+                if inp.demand_cap_kw is not None:
+                    prob += mg_g_imp[t] <= inp.demand_cap_kw
+                if d_new_var is not None:
+                    prob += d_new_var >= mg_g_imp[t]
+            else:
+                if inp.demand_cap_kw is not None and inp.load_arr is not None:
+                    prob += float(inp.load_arr[t]) + P_charge[t] - P_discharge[t] <= inp.demand_cap_kw
+                if d_new_var is not None and inp.load_arr is not None:
+                    prob += d_new_var >= float(inp.load_arr[t]) + P_charge[t] - P_discharge[t]
 
         time_limit_hit = False
         try:
@@ -887,7 +1185,24 @@ class StorageOptimizationAgent:
         discharge_p = np.maximum(np.array([pulp.value(P_discharge[t]) or 0.0 for t in range(n)]), 0.0)
         soc_val = np.clip(np.array([pulp.value(SOC[t]) or 0.0 for t in range(n + 1)]), 0.0, 1.0)
         deg_obj = float(pulp.value(deg_expr) or 0.0) if not isinstance(deg_expr, (int, float)) else float(deg_expr)
-        return charge_p, discharge_p, soc_val, deg_obj, status_str, time_limit_hit
+        extras = _SolveExtras()
+        if inp.use_microgrid:
+            def_kw = np.zeros(n, dtype=float)
+            unserved = 0.0
+            for k in range(len(inp.deferrable_loads)):
+                for t, var in mg_def[k].items():
+                    def_kw[t] += max(0.0, float(pulp.value(var) or 0.0))
+                sv = mg_slack[k]
+                if sv is not None:
+                    unserved += max(0.0, float(pulp.value(sv) or 0.0))
+            extras = _SolveExtras(
+                grid_import_kw=np.maximum(np.array([pulp.value(mg_g_imp[t]) or 0.0 for t in range(n)]), 0.0),
+                grid_export_kw=np.maximum(np.array([pulp.value(mg_g_exp[t]) or 0.0 for t in range(n)]), 0.0),
+                pv_curtail_kw=np.maximum(np.array([pulp.value(mg_curt[t]) or 0.0 for t in range(n)]), 0.0),
+                deferrable_kw=def_kw,
+                deferrable_unserved_kwh=float(unserved),
+            )
+        return charge_p, discharge_p, soc_val, deg_obj, status_str, time_limit_hit, extras
 
     # ------------------------------------------------------------------ #
     #  阶段 3：结果装配与后验自检
@@ -903,6 +1218,7 @@ class StorageOptimizationAgent:
         solver_status: str,
         time_limit_hit: bool,
         mip_gap: float,
+        extras: Optional[_SolveExtras] = None,
     ) -> ScheduleResult:
         dt = self.battery_cfg.time_step_hours
         cap = self.battery_cfg.rated_capacity_kwh
@@ -933,13 +1249,47 @@ class StorageOptimizationAgent:
             )
             dr_rev = float(np.sum(seg) * dt * inp.dr_subsidy)
 
-        grid_peak = 0.0 if inp.load_arr is None else float(np.max(inp.load_arr - net_power))
-        new_month_peak = max(inp.month_to_date_peak_kw, grid_peak) if inp.load_arr is not None else 0.0
-        demand_delta = (
-            incremental_demand_charge(inp.month_to_date_peak_kw, new_month_peak, cfg=self.cfg.demand)
-            if inp.optimize_demand and inp.load_arr is not None
-            else 0.0
-        )
+        pv_used_kwh = 0.0
+        pv_curtailed_kwh = 0.0
+        self_cons = 0.0
+        def_unserved = 0.0
+        backfeed_steps = 0
+        mg_bill = 0.0
+        g_imp_out: Optional[np.ndarray] = None
+        g_exp_out: Optional[np.ndarray] = None
+        def_sched_out: Optional[np.ndarray] = None
+
+        if inp.use_microgrid and extras is not None and extras.grid_import_kw is not None:
+            g_imp_out = extras.grid_import_kw
+            g_exp_out = extras.grid_export_kw if extras.grid_export_kw is not None else np.zeros_like(g_imp_out)
+            def_sched_out = extras.deferrable_kw
+            def_unserved = extras.deferrable_unserved_kwh
+            pv_avail = np.zeros_like(g_imp_out) if inp.pv_arr is None else inp.pv_arr
+            p_curt = extras.pv_curtail_kw if extras.pv_curtail_kw is not None else np.zeros_like(g_imp_out)
+            pv_avail_kwh = float(np.sum(pv_avail) * dt)
+            pv_curtailed_kwh = float(np.sum(p_curt) * dt)
+            pv_used_kwh = max(0.0, pv_avail_kwh - pv_curtailed_kwh)
+            self_cons = (pv_used_kwh / pv_avail_kwh) if pv_avail_kwh > 1e-6 else 0.0
+            backfeed_steps = check_backfeed_violation(
+                g_exp_out, limit_kw=inp.export_limit_kw if inp.allow_export else 0.0
+            )
+            exp_p = np.zeros_like(inp.price) if inp.export_price_arr is None else inp.export_price_arr
+            mg_bill = float(np.sum((g_imp_out * inp.price - g_exp_out * exp_p) * dt))
+            grid_peak = float(np.max(g_imp_out))
+            new_month_peak = max(inp.month_to_date_peak_kw, grid_peak)
+            demand_delta = (
+                incremental_demand_charge(inp.month_to_date_peak_kw, new_month_peak, cfg=self.cfg.demand)
+                if inp.optimize_demand
+                else 0.0
+            )
+        else:
+            grid_peak = 0.0 if inp.load_arr is None else float(np.max(inp.load_arr - net_power))
+            new_month_peak = max(inp.month_to_date_peak_kw, grid_peak) if inp.load_arr is not None else 0.0
+            demand_delta = (
+                incremental_demand_charge(inp.month_to_date_peak_kw, new_month_peak, cfg=self.cfg.demand)
+                if inp.optimize_demand and inp.load_arr is not None
+                else 0.0
+            )
         net_rev = arbitrage_rev + dr_rev - degradation_cost_actual - demand_delta
 
         soc_recomputed, violations = self._replay_soc(charge_power, discharge_power, inp.initial_soc)
@@ -970,6 +1320,15 @@ class StorageOptimizationAgent:
             demand_cap_kw=float(inp.demand_cap_kw or 0.0),
             demand_charge_delta_yuan=round(demand_delta, 2),
             new_month_peak_kw=round(new_month_peak, 2),
+            pv_used_kwh=round(pv_used_kwh, 2),
+            pv_curtailed_kwh=round(pv_curtailed_kwh, 2),
+            self_consumption_rate=round(self_cons, 4),
+            deferrable_unserved_kwh=round(def_unserved, 2),
+            backfeed_violation_steps=int(backfeed_steps),
+            microgrid_bill_yuan=round(mg_bill, 2),
+            grid_import_kw=g_imp_out,
+            grid_export_kw=g_exp_out,
+            deferrable_schedule_kw=def_sched_out,
         )
 
     # ------------------------------------------------------------------ #

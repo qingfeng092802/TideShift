@@ -7,7 +7,7 @@
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Dict
+from typing import Dict, Tuple
 
 import numpy as np
 
@@ -145,12 +145,47 @@ class DemandTariffConfig:
 
 
 @dataclass(frozen=True)
+class PVConfig:
+    """屋顶光伏配置（Phase 3.1，默认装机 0 kWp 关闭，兼容 v2.2 基线）。"""
+    capacity_kwp: float = 0.0
+    allow_export: bool = False
+    export_limit_kw: float = 0.0
+    feed_in_tariff_yuan_per_kwh: float = 0.38
+    curtail_penalty_yuan_per_kwh: float = 0.0
+    system_efficiency: float = 0.82
+    peak_sun_hour: float = 12.5
+    daylight_half_width_h: float = 6.0
+
+
+@dataclass(frozen=True)
+class DeferrableLoadConfig:
+    """可平移负荷 / EV 超充任务配置（Phase 3.1，零新增二进制连续凸松弛）。"""
+    name: str
+    start_idx: int
+    end_idx: int
+    max_power_kw: float
+    energy_kwh: float
+    flexible: bool = True
+    unserved_penalty_yuan_per_kwh: float = 5.0
+
+
+@dataclass(frozen=True)
+class TransformerConfig:
+    """受电变压器容量与动态扩容配置（Phase 3.1，默认不启用硬容量约束）。"""
+    power_factor: float = 0.90
+    enable_dynamic_capacity: bool = False
+
+
+@dataclass(frozen=True)
 class SystemConfig:
     """系统总配置"""
     battery: BatteryConfig = field(default_factory=BatteryConfig)
     price: PriceConfig = field(default_factory=PriceConfig)
     load: LoadConfig = field(default_factory=LoadConfig)
     demand: DemandTariffConfig = field(default_factory=DemandTariffConfig)
+    pv: PVConfig = field(default_factory=PVConfig)
+    transformer: TransformerConfig = field(default_factory=TransformerConfig)
+    deferrable_loads: Tuple[DeferrableLoadConfig, ...] = ()
 
     # 环境温度（夏季典型日，96点）
     ambient_temp_c: float = 30.0           # 基准环境温度

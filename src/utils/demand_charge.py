@@ -99,16 +99,38 @@ def with_contract_kw(cfg: DemandTariffConfig, contract_kw: float) -> DemandTarif
     return DemandTariffConfig(**{**cfg.__dict__, "contract_demand_kw": float(contract_kw)})
 
 
-def grid_import_kw(load_kw: Sequence[float] | np.ndarray, charge_kw: Sequence[float] | np.ndarray,
-                   discharge_kw: Sequence[float] | np.ndarray) -> np.ndarray:
-    """电网侧取电功率 = 负荷 + 充电（从电网买） − 放电（顶上去）。
+def grid_import_kw(
+    load_kw: Sequence[float] | np.ndarray,
+    charge_kw: Sequence[float] | np.ndarray,
+    discharge_kw: Sequence[float] | np.ndarray,
+    *,
+    pv_used_kw: Optional[Sequence[float] | np.ndarray] = None,
+    deferrable_kw: Optional[Sequence[float] | np.ndarray] = None,
+) -> np.ndarray:
+    """电网侧净取电功率 = 负荷 + 可平移负荷 + 充电 − 放电 − 光伏自用。
 
     显式写上 `| np.ndarray`：调用方（`compare_modes`）传进来的是调度结果里的
     ndarray，而 mypy 不认为 ndarray 满足 `Sequence` 协议（缺 __getitem__ 重载），
     只写 Sequence 会把正确调用判成类型错误。
     """
-    return (np.asarray(load_kw, dtype=float) + np.asarray(charge_kw, dtype=float)
-            - np.asarray(discharge_kw, dtype=float))
+    net = (np.asarray(load_kw, dtype=float) + np.asarray(charge_kw, dtype=float)
+           - np.asarray(discharge_kw, dtype=float))
+    if deferrable_kw is not None:
+        net = net + np.asarray(deferrable_kw, dtype=float)
+    if pv_used_kw is not None:
+        net = net - np.asarray(pv_used_kw, dtype=float)
+    return net
+
+
+def check_backfeed_violation(
+    export_kw: Sequence[float] | np.ndarray,
+    *,
+    limit_kw: float = 0.0,
+    tol_kw: float = 1e-3,
+) -> int:
+    """统计送电（反送电网）超过允许上限的时间步数（防逆流校验）。"""
+    arr = np.asarray(export_kw, dtype=float)
+    return int(np.sum(arr > float(limit_kw) + float(tol_kw)))
 
 
 def month_peak_kw(day_grids: Sequence[Sequence[float]]) -> float:

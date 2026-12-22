@@ -42,7 +42,7 @@ from typing import Literal, Optional
 import auth as auth_mod  # JWT / Fernet / PBKDF2 见 backend/auth.py
 import numpy as np
 import pandas as pd
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -970,6 +970,14 @@ def _login_record_success(key: str):
         _LOGIN_LOCKED_UNTIL.pop(key, None)
 
 
+def _user_must_change(username: str) -> bool:
+    """兼容单测把 AUTH.must_change monkeypatch 为无参 lambda 的写法。"""
+    try:
+        return bool(AUTH.must_change(username))
+    except TypeError:
+        return bool(AUTH.must_change())
+
+
 @app.middleware("http")
 async def _jwt_auth_middleware(request: Request, call_next):
     path = request.url.path
@@ -991,11 +999,20 @@ async def _jwt_auth_middleware(request: Request, call_next):
         if fp and fp != auth_mod.ua_fingerprint(request.headers.get("user-agent", "")):
             return JSONResponse({"detail": "登录环境已变化，请重新登录"}, status_code=401)
         sub = payload.get("sub", "")
+        raw_role = payload.get("role")
+        if raw_role:
+            role = str(raw_role).strip().lower()
+        elif sub == AUTH.username:
+            # 兼容老版本无 role 声明的主管理员 token
+            role = "admin"
+        else:
+            role = AUTH.role_of(sub)
         request.state.user = sub
+        request.state.role = role
         # 按用户注入会话上下文（端点内 _sess() 取到本用户独立状态）
         _CURRENT_SESSION.set(_get_or_create_session(sub))
         # must_change 强制拦截——未改初始口令前只允许改密接口
-        if AUTH.must_change() and path not in _MUST_CHANGE_ALLOW:
+        if _user_must_change(sub) and path not in _MUST_CHANGE_ALLOW:
             return JSONResponse({"detail": "首次登录请先修改初始口令", "must_change": True},
                                 status_code=403)
     response = await call_next(request)
@@ -1152,8 +1169,29 @@ def _engine_config() -> dict:
     }
 
 
-@app.get("/api/bootstrap")
-def bootstrap():
+def require_permission(action: str):
+    """RBAC 路由级强制鉴权依赖（fail-closed，越权返回 403 并写入审计链）。"""
+    from src.services.rbac import has_permission
+
+    def _checker(request: Request) -> None:
+        role = str(getattr(request.state, "role", "") or "").strip().lower()
+        user = str(getattr(request.state, "user", "") or "unknown")
+        if not has_permission(role, action):
+            _audit_safe(user, "rbac_denied", {
+                "path": request.url.path,
+                "role": role,
+                "required_action": action,
+            })
+            raise HTTPException(
+                403,
+                detail=f"权限不足：角色 {role or 'unknown'} 无权执行 {action}",
+            )
+
+    return _checker
+
+
+@app.get("/api/bootstrap", dependencies=[Depends(require_permission("read_dashboard"))])
+def bootstrap(request: Request):
     p = _sess().params
     # 日期候选一律来自当前生效数据，不再对内置数据硬编码 2024-07-08~28
     #    （硬编码会把数据里真实存在的 07-01~07-07 / 07-29~07-30 静默隐藏，
@@ -1181,6 +1219,8 @@ def bootstrap():
             "dr_overlap_warning": _sess().dr_overlap_warning,
             # 版本号单一事实来源——前端侧栏版本从此字段动态渲染，消除硬编码漂移
             "version": __version__,
+            "username": getattr(request.state, "user", AUTH.username),
+            "role": getattr(request.state, "role", "admin"),
             # -15：引擎参数唯一事实来源，前端展示一律从此读取，禁止硬编码
             "engine_config": _engine_config(),
             # 求解阶段时间线唯一事实来源（与 STAGE_MAP 同表派生）：
@@ -1220,7 +1260,7 @@ class SolveReq(BaseModel):
         return v
 
 
-@app.post("/api/solve")
+@app.post("/api/solve", dependencies=[Depends(require_permission("trigger_solve"))])
 def solve(req: SolveReq):
     with _sess().lock:
         if req.date:
@@ -1228,7 +1268,7 @@ def solve(req: SolveReq):
     return start_solve(force_recompute=req.force)
 
 
-@app.get("/api/progress")
+@app.get("/api/progress", dependencies=[Depends(require_permission("read_dashboard"))])
 def get_progress():
     with _sess().lock:
         out = dict(_sess().progress)
@@ -1237,7 +1277,7 @@ def get_progress():
         return out
 
 
-@app.get("/api/page/dashboard")
+@app.get("/api/page/dashboard", dependencies=[Depends(require_permission("read_dashboard"))])
 def page_dashboard():
     if not ensure_solved():
         return JSONResponse({"need_solve": True}, status_code=409)
@@ -1304,7 +1344,7 @@ def page_dashboard():
     }
 
 
-@app.get("/api/page/scheduling")
+@app.get("/api/page/scheduling", dependencies=[Depends(require_permission("read_dashboard"))])
 def page_scheduling():
     if not ensure_solved():
         return JSONResponse({"need_solve": True}, status_code=409)
@@ -1420,7 +1460,7 @@ def _compute_pure_econ():
             log.warning("thermal pe 磁盘缓存写入失败", exc_info=True)
 
 
-@app.get("/api/page/thermal")
+@app.get("/api/page/thermal", dependencies=[Depends(require_permission("read_dashboard"))])
 def page_thermal():
     if not ensure_solved():
         return JSONResponse({"need_solve": True}, status_code=409)
@@ -1468,7 +1508,7 @@ def page_thermal():
     }
 
 
-@app.get("/api/page/dr")
+@app.get("/api/page/dr", dependencies=[Depends(require_permission("read_dashboard"))])
 def page_dr():
     if not ensure_solved():
         return JSONResponse({"need_solve": True}, status_code=409)
@@ -1543,7 +1583,7 @@ def page_dr():
     }
 
 
-@app.get("/api/page/forecast")
+@app.get("/api/page/forecast", dependencies=[Depends(require_permission("read_dashboard"))])
 def page_forecast():
     if not ensure_solved():
         return JSONResponse({"need_solve": True}, status_code=409)
@@ -1608,7 +1648,7 @@ def page_forecast():
 _UPLOAD_LIMIT_BYTES = 50 * 1024 * 1024  # 50MB
 
 
-@app.post("/api/upload")
+@app.post("/api/upload", dependencies=[Depends(require_permission("upload_data"))])
 async def upload(request: Request, file: UploadFile = File(...)):
     try:
         # 输入校验：50MB 上限 / 最少 96 点 / 时间连续 / 数值范围
@@ -1682,7 +1722,7 @@ async def upload(request: Request, file: UploadFile = File(...)):
         return JSONResponse({"ok": False, "msg": f"解析失败: {e}"}, status_code=400)
 
 
-@app.delete("/api/upload")
+@app.delete("/api/upload", dependencies=[Depends(require_permission("upload_data"))])
 def clear_upload():
     with _sess().lock:
         _sess().custom_data = None
@@ -1697,7 +1737,7 @@ def clear_upload():
 
 
 # ---------------- 导出 ----------------
-@app.get("/api/export/schedule")
+@app.get("/api/export/schedule", dependencies=[Depends(require_permission("export_report"))])
 def export_schedule():
     if not ensure_solved():
         raise HTTPException(409, "not solved")
@@ -1720,7 +1760,7 @@ def export_schedule():
                     headers={"Content-Disposition": f"attachment; filename=schedule_{sel_date}.csv"})
 
 
-@app.get("/api/export/plan")
+@app.get("/api/export/plan", dependencies=[Depends(require_permission("export_report"))])
 def export_plan():
     if not ensure_solved():
         raise HTTPException(409, "not solved")
@@ -1844,7 +1884,7 @@ def _apply_persisted_user_config(s: "AppState") -> None:
 _apply_persisted_user_config(_DEFAULT_SESSION)
 
 
-@app.post("/api/params")
+@app.post("/api/params", dependencies=[Depends(require_permission("update_params"))])
 def set_params(req: ParamsReq):
     s = _sess()
     updates = req.model_dump(exclude_none=True)
@@ -1864,7 +1904,7 @@ def set_params(req: ParamsReq):
     return {"ok": True, "params": s.params}
 
 
-@app.post("/api/settings/save")
+@app.post("/api/settings/save", dependencies=[Depends(require_permission("update_params"))])
 def settings_save():
     path = _user_config_path()
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -1883,7 +1923,7 @@ def settings_save():
     return {"ok": True, "msg": f"配置已保存至 config{os.sep}user_config.json（{len(cfg)}项），重启后自动恢复"}
 
 
-@app.post("/api/settings/reset")
+@app.post("/api/settings/reset", dependencies=[Depends(require_permission("update_params"))])
 def settings_reset():
     if os.path.exists(_user_config_path()):
         os.remove(_user_config_path())
@@ -1904,7 +1944,7 @@ class DRReq(BaseModel):
     force: bool = False  # 与已有DR事件重叠时强制叠加
 
 
-@app.post("/api/dr/trigger")
+@app.post("/api/dr/trigger", dependencies=[Depends(require_permission("trigger_dr"))])
 def dr_trigger(req: DRReq):
     # 严格解析 HH:MM（拒绝 24:00 / 25:61 / 99:99）
     parsed = []
@@ -1955,7 +1995,7 @@ def dr_trigger(req: DRReq):
 
 
 # ---------------- 供应商管理 ----------------
-@app.get("/api/providers")
+@app.get("/api/providers", dependencies=[Depends(require_permission("manage_providers"))])
 def get_providers():
     # API Key 不再回传明文——has_key + api_key_masked 脱敏
     safe = copy.deepcopy(_sess().mp_state)
@@ -1986,7 +2026,7 @@ class ProviderSaveReq(BaseModel):
     state: ProviderStateSchema
 
 
-@app.post("/api/providers/save")
+@app.post("/api/providers/save", dependencies=[Depends(require_permission("manage_providers"))])
 def save_providers(req: ProviderSaveReq):
     state_dict = req.state.model_dump()
     # 保存入口同样执行 SSRF 校验，堵住“先存内网 URL 再调 /api/explain”绕过链
@@ -2019,7 +2059,7 @@ class ProviderTestReq(BaseModel):
     provider: dict
 
 
-@app.post("/api/providers/test")
+@app.post("/api/providers/test", dependencies=[Depends(require_permission("manage_providers"))])
 def test_provider(req: ProviderTestReq):
     """= 原 _test_llm_connection：最小连通性测试。"""
     provider = req.provider
@@ -2064,7 +2104,7 @@ def test_provider(req: ProviderTestReq):
 
 
 # ---------------- AI 解释 ----------------
-@app.post("/api/explain")
+@app.post("/api/explain", dependencies=[Depends(require_permission("ask_chat"))])
 @trace.traced("explain")
 def explain():
     if not ensure_solved():
@@ -2089,7 +2129,7 @@ class ChatReq(BaseModel):
     message: str = Field(..., max_length=8000)
 
 
-@app.post("/api/chat")
+@app.post("/api/chat", dependencies=[Depends(require_permission("ask_chat"))])
 @trace.traced("chat")
 def chat(req: ChatReq):
     if not ensure_solved():
@@ -2148,7 +2188,7 @@ async def _respond_in_thread(agent, message: str):
     yield "content", await asyncio.to_thread(agent.respond, message)
 
 
-@app.post("/api/chat/stream")
+@app.post("/api/chat/stream", dependencies=[Depends(require_permission("ask_chat"))])
 async def chat_stream(req: ChatReq):
     """流式对话（SSE）。
 
@@ -2262,7 +2302,7 @@ async def chat_stream(req: ChatReq):
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
-@app.post("/api/chat/clear")
+@app.post("/api/chat/clear", dependencies=[Depends(require_permission("ask_chat"))])
 def chat_clear():
     s = _sess()
     with s.lock:
@@ -2271,7 +2311,7 @@ def chat_clear():
         return {"ok": True, "history": list(s.chat_history)}
 
 
-@app.get("/api/chat/history")
+@app.get("/api/chat/history", dependencies=[Depends(require_permission("read_dashboard"))])
 def chat_history():
     s = _sess()
     with s.lock:
@@ -2306,13 +2346,16 @@ def auth_login(req: LoginReq, request: Request):
         _login_record_fail(gate_key)
         return JSONResponse({"ok": False, "detail": "用户名或密码错误"}, status_code=401)
     _login_record_success(gate_key)
+    role = AUTH.role_of(req.username) or "viewer"
     # token 绑定 User-Agent 指纹（sha256 前 16 hex），降低 XSS 窃取后的可用性
     token = auth_mod.jwt_encode({
         "sub": req.username,
+        "role": role,
         "ua_fp": auth_mod.ua_fingerprint(request.headers.get("user-agent", "")),
     })
     return {"ok": True, "token": token, "expires_in": 12 * 3600,
-            "must_change": AUTH.must_change(), "username": req.username}
+            "must_change": _user_must_change(req.username),
+            "username": req.username, "role": role}
 
 
 class ChangePwdReq(BaseModel):
@@ -2321,11 +2364,12 @@ class ChangePwdReq(BaseModel):
 
 
 @app.post("/api/auth/change-password")
-def auth_change_password(req: ChangePwdReq):
+def auth_change_password(req: ChangePwdReq, request: Request):
+    target_user = str(getattr(request.state, "user", "") or AUTH.username)
     if not _AUTH_SEM.acquire(timeout=2.0):
         raise HTTPException(429, "认证服务繁忙，请稍后重试")
     try:
-        verified = AUTH.verify(AUTH.username, req.old_password)
+        verified = AUTH.verify(target_user, req.old_password)
     finally:
         _AUTH_SEM.release()
     if not verified:
@@ -2333,7 +2377,7 @@ def auth_change_password(req: ChangePwdReq):
     if len(req.new_password) < 8:
         raise HTTPException(400, "新口令至少 8 位")
     try:
-        AUTH.set_password(req.new_password)
+        AUTH.set_password(req.new_password, username=target_user)
     except auth_mod.AuthModeError as e:
         # env 模式下口令由环境变量托管，应用内改密无意义——给出可执行的改法而不是 500
         # from e：保留原始异常链，排障时能看到是"哪种认证模式不支持改密"。
@@ -2341,7 +2385,47 @@ def auth_change_password(req: ChangePwdReq):
     return {"ok": True, "msg": "口令已更新，请使用新口令重新登录"}
 
 
-@app.get("/api/traces")
+class UpsertUserReq(BaseModel):
+    username: str = Field(..., min_length=1, max_length=64)
+    password: str = Field(..., min_length=8, max_length=128)
+    role: Literal["viewer", "operator", "admin"] = "viewer"
+    must_change: bool = False
+
+
+@app.get("/api/auth/users", dependencies=[Depends(require_permission("manage_users"))])
+def auth_list_users():
+    return {
+        "ok": True,
+        "mode": AUTH.mode,
+        "users": AUTH.list_users(),
+    }
+
+
+@app.post("/api/auth/users", dependencies=[Depends(require_permission("manage_users"))])
+def auth_upsert_user(req: UpsertUserReq, request: Request):
+    try:
+        user = AUTH.upsert_user(req.username, req.password, req.role, must_change=req.must_change)
+    except (auth_mod.AuthModeError, ValueError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    _audit_safe(str(getattr(request.state, "user", "admin")), "upsert_user", {
+        "target_user": user["username"], "role": user["role"],
+    })
+    return {"ok": True, "user": user}
+
+
+@app.delete("/api/auth/users/{username}", dependencies=[Depends(require_permission("manage_users"))])
+def auth_delete_user(username: str, request: Request):
+    try:
+        deleted = AUTH.delete_user(username)
+    except (auth_mod.AuthModeError, ValueError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if not deleted:
+        raise HTTPException(404, f"用户不存在：{username}")
+    _audit_safe(str(getattr(request.state, "user", "admin")), "delete_user", {"target_user": username})
+    return {"ok": True, "deleted": username}
+
+
+@app.get("/api/traces", dependencies=[Depends(require_permission("read_dashboard"))])
 def traces(limit: int = 20):
     """最近若干次运行的追溯摘要（只读、进程内环形）。
 
@@ -2352,7 +2436,7 @@ def traces(limit: int = 20):
             "meta": trace.status()}
 
 
-@app.get("/api/traces/{run_id}")
+@app.get("/api/traces/{run_id}", dependencies=[Depends(require_permission("read_dashboard"))])
 def trace_detail(run_id: str):
     """按 run_id 取一次运行的完整事件序列。
 
@@ -2430,7 +2514,7 @@ class MPCBacktestReq(BaseModel):
     optimize_demand: bool = False
 
 
-@app.post("/api/mpc/backtest")
+@app.post("/api/mpc/backtest", dependencies=[Depends(require_permission("trigger_solve"))])
 def mpc_backtest(req: MPCBacktestReq):
     from src.engine.mpc_runner import MPCConfig, MPCRunner
 
@@ -2498,7 +2582,7 @@ class QuantileForecastReq(BaseModel):
     val_days: int = Field(default=3, ge=1, le=7)
 
 
-@app.post("/api/forecast/quantile")
+@app.post("/api/forecast/quantile", dependencies=[Depends(require_permission("trigger_solve"))])
 def forecast_quantile(req: QuantileForecastReq):
     from src.models.quantile_forecaster import DirectQuantileForecaster
 
@@ -2529,10 +2613,342 @@ def forecast_quantile(req: QuantileForecastReq):
     }
 
 
-@app.get("/api/audit/verify")
+@app.get("/api/audit/verify", dependencies=[Depends(require_permission("read_dashboard"))])
 def audit_verify():
     ok, count = _get_ts_store().verify_audit_chain()
     return {"ok": ok, "count": count}
+
+
+# ================= v3.0 物理对比 / 参数寻优 / 光储充微网 =================
+class PhysicsCompareReq(BaseModel):
+    date: Optional[str] = None
+    hvac_cop: float = Field(default=3.0, ge=0.5, le=8.0)
+    hvac_setpoint_c: float = Field(default=28.0, ge=15.0, le=42.0)
+    q_hvac_max_kw: float = Field(default=35.0, ge=0.0, le=200.0)
+    enable_temp_aging: bool = True
+    enable_calendar_aging: bool = True
+    enable_self_discharge: bool = False
+
+
+@app.post("/api/physics/compare", dependencies=[Depends(require_permission("read_dashboard"))])
+def physics_compare(req: PhysicsCompareReq):
+    from src.agents.storage_optimization_agent import StorageOptimizationAgent
+    from src.models.battery_degradation_model import BatteryDegradationModel, compute_degradation_extended
+    from src.models.battery_thermal_model import BatteryThermalModel, TwoRCHVACThermalModel
+
+    s = _sess()
+    with s.lock:
+        date = req.date or s.selected_date or s.default_date()
+        df = s.df.copy()
+        p = dict(s.params)
+    target_date = pd.to_datetime(date).date()
+    day = df[df["timestamp"].dt.date == target_date].sort_values("timestamp")
+    if len(day) < 4:
+        raise HTTPException(400, f"日期 {date} 数据不足（{len(day)} 点）")
+
+    cfg = replace(
+        CONFIG,
+        battery=replace(
+            CONFIG.battery,
+            soc_min=p["soc_min"] / 100.0,
+            soc_max=p["soc_max"] / 100.0,
+            rated_power_kw=p["rated_power"],
+            num_steps=len(day),
+        ),
+    )
+    prices = day["price_yuan_per_kwh"].to_numpy(dtype=float)
+    ambients = day["ambient_temp_c"].to_numpy(dtype=float)
+    opt = StorageOptimizationAgent(cfg)
+    sched = opt.optimize(
+        price_profile=prices,
+        ambient_temp_profile=ambients,
+        initial_soc=float(cfg.battery.soc_initial),
+        include_thermal_constraint=True,
+        include_degradation_cost=True,
+    )
+    p_net = sched.net_power_kw
+    dt = cfg.battery.time_step_hours
+
+    th1 = BatteryThermalModel(cfg.battery).simulate_full_day(
+        p_net, ambients, initial_temp=float(ambients[0]), initial_soc=float(cfg.battery.soc_initial),
+    )
+    th2 = TwoRCHVACThermalModel(
+        cfg.battery,
+        q_hvac_max_w=req.q_hvac_max_kw * 1000.0,
+        hvac_cop=req.hvac_cop,
+        hvac_setpoint_c=req.hvac_setpoint_c,
+    ).simulate(p_net, ambients, initial_temp=float(ambients[0]))
+
+    deg_model = BatteryDegradationModel(cfg.battery)
+    deg_base = deg_model.compute_degradation_from_power(
+        p_net, initial_soc=float(cfg.battery.soc_initial), time_step_hours=dt,
+    )
+    deg_ext = compute_degradation_extended(
+        deg_model,
+        p_net,
+        np.asarray(th2["t_core_c"], dtype=float),
+        initial_soc=float(cfg.battery.soc_initial),
+        time_step_hours=dt,
+        enable_temp_aging=req.enable_temp_aging,
+        enable_calendar_aging=req.enable_calendar_aging,
+        enable_self_discharge=req.enable_self_discharge,
+    )
+    hvac_p = np.asarray(th2["hvac_power_kw"], dtype=float)
+    hvac_kwh = float(np.sum(hvac_p) * dt)
+    hvac_cost = float(np.sum(hvac_p * prices) * dt)
+    ext_net = float(sched.arbitrage_revenue_yuan - deg_ext["total_degradation_yuan"] - hvac_cost)
+    return {
+        "ok": True,
+        "date": date,
+        "rc1": {
+            "max_temp_c": round(float(th1["max_temperature_c"]), 2),
+            "temp_c": [round(float(x), 2) for x in th1["temperature_c"]],
+        },
+        "rc2": {
+            "max_core_temp_c": round(float(th2["max_core_temp_c"]), 2),
+            "max_surf_temp_c": round(float(np.max(th2["t_surf_c"])), 2),
+            "core_temp_c": [round(float(x), 2) for x in th2["t_core_c"]],
+            "surf_temp_c": [round(float(x), 2) for x in th2["t_surf_c"]],
+            "hvac_power_kw": [round(float(x), 2) for x in hvac_p],
+            "hvac_energy_kwh": round(hvac_kwh, 2),
+            "hvac_cost_yuan": round(hvac_cost, 2),
+        },
+        "degradation": {
+            "base_yuan": round(float(deg_base.degradation_cost_yuan), 2),
+            "cycle_ext_yuan": deg_ext["cycle_degradation_yuan"],
+            "calendar_ext_yuan": deg_ext["calendar_degradation_yuan"],
+            "total_ext_yuan": deg_ext["total_degradation_yuan"],
+            "base_net_yuan": round(float(sched.arbitrage_revenue_yuan - deg_base.degradation_cost_yuan), 2),
+            "ext_net_yuan": round(ext_net, 2),
+            "arbitrage_yuan": sched.arbitrage_revenue_yuan,
+        },
+    }
+
+
+class SearchRunReq(BaseModel):
+    date: Optional[str] = None
+    max_steps: int = Field(default=4, ge=1, le=8)
+    search_steps: Literal[24, 48, 96] = 24
+    verify_steps: Literal[24, 48, 96] = 96
+    deadline_s: float = Field(default=60.0, ge=5.0, le=120.0)
+
+
+@app.post("/api/search/run", dependencies=[Depends(require_permission("run_search"))])
+def search_run(req: SearchRunReq, request: Request):
+    from src.agents.parameter_search_agent import ParameterSearchAgent
+
+    s = _sess()
+    with s.lock:
+        date = req.date or s.selected_date or s.default_date()
+        df = s.df.copy()
+    agent = ParameterSearchAgent(
+        config=CONFIG,
+        max_steps=int(req.max_steps),
+        search_steps=int(req.search_steps),
+        verify_steps=int(req.verify_steps),
+        deadline_s=float(req.deadline_s),
+    )
+    rep = agent.run(date=date, historical_data=df)
+    _audit_safe(str(getattr(request.state, "user", "session")), "search_run", {
+        "date": date, "used_steps": rep.used_steps, "stopped_by": rep.stopped_by,
+    })
+    cands = []
+    for c in rep.candidates:
+        cands.append({
+            "source": c.source,
+            "stage": c.stage,
+            "params": c.params,
+            "net_revenue_yuan": round(float(c.net_revenue_yuan), 2),
+            "max_temp_c": round(float(c.max_temp_c), 2),
+            "feasible": bool(c.feasible),
+            "safe": bool(c.safe),
+            "reason": "; ".join(c.reject_reasons),
+        })
+    winner = rep.verified_winner or rep.winner
+    return {
+        "ok": True,
+        "approved": False,
+        "agent_won": bool(rep.agent_won),
+        "improvement_yuan": round(float(rep.improvement_yuan), 2),
+        "improvement_pct": round(float(rep.improvement_pct), 2),
+        "date": date,
+        "verdict": rep.verdict,
+        "stopped_by": rep.stopped_by,
+        "used_steps": rep.used_steps,
+        "elapsed_s": round(float(rep.elapsed_s), 2),
+        "candidates": cands,
+        "winner_params": dict(winner.params) if winner is not None and winner.safe and winner.feasible else {},
+    }
+
+
+class SearchApproveReq(BaseModel):
+    params: dict
+
+
+@app.post("/api/search/approve", dependencies=[Depends(require_permission("approve_search"))])
+def search_approve(req: SearchApproveReq, request: Request):
+    allowed_map = {
+        "soc_min": ("soc_min", lambda v: float(v) * 100.0 if float(v) <= 1.0 else float(v)),
+        "soc_max": ("soc_max", lambda v: float(v) * 100.0 if float(v) <= 1.0 else float(v)),
+        "rated_power_kw": ("rated_power", float),
+        "rated_power": ("rated_power", float),
+    }
+    applied = {}
+    s = _sess()
+    with s.lock:
+        for k, v in (req.params or {}).items():
+            if k in allowed_map:
+                pk, conv = allowed_map[k]
+                applied[pk] = conv(v)
+        merged_min = applied.get("soc_min", s.params["soc_min"])
+        merged_max = applied.get("soc_max", s.params["soc_max"])
+        if not (0.0 <= merged_min < merged_max <= 100.0):
+            raise HTTPException(422, f"采纳参数 SOC 区间非法：[{merged_min}, {merged_max}]")
+        s.params.update(applied)
+        s.viz = None
+    _audit_safe(str(getattr(request.state, "user", "admin")), "approve_search", {"applied": applied})
+    return {"ok": True, "applied": applied}
+
+
+class DeferrableLoadItem(BaseModel):
+    name: str = Field(default="EV超充", max_length=32)
+    start_hour: float = Field(default=8.0, ge=0.0, lt=24.0)
+    end_hour: float = Field(default=20.0, gt=0.0, le=24.0)
+    max_power_kw: float = Field(default=300.0, ge=0.0, le=5000.0)
+    energy_kwh: float = Field(default=600.0, ge=0.0, le=20000.0)
+    flexible: bool = True
+
+
+class MicrogridSimReq(BaseModel):
+    date: Optional[str] = None
+    pv_capacity_kwp: float = Field(default=800.0, ge=0.0, le=10000.0)
+    cloud_factor: float = Field(default=1.0, ge=0.0, le=1.2)
+    allow_export: bool = False
+    export_limit_kw: float = Field(default=0.0, ge=0.0, le=10000.0)
+    feed_in_tariff: float = Field(default=0.38, ge=0.0, le=5.0)
+    enable_dynamic_capacity: bool = False
+    transformer_limit_kw: Optional[float] = Field(default=None, gt=0.0, le=50000.0)
+    optimize_demand: bool = False
+    deferrable_loads: list[DeferrableLoadItem] = Field(default_factory=list)
+
+
+@app.post("/api/microgrid/simulate", dependencies=[Depends(require_permission("trigger_solve"))])
+def microgrid_simulate(req: MicrogridSimReq, request: Request):
+    from src.agents.storage_optimization_agent import StorageOptimizationAgent
+    from src.models.pv_model import generate_pv_profile
+    from src.utils.config import DeferrableLoadConfig
+
+    s = _sess()
+    with s.lock:
+        date = req.date or s.selected_date or s.default_date()
+        df = s.df.copy()
+        p = dict(s.params)
+    target_date = pd.to_datetime(date).date()
+    day = df[df["timestamp"].dt.date == target_date].sort_values("timestamp")
+    if len(day) < 4:
+        raise HTTPException(400, f"日期 {date} 数据不足（{len(day)} 点）")
+
+    n = len(day)
+    dt = float(CONFIG.battery.time_step_hours)
+    loads = day["load_kw"].to_numpy(dtype=float)
+    prices = day["price_yuan_per_kwh"].to_numpy(dtype=float)
+    ambients = day["ambient_temp_c"].to_numpy(dtype=float)
+    pv_kw = (
+        day["pv_kw"].to_numpy(dtype=float)
+        if "pv_kw" in day.columns and req.pv_capacity_kwp <= 0
+        else generate_pv_profile(day["timestamp"], capacity_kwp=req.pv_capacity_kwp, cloud_factor=req.cloud_factor)
+    )
+
+    dl_cfgs = []
+    for item in req.deferrable_loads:
+        if item.end_hour <= item.start_hour:
+            raise HTTPException(422, f"可平移负荷 {item.name} 结束时间须晚于开始时间")
+        s_idx = max(0, min(n - 1, int(round(item.start_hour / dt))))
+        e_idx = max(s_idx + 1, min(n, int(round(item.end_hour / dt))))
+        dl_cfgs.append(DeferrableLoadConfig(
+            name=item.name,
+            start_idx=s_idx,
+            end_idx=e_idx,
+            max_power_kw=item.max_power_kw,
+            energy_kwh=item.energy_kwh,
+            flexible=item.flexible,
+        ))
+
+    xfmr_lim = req.transformer_limit_kw
+    if xfmr_lim is None and req.enable_dynamic_capacity:
+        xfmr_lim = float(CONFIG.demand.transformer_kva * CONFIG.transformer.power_factor)
+
+    cfg = replace(
+        CONFIG,
+        battery=replace(
+            CONFIG.battery,
+            soc_min=p["soc_min"] / 100.0,
+            soc_max=p["soc_max"] / 100.0,
+            rated_power_kw=p["rated_power"],
+            num_steps=n,
+        ),
+        pv=replace(
+            CONFIG.pv,
+            capacity_kwp=req.pv_capacity_kwp,
+            allow_export=req.allow_export,
+            export_limit_kw=req.export_limit_kw,
+            feed_in_tariff_yuan_per_kwh=req.feed_in_tariff,
+        ),
+        demand=replace(CONFIG.demand, optimize_demand_charge=req.optimize_demand),
+    )
+
+    t0 = time.perf_counter()
+    try:
+        res = StorageOptimizationAgent(cfg).optimize(
+            price_profile=prices,
+            ambient_temp_profile=ambients,
+            initial_soc=float(cfg.battery.soc_initial),
+            load_profile_kw=loads,
+            month_to_date_peak_kw=float(p.get("month_to_date_peak_kw", 0.0)),
+            optimize_demand=req.optimize_demand,
+            pv_profile_kw=pv_kw,
+            deferrable_loads=dl_cfgs,
+            transformer_limit_kw=xfmr_lim,
+            allow_export=req.allow_export,
+            export_limit_kw=req.export_limit_kw,
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+    # 无光伏、无储能基线电费对比（含刚性可平移负荷能量均摊按平均电价仅供量级对照）
+    base_bill = float(np.sum(loads * prices * dt))
+    _audit_safe(str(getattr(request.state, "user", "session")), "microgrid_simulate", {
+        "date": date, "pv_kwp": req.pv_capacity_kwp, "solve_ms": round(elapsed_ms, 1),
+    })
+    def_arr = res.deferrable_schedule_kw if res.deferrable_schedule_kw is not None else np.zeros(n)
+    g_imp_arr = res.grid_import_kw if res.grid_import_kw is not None else np.zeros(n)
+    g_exp_arr = res.grid_export_kw if res.grid_export_kw is not None else np.zeros(n)
+    return {
+        "ok": True,
+        "date": date,
+        "solve_ms": round(elapsed_ms, 1),
+        "solver_status": res.solver_status,
+        "pv_used_kwh": res.pv_used_kwh,
+        "pv_curtailed_kwh": res.pv_curtailed_kwh,
+        "self_consumption_rate": res.self_consumption_rate,
+        "deferrable_unserved_kwh": res.deferrable_unserved_kwh,
+        "backfeed_violation_steps": res.backfeed_violation_steps,
+        "grid_peak_kw": round(res.grid_peak_kw, 1),
+        "transformer_limit_kw": round(xfmr_lim, 1) if xfmr_lim is not None else None,
+        "microgrid_bill_yuan": res.microgrid_bill_yuan,
+        "base_load_bill_yuan": round(base_bill, 2),
+        "bill_saving_yuan": round(base_bill - res.microgrid_bill_yuan, 2),
+        "arbitrage_revenue_yuan": res.arbitrage_revenue_yuan,
+        "degradation_cost_yuan": res.degradation_cost_yuan,
+        "max_battery_temp_c": res.max_battery_temp_c,
+        "load_kw": [round(float(x), 1) for x in loads],
+        "pv_kw": [round(float(x), 1) for x in pv_kw],
+        "deferrable_kw": [round(float(x), 1) for x in def_arr],
+        "grid_import_kw": [round(float(x), 1) for x in g_imp_arr],
+        "grid_export_kw": [round(float(x), 1) for x in g_exp_arr],
+        "storage_net_kw": [round(float(x), 1) for x in res.net_power_kw],
+    }
 
 
 # 静态前端

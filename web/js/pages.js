@@ -348,6 +348,23 @@ function renderScheduling(root, d) {
         <div class="metric-row"><span class="metric-label">DR补贴</span><span class="metric-value">-</span></div>
       </div>
     </div>
+
+    <div class="section-title" style="margin-top:20px;">${ico("sun")} 光储充协同与可平移负荷（v3.0）</div>
+    <div class="panel-card" id="v30-mg-card">
+      <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;font-size:12.5px;">
+        <label>光伏装机 (kWp) <input id="v30-pv-kwp" type="number" min="0" max="10000" step="100" value="800" class="input" style="width:92px;margin-left:4px;"></label>
+        <label>EV 超充 (kWh) <input id="v30-ev-kwh" type="number" min="0" max="10000" step="100" value="600" class="input" style="width:92px;margin-left:4px;"></label>
+        <label>窗口(h) <input id="v30-ev-win" type="text" value="8-20" class="input" style="width:72px;margin-left:4px;"></label>
+        <label style="display:flex;align-items:center;gap:4px;cursor:pointer;"><input type="checkbox" id="v30-mg-export"> 允许上网</label>
+        <label style="display:flex;align-items:center;gap:4px;cursor:pointer;"><input type="checkbox" id="v30-mg-xfmr" checked> 变压器动态扩容</label>
+        <button class="btn btn-sm" id="v30-mg-run">${ico("play")} 运行光储充联合优化</button>
+        <span id="v30-mg-badge" class="status-tag st-ok" style="display:none;"></span>
+      </div>
+      <div id="v30-mg-out" style="margin-top:10px;font-size:12.5px;color:var(--text-2);">
+        零新增二进制凸 LP：同步协同光伏消纳、防逆流限制、EV 柔性充电与变压器容量红线。
+      </div>
+      <div id="v30-mg-chart" style="width:100%;height:260px;margin-top:10px;display:none;"></div>
+    </div>
   `;
   bindOpBar(root, false);
   $("#btn-reopt", root).addEventListener("click", () => App.runSolve({ force: true }));
@@ -377,6 +394,63 @@ function renderScheduling(root, d) {
     App.runSolve();
   });
   chartPowerSoc($("#sc-main", root), d);
+  const mgBtn = $("#v30-mg-run", root);
+  if (mgBtn) mgBtn.addEventListener("click", async () => {
+    const out = $("#v30-mg-out", root);
+    const badge = $("#v30-mg-badge", root);
+    const chartEl = $("#v30-mg-chart", root);
+    const evKwh = Math.max(0, Number($("#v30-ev-kwh", root).value) || 0);
+    const winParts = String($("#v30-ev-win", root).value || "8-20").split("-");
+    const sh = Math.max(0, Math.min(23, Number(winParts[0]) || 8));
+    const eh = Math.max(sh + 1, Math.min(24, Number(winParts[1]) || 20));
+    mgBtn.disabled = true;
+    out.textContent = "正在执行光储充联合优化…";
+    try {
+      const r = await API.post("/api/microgrid/simulate", {
+        pv_capacity_kwp: Math.max(0, Number($("#v30-pv-kwp", root).value) || 0),
+        allow_export: $("#v30-mg-export", root).checked,
+        export_limit_kw: $("#v30-mg-export", root).checked ? 2000.0 : 0.0,
+        enable_dynamic_capacity: $("#v30-mg-xfmr", root).checked,
+        deferrable_loads: evKwh > 0 ? [{ name: "EV超充", start_hour: sh, end_hour: eh, max_power_kw: 400, energy_kwh: evKwh, flexible: true }] : [],
+      });
+      badge.style.display = "inline-flex";
+      badge.className = "status-tag " + (r.backfeed_violation_steps === 0 ? "st-ok" : "st-danger");
+      badge.textContent = r.backfeed_violation_steps === 0 ? `防逆流合规 · ${r.solve_ms}ms` : `反送越界 ${r.backfeed_violation_steps} 步`;
+      out.innerHTML = `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;">`
+        + `<div><span style="color:var(--text-3);">光伏消纳 / 弃光</span><br><b class="num">${Number(r.pv_used_kwh).toFixed(0)} / ${Number(r.pv_curtailed_kwh).toFixed(0)} kWh</b></div>`
+        + `<div><span style="color:var(--text-3);">自发自用率</span><br><b class="num">${(Number(r.self_consumption_rate) * 100).toFixed(1)}%</b></div>`
+        + `<div><span style="color:var(--text-3);">电网最大取电</span><br><b class="num">${Number(r.grid_peak_kw).toFixed(0)} kW</b></div>`
+        + `<div><span style="color:var(--text-3);">未满足 EV 电量</span><br><b class="num">${Number(r.deferrable_unserved_kwh).toFixed(1)} kWh</b></div>`
+        + `<div><span style="color:var(--text-3);">净电费 / 较基线省</span><br><b class="num">¥${Number(r.microgrid_bill_yuan).toLocaleString("zh-CN", { maximumFractionDigits: 0 })} / ¥${Number(r.bill_saving_yuan).toLocaleString("zh-CN", { maximumFractionDigits: 0 })}</b></div>`
+        + `<div><span style="color:var(--text-3);">电池最高温</span><br><b class="num">${Number(r.max_battery_temp_c).toFixed(1)} ℃</b></div>`
+        + `</div>`;
+      chartEl.style.display = "block";
+      const p = chartPalette();
+      const hrs = (r.grid_import_kw || []).map((_, i) => `${String(Math.floor(i / 4)).padStart(2, "0")}:${String((i % 4) * 15).padStart(2, "0")}`);
+      const series = [
+        { name: "基准负荷", type: "line", data: r.load_kw, symbol: "none", itemStyle: { color: p.text }, lineStyle: { color: p.text, width: 1.3, type: "dashed" } },
+        { name: "电网取电", type: "line", data: r.grid_import_kw, symbol: "none", itemStyle: { color: p.discharge }, lineStyle: { color: p.discharge, width: 2 } },
+        { name: "光伏出力", type: "line", data: r.pv_kw, symbol: "none", itemStyle: { color: "#d97706" }, lineStyle: { color: "#d97706", width: 1.6 }, areaStyle: { color: "#f59e0b", opacity: 0.14 } },
+        { name: "EV/可平移", type: "bar", data: r.deferrable_kw, itemStyle: { color: p.charge, opacity: 0.45 } },
+      ];
+      if (r.transformer_limit_kw) {
+        series.push({ name: "变压器上限", type: "line", data: hrs.map(() => r.transformer_limit_kw), symbol: "none", itemStyle: { color: "#dc2626" }, lineStyle: { color: "#dc2626", width: 1.4, type: "dotted" } });
+      }
+      mountChart(chartEl, {
+        ...chartOption(),
+        grid: { left: 56, right: 24, top: 32, bottom: 26 },
+        legend: { top: 0, textStyle: { color: p.text, fontSize: 10 } },
+        xAxis: axis({ type: "category", data: hrs, axisLabel: { ...AX_TEXT(), interval: 11 } }),
+        yAxis: axis({ type: "value", name: "kW", nameTextStyle: { color: p.title, fontSize: 9.5 } }),
+        series,
+      });
+      toast("光储充联合优化完成", "ok");
+    } catch (e) {
+      out.textContent = "联合优化失败：" + (e.message || "未知错误");
+    } finally {
+      mgBtn.disabled = false;
+    }
+  });
 }
 
 /* ============================================================
@@ -613,6 +687,22 @@ function renderThermal(root, d) {
       </div>
       <div class="chart-card"><div class="chart" id="th-decay" style="height:230px;"></div></div>
     </div>
+
+    <div class="section-title" style="margin-top:20px;">${ico("thermometer")} 2-RC 液冷/HVAC 与扩展老化对比（v3.0）</div>
+    <div class="panel-card" id="v30-phys-card">
+      <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;font-size:12.5px;">
+        <label>HVAC COP <input id="v30-cop" type="number" min="0.5" max="8" step="0.5" value="3.0" class="input" style="width:70px;margin-left:4px;"></label>
+        <label>设定温度(℃) <input id="v30-setp" type="number" min="15" max="42" step="1" value="28" class="input" style="width:70px;margin-left:4px;"></label>
+        <label style="display:flex;align-items:center;gap:4px;cursor:pointer;"><input type="checkbox" id="v30-ta" checked> 温度老化</label>
+        <label style="display:flex;align-items:center;gap:4px;cursor:pointer;"><input type="checkbox" id="v30-ca" checked> 日历老化</label>
+        <label style="display:flex;align-items:center;gap:4px;cursor:pointer;"><input type="checkbox" id="v30-sd"> 自放电</label>
+        <button class="btn btn-sm" id="v30-phys-run">${ico("play")} 运行 2-RC 与老化对比</button>
+      </div>
+      <div id="v30-phys-out" style="margin-top:10px;font-size:12.5px;color:var(--text-2);">
+        对比一阶 RC 与 2-RC 电芯核心/壳体双节点热模型，核算空调辅机耗电及 Arrhenius/日历老化对净收益的影响。
+      </div>
+      <div id="v30-phys-chart" style="width:100%;height:230px;margin-top:10px;display:none;"></div>
+    </div>
   `;
   // 交互
   $("#th-toggle", root).addEventListener("change", (e) => {
@@ -628,6 +718,53 @@ function renderThermal(root, d) {
   // 页内 tabs（复用 bindSubTabs，删除重复实现）
   bindSubTabs(root);
   mountThermalCharts(root, d);
+  const physBtn = $("#v30-phys-run", root);
+  if (physBtn) physBtn.addEventListener("click", async () => {
+    const out = $("#v30-phys-out", root);
+    const chartEl = $("#v30-phys-chart", root);
+    physBtn.disabled = true;
+    out.textContent = "正在计算 2-RC 热响应与扩展老化…";
+    try {
+      const r = await API.post("/api/physics/compare", {
+        hvac_cop: Number($("#v30-cop", root).value) || 3.0,
+        hvac_setpoint_c: Number($("#v30-setp", root).value) || 28.0,
+        enable_temp_aging: $("#v30-ta", root).checked,
+        enable_calendar_aging: $("#v30-ca", root).checked,
+        enable_self_discharge: $("#v30-sd", root).checked,
+      });
+      out.innerHTML = `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;">`
+        + `<div><span style="color:var(--text-3);">1-RC / 2-RC 最高温</span><br><b class="num">${r.rc1.max_temp_c.toFixed(1)} / ${r.rc2.max_core_temp_c.toFixed(1)} ℃</b></div>`
+        + `<div><span style="color:var(--text-3);">HVAC 耗电 / 成本</span><br><b class="num">${r.rc2.hvac_energy_kwh.toFixed(1)} kWh / ¥${r.rc2.hvac_cost_yuan.toFixed(1)}</b></div>`
+        + `<div><span style="color:var(--text-3);">基础 / 扩展衰减</span><br><b class="num">¥${r.degradation.base_yuan.toFixed(1)} / ¥${r.degradation.total_ext_yuan.toFixed(1)}</b></div>`
+        + `<div><span style="color:var(--text-3);">其中日历老化</span><br><b class="num">¥${r.degradation.calendar_ext_yuan.toFixed(1)}</b></div>`
+        + `<div><span style="color:var(--text-3);">基础 / 扩展净收益</span><br><b class="num">¥${r.degradation.base_net_yuan.toFixed(1)} / ¥${r.degradation.ext_net_yuan.toFixed(1)}</b></div>`
+        + `</div>`;
+      chartEl.style.display = "block";
+      const p = chartPalette();
+      const hrs = (r.rc1.temp_c || []).map((_, i) => `${String(Math.floor(i / 4)).padStart(2, "0")}:${String((i % 4) * 15).padStart(2, "0")}`);
+      mountChart(chartEl, {
+        ...chartOption(),
+        grid: { left: 48, right: 48, top: 30, bottom: 26 },
+        legend: { top: 0, textStyle: { color: p.text, fontSize: 10 } },
+        xAxis: axis({ type: "category", data: hrs, axisLabel: { ...AX_TEXT(), interval: 11 } }),
+        yAxis: [
+          axis({ type: "value", name: "℃", nameTextStyle: { color: p.title, fontSize: 9.5 } }),
+          axis({ type: "value", name: "kW", nameTextStyle: { color: p.title, fontSize: 9.5 }, splitLine: { show: false } }),
+        ],
+        series: [
+          { name: "1-RC 温度", type: "line", data: r.rc1.temp_c, symbol: "none", itemStyle: { color: p.text }, lineStyle: { color: p.text, width: 1.3, type: "dashed" } },
+          { name: "2-RC 核心温", type: "line", data: r.rc2.core_temp_c, symbol: "none", itemStyle: { color: "#dc2626" }, lineStyle: { color: "#dc2626", width: 1.8 } },
+          { name: "2-RC 壳体温", type: "line", data: r.rc2.surf_temp_c, symbol: "none", itemStyle: { color: "#d97706" }, lineStyle: { color: "#d97706", width: 1.4 } },
+          { name: "HVAC 功率", type: "bar", yAxisIndex: 1, data: r.rc2.hvac_power_kw, itemStyle: { color: p.charge, opacity: 0.35 } },
+        ],
+      });
+      toast("2-RC 与扩展老化对比完成", "ok");
+    } catch (e) {
+      out.textContent = "对比失败：" + (e.message || "未知错误");
+    } finally {
+      physBtn.disabled = false;
+    }
+  });
 }
 
 function mountThermalCharts(root, d) {
@@ -794,7 +931,16 @@ async function renderSettings(root) {
   }
 }
 async function _renderSettings(root) {
-  const mp = await API.get("/api/providers");
+  const isAdmin = (State.boot.role || "admin") === "admin";
+  let mp = { providers: [], active: "" };
+  let userList = [];
+  if (isAdmin) {
+    try { mp = await API.get("/api/providers"); } catch (_e) { mp = { providers: [], active: "" }; }
+    try {
+      const ur = await API.get("/api/auth/users");
+      userList = ur.users || [];
+    } catch (_e) { userList = []; }
+  }
   const p = State.boot.params;
   const lp = mp.llm_params;
   const edit = mp.providers.find((x) => x.id === (State.mpEditId || mp.active_id)) || mp.providers[0];
@@ -1219,6 +1365,37 @@ const fmtPath = (f) => { const m = /\(([^)]+)\)/.exec(String(f || "")); return m
     await API.post("/api/params", { orchestrator: "Python", clear_cache: true });
     State.boot.params.orchestrator = "Python"; App.renderPage("settings", true);
   });
+  // v3.0 角色与账户管理卡片
+  const roleBox = document.createElement("div");
+  roleBox.className = "panel-card";
+  roleBox.style.marginTop = "16px";
+  roleBox.innerHTML = `<div class="panel-title">${ico("shield")} 当前会话与 RBAC 账户（v3.0）</div>`
+    + `<div style="font-size:12.5px;color:var(--text-2);margin-bottom:8px;">当前登录：<b>${esc(State.boot.username || "admin")}</b> · 角色：<span class="status-tag st-ok">${esc(State.boot.role || "admin")}</span></div>`
+    + (isAdmin
+      ? `<div style="font-size:12px;color:var(--text-3);margin-bottom:8px;">已注册账户：${userList.map((u) => `<code>${esc(u.username)}</code>(${esc(u.role)})`).join("、") || "仅主管理员"}</div>`
+        + `<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:12.5px;">`
+        + `<input id="u-name" class="input" placeholder="用户名" style="width:110px;">`
+        + `<input id="u-pwd" class="input" type="password" placeholder="口令(≥8位)" style="width:120px;">`
+        + `<select id="u-role" class="input" style="width:105px;"><option value="viewer">viewer</option><option value="operator">operator</option><option value="admin">admin</option></select>`
+        + `<button class="btn btn-sm" id="u-add">${ico("plus")} 添加/更新</button>`
+        + `<span id="u-msg" style="color:var(--text-3);"></span></div>`
+      : `<div style="font-size:12px;color:var(--text-3);">非管理员角色仅可查看与按权限操作，供应商与多用户管理受 RBAC 保护。</div>`);
+  root.appendChild(roleBox);
+  const uAdd = $("#u-add", root);
+  if (uAdd) uAdd.addEventListener("click", async () => {
+    const msg = $("#u-msg", root);
+    try {
+      await API.post("/api/auth/users", {
+        username: $("#u-name", root).value.trim(),
+        password: $("#u-pwd", root).value,
+        role: $("#u-role", root).value,
+      });
+      toast("账户已保存", "ok");
+      App.renderPage("settings", true);
+    } catch (e) {
+      msg.textContent = e.message || "保存失败";
+    }
+  });
 }
 
 /* 收集设置页参数（保存配置前调用） */
@@ -1419,6 +1596,21 @@ async function renderTraces(root) {
         </div>
         <div id="v22-qf-chart" style="width:100%;height:210px;margin-top:8px;"></div>
       </div>
+
+      <div class="panel-card" id="v30-search-card" style="grid-column:1 / -1;">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+          <span style="font-weight:600;">${ico("search")} AI 参数寻优试算（v3.0 · 需管理员采纳）</span>
+          <span id="v30-search-badge" class="status-tag st-ok" style="display:none;"></span>
+        </div>
+        <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;font-size:12.5px;">
+          <label>候选步数 <input id="v30-s-steps" type="number" min="1" max="8" value="4" class="input" style="width:68px;margin-left:4px;"></label>
+          <button class="btn btn-sm" id="v30-s-run">${ico("play")} 启动限时寻优试算</button>
+          <button class="btn btn-sm" id="v30-s-approve" style="display:none;">${ico("check")} 采纳已复验胜出参数</button>
+        </div>
+        <div id="v30-s-out" style="margin-top:8px;font-size:12.5px;color:var(--text-2);">
+          使用 ParameterSearchAgent 先粗搜后独立复验，未通过安全校验或未获 admin 审批不会写入系统参数。
+        </div>
+      </div>
     </div>`;
 
   const saveBtn = $("#v22-save-params", root);
@@ -1514,6 +1706,52 @@ async function renderTraces(root) {
     } catch (e) {
       badge.textContent = "失败";
       out.textContent = "预测失败：" + (e.message || "未知错误");
+    }
+  });
+
+  const sBtn = $("#v30-s-run", root);
+  const sApprove = $("#v30-s-approve", root);
+  let _winnerParams = null;
+  if (sBtn) sBtn.addEventListener("click", async () => {
+    const out = $("#v30-s-out", root);
+    const badge = $("#v30-search-badge", root);
+    sBtn.disabled = true;
+    sApprove.style.display = "none";
+    out.textContent = "正在执行候选提案与独立复验…";
+    try {
+      const r = await API.post("/api/search/run", {
+        max_steps: Number($("#v30-s-steps", root).value) || 4,
+        search_steps: 24,
+        verify_steps: 96,
+      });
+      badge.style.display = "inline-flex";
+      badge.className = "status-tag " + (r.agent_won ? "st-ok" : "st-warn");
+      badge.textContent = r.agent_won ? `胜出 +¥${r.improvement_yuan}` : "保持默认";
+      const rows = (r.candidates || []).slice(0, 6).map((c) => (
+        `<tr><td>${esc(c.source)}/${esc(c.stage)}</td><td class="r num">¥${Number(c.net_revenue_yuan).toFixed(1)}</td>`
+        + `<td class="r num">${Number(c.max_temp_c).toFixed(1)}℃</td><td>${c.safe && c.feasible ? "通过" : "拒绝"}</td></tr>`
+      )).join("");
+      out.innerHTML = `<div style="margin-bottom:6px;">${esc(r.verdict || "")}（耗时 ${r.elapsed_s}s）</div>`
+        + `<table class="dtable"><thead><tr><th>来源/阶段</th><th class="r">净收益</th><th class="r">最高温</th><th>校验</th></tr></thead><tbody>${rows}</tbody></table>`;
+      if (r.agent_won && r.winner_params && Object.keys(r.winner_params).length && (State.boot.role || "admin") === "admin") {
+        _winnerParams = r.winner_params;
+        sApprove.style.display = "inline-flex";
+      }
+      toast("参数寻优试算完成", "ok");
+    } catch (e) {
+      out.textContent = "寻优失败：" + (e.message || "未知错误");
+    } finally {
+      sBtn.disabled = false;
+    }
+  });
+  if (sApprove) sApprove.addEventListener("click", async () => {
+    if (!_winnerParams) return;
+    try {
+      await API.post("/api/search/approve", { params: _winnerParams });
+      toast("已采纳胜出参数，请重新求解", "ok");
+      sApprove.style.display = "none";
+    } catch (e) {
+      toast("采纳失败：" + (e.message || "权限不足"), "err");
     }
   });
 

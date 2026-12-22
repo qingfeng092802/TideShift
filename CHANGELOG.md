@@ -3,6 +3,24 @@
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本（SemVer）。
 唯一版本号来源：`src/__init__.py` 的 `__version__`。
 
+## [3.0.0] - 2026-12-22
+
+完成 `v3.0` 升级方案第一期（Phase 3.0 存量工程收口 + Phase 3.1 光储充一体化与可平移负荷），默认开关保持向后兼容，核心运行零新增强制依赖。
+
+### 新增（Added）
+
+- **Phase 3.0 RBAC 路由级强制鉴权与多用户兼容**：
+  - `backend/auth.py`：支持可选 `users` 多用户映射（`viewer` / `operator` / `admin`），无 `users` 字段的老 `auth.json` 自动视为单账户 `admin`；新增 `role_of()`、`list_users()`、`upsert_user()`、`delete_user()` 与按用户 `must_change(username)`。
+  - `backend/server.py`：实现 `require_permission(action)` 依赖并挂载至全部受保护业务路由，越权返回 `403` 并写入链式哈希审计链；新增 `GET/POST/DELETE /api/auth/users`。
+  - `backend/server.py` & `web/js/pages.js`：将 2-RC HVAC 与扩展老化对比（`POST /api/physics/compare`）、AI 参数寻优试算与管理员审批（`POST /api/search/run`、`POST /api/search/approve`）接入后端 API 与前端看板；系统设置页兼容非管理员角色并新增 RBAC 会话与账户管理卡。
+  - `pyproject.toml`：在 `[project.optional-dependencies]` 预留 `redis`、`edge`、`postgres`、`ocpp` 可选分组。
+- **Phase 3.1 光储充一体化与可平移负荷**：
+  - 新增 `src/models/pv_model.py`（零依赖光伏出力估算与校验）及 `src/utils/config.py` 中 `PVConfig`、`DeferrableLoadConfig`、`TransformerConfig`。
+  - `src/agents/storage_optimization_agent.py`：`highspy` 主路径与 `PuLP` 回退路径同源实现光伏消纳、弃光惩罚、防逆流限制、可平移负荷/EV 柔性充电与受电变压器总容量约束（常规正价差 **0 新增二进制变量**；仅上网电价高于购电价时按需启用互斥二进制）。
+  - `src/utils/demand_charge.py` 扩展 `grid_import_kw()` 并新增 `check_backfeed_violation()`；`src/data/upload_adapter.py` 兼容 `pv_kw` / `ev_load_kw` / `export_price` 可选列。
+  - 新增 `POST /api/microgrid/simulate` 与「充放电调度」页「光储充协同与可平移负荷（v3.0）」交互卡片与 ECharts 曲线。
+- 同步升级 `src/__init__.py`、`web/index.html`、`README.md`、`README.en.md` 至 `3.0.0`。
+
 ## [2.2.0] - 2026-12-22
 
 将 `v2.1.0` 新增后端能力接入 Web 控制台并完成远端 GitHub 历史衔接。

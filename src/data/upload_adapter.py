@@ -12,6 +12,9 @@ UPLOAD_COL_ALIASES = {
                            "电价", "分时电价", "电费"),
     "ambient_temp_c": ("ambient_temp_c", "ambient_temp", "temperature", "temp",
                        "温度", "环境温度", "气温"),
+    "pv_kw": ("pv_kw", "pv", "solar_kw", "pv_power_kw", "光伏", "光伏出力"),
+    "ev_load_kw": ("ev_load_kw", "ev_kw", "charging_kw", "充电负荷", "充电桩功率"),
+    "export_price": ("export_price", "feed_in_tariff", "sell_price", "上网电价"),
 }
 
 _MONTH_BASE_TEMP = {1: 5, 2: 8, 3: 14, 4: 20, 5: 25, 6: 29,
@@ -177,6 +180,13 @@ def validate_load_dataset(df: pd.DataFrame, *, expected_step_min: int = 15) -> d
     if median_step > 0 and abs(median_step - expected_step_min) > 1e-3:
         issues.append(f"中位采样步长为 {median_step:.1f} min，预期 {expected_step_min} min")
 
+    negative_pv = 0
+    if "pv_kw" in df.columns:
+        pv_vals = pd.to_numeric(df["pv_kw"], errors="coerce")
+        negative_pv = int((pv_vals < 0).sum())
+        if negative_pv > 0:
+            issues.append(f"存在 {negative_pv} 个负光伏出力值")
+
     return {
         "ok": len(issues) == 0,
         "rows": int(len(df)),
@@ -184,6 +194,8 @@ def validate_load_dataset(df: pd.DataFrame, *, expected_step_min: int = 15) -> d
         "duplicate_timestamps": dup_ts,
         "missing_load_ratio": round(missing_load / max(1, len(df)), 4),
         "negative_load_rows": negative_load,
+        "negative_pv_rows": negative_pv,
+        "has_pv_col": "pv_kw" in df.columns,
         "zero_load_rows": zero_load,
         "median_step_min": round(median_step, 2),
         "irregular_step_count": irregular_steps,
