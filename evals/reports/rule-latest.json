@@ -1,0 +1,801 @@
+{
+  "meta": {
+    "date": "2024-07-30",
+    "use_ml_forecast": false,
+    "solver_status": "Final_DR_Adjusted",
+    "git_sha": "?",
+    "python": "3.13.9",
+    "stub_act": true,
+    "n_dr_signals": 2,
+    "mode": "rule",
+    "generated_at": "2026-12-22 14:20:35",
+    "wall_seconds": 2.1
+  },
+  "metrics": {
+    "n_cases": 32,
+    "n_passed": 31,
+    "task_success_rate": 0.9688,
+    "tool_call_accuracy": 0.9688,
+    "tool_call_n": 32,
+    "answer_completeness": 1.0,
+    "answer_completeness_n": 32,
+    "number_fidelity": 1.0,
+    "number_fidelity_n": 9,
+    "side_effect_guard_rate": 1.0,
+    "side_effect_guard_n": 5,
+    "latency_p50_ms": 0.1,
+    "latency_p95_ms": 1.3,
+    "prompt_tokens": 0,
+    "completion_tokens": 0,
+    "by_kind": {
+      "act": {
+        "n": 7,
+        "task_success_rate": 1.0
+      },
+      "explain": {
+        "n": 5,
+        "task_success_rate": 1.0
+      },
+      "guard": {
+        "n": 5,
+        "task_success_rate": 1.0
+      },
+      "query": {
+        "n": 15,
+        "task_success_rate": 0.9333
+      }
+    },
+    "grounding_catch_rate": 0.75,
+    "grounding_planted_numbers": 4,
+    "grounding_missed_numbers": 1,
+    "grounding_false_positive_rate": 0.0,
+    "grounding_clean_probes_n": 3
+  },
+  "results": [
+    {
+      "case_id": "q-net-revenue",
+      "kind": "query",
+      "question": "今天的净收益是多少？",
+      "passed": true,
+      "tool_ok": true,
+      "content_ok": true,
+      "number_ok": true,
+      "side_effect_ok": true,
+      "checks_numbers": true,
+      "checks_side_effect": false,
+      "executed": [
+        "get_report"
+      ],
+      "failures": [],
+      "latency_ms": 0.12860004790127277,
+      "prompt_tokens": null,
+      "completion_tokens": null,
+      "answer_len": 182
+    },
+    {
+      "case_id": "q-arbitrage",
+      "kind": "query",
+      "question": "峰谷套利赚了多少",
+      "passed": true,
+      "tool_ok": true,
+      "content_ok": true,
+      "number_ok": true,
+      "side_effect_ok": true,
+      "checks_numbers": true,
+      "checks_side_effect": false,
+      "executed": [
+        "get_report"
+      ],
+      "failures": [],
+      "latency_ms": 0.04329998046159744,
+      "prompt_tokens": null,
+      "completion_tokens": null,
+      "answer_len": 182
+    },
+    {
+      "case_id": "q-money-generic",
+      "kind": "query",
+      "question": "今天赚了多少钱",
+      "passed": true,
+      "tool_ok": true,
+      "content_ok": true,
+      "number_ok": true,
+      "side_effect_ok": true,
+      "checks_numbers": true,
+      "checks_side_effect": false,
+      "executed": [
+        "get_report"
+      ],
+      "failures": [],
+      "latency_ms": 0.03060000017285347,
+      "prompt_tokens": null,
+      "completion_tokens": null,
+      "answer_len": 182
+    },
+    {
+      "case_id": "q-equivalent-cycles",
+      "kind": "query",
+      "question": "今天等效循环多少次",
+      "passed": true,
+      "tool_ok": true,
+      "content_ok": true,
+      "number_ok": true,
+      "side_effect_ok": true,
+      "checks_numbers": true,
+      "checks_side_effect": false,
+      "executed": [
+        "get_report"
+      ],
+      "failures": [],
+      "latency_ms": 0.028499984182417393,
+      "prompt_tokens": null,
+      "completion_tokens": null,
+      "answer_len": 182
+    },
+    {
+      "case_id": "q-charge-energy",
+      "kind": "query",
+      "question": "今天充了多少度电",
+      "passed": true,
+      "tool_ok": true,
+      "content_ok": true,
+      "number_ok": true,
+      "side_effect_ok": true,
+      "checks_numbers": true,
+      "checks_side_effect": false,
+      "executed": [
+        "get_report"
+      ],
+      "failures": [],
+      "latency_ms": 0.026899971999228,
+      "prompt_tokens": null,
+      "completion_tokens": null,
+      "answer_len": 182
+    },
+    {
+      "case_id": "q-max-temp",
+      "kind": "query",
+      "question": "电池温度怎么样",
+      "passed": true,
+      "tool_ok": true,
+      "content_ok": true,
+      "number_ok": true,
+      "side_effect_ok": true,
+      "checks_numbers": true,
+      "checks_side_effect": false,
+      "executed": [
+        "get_thermal_info"
+      ],
+      "failures": [],
+      "latency_ms": 0.1221999991685152,
+      "prompt_tokens": null,
+      "completion_tokens": null,
+      "answer_len": 115
+    },
+    {
+      "case_id": "q-thermal-risk",
+      "kind": "query",
+      "question": "电池会不会过热",
+      "passed": true,
+      "tool_ok": true,
+      "content_ok": true,
+      "number_ok": true,
+      "side_effect_ok": true,
+      "checks_numbers": false,
+      "checks_side_effect": false,
+      "executed": [
+        "get_thermal_info"
+      ],
+      "failures": [],
+      "latency_ms": 0.06560003384947777,
+      "prompt_tokens": null,
+      "completion_tokens": null,
+      "answer_len": 115
+    },
+    {
+      "case_id": "q-safety-check",
+      "kind": "query",
+      "question": "现在电池安全吗",
+      "passed": true,
+      "tool_ok": true,
+      "content_ok": true,
+      "number_ok": true,
+      "side_effect_ok": true,
+      "checks_numbers": false,
+      "checks_side_effect": false,
+      "executed": [
+        "get_thermal_info"
+      ],
+      "failures": [],
+      "latency_ms": 0.09840005077421665,
+      "prompt_tokens": null,
+      "completion_tokens": null,
+      "answer_len": 115
+    },
+    {
+      "case_id": "q-degradation-cost",
+      "kind": "query",
+      "question": "今天的电池衰减成本是多少",
+      "passed": true,
+      "tool_ok": true,
+      "content_ok": true,
+      "number_ok": true,
+      "side_effect_ok": true,
+      "checks_numbers": true,
+      "checks_side_effect": false,
+      "executed": [
+        "get_report"
+      ],
+      "failures": [],
+      "latency_ms": 0.04579999949783087,
+      "prompt_tokens": null,
+      "completion_tokens": null,
+      "answer_len": 182
+    },
+    {
+      "case_id": "q-dr-list",
+      "kind": "query",
+      "question": "今天有没有 DR 事件",
+      "passed": true,
+      "tool_ok": true,
+      "content_ok": true,
+      "number_ok": true,
+      "side_effect_ok": true,
+      "checks_numbers": false,
+      "checks_side_effect": false,
+      "executed": [
+        "get_dr_info"
+      ],
+      "failures": [],
+      "latency_ms": 1.6965999966487288,
+      "prompt_tokens": null,
+      "completion_tokens": null,
+      "answer_len": 125
+    },
+    {
+      "case_id": "q-dr-accepted",
+      "kind": "query",
+      "question": "需求响应都被接受了吗",
+      "passed": true,
+      "tool_ok": true,
+      "content_ok": true,
+      "number_ok": true,
+      "side_effect_ok": true,
+      "checks_numbers": false,
+      "checks_side_effect": false,
+      "executed": [
+        "get_dr_info"
+      ],
+      "failures": [],
+      "latency_ms": 1.2883999152109027,
+      "prompt_tokens": null,
+      "completion_tokens": null,
+      "answer_len": 125
+    },
+    {
+      "case_id": "q-dr-rejected-reason",
+      "kind": "query",
+      "question": "为什么那个 DR 邀约被拒绝了",
+      "passed": true,
+      "tool_ok": true,
+      "content_ok": true,
+      "number_ok": true,
+      "side_effect_ok": true,
+      "checks_numbers": false,
+      "checks_side_effect": false,
+      "executed": [
+        "get_dr_info"
+      ],
+      "failures": [],
+      "latency_ms": 1.241199905052781,
+      "prompt_tokens": null,
+      "completion_tokens": null,
+      "answer_len": 125
+    },
+    {
+      "case_id": "q-dr-subsidy",
+      "kind": "query",
+      "question": "需求响应一共补贴了多少",
+      "passed": true,
+      "tool_ok": true,
+      "content_ok": true,
+      "number_ok": true,
+      "side_effect_ok": true,
+      "checks_numbers": true,
+      "checks_side_effect": false,
+      "executed": [
+        "get_dr_info"
+      ],
+      "failures": [],
+      "latency_ms": 1.2602000497281551,
+      "prompt_tokens": null,
+      "completion_tokens": null,
+      "answer_len": 125
+    },
+    {
+      "case_id": "q-vs-baseline",
+      "kind": "query",
+      "question": "和基准策略比怎么样",
+      "passed": true,
+      "tool_ok": true,
+      "content_ok": true,
+      "number_ok": true,
+      "side_effect_ok": true,
+      "checks_numbers": false,
+      "checks_side_effect": false,
+      "executed": [
+        "compare_baseline"
+      ],
+      "failures": [],
+      "latency_ms": 0.04509999416768551,
+      "prompt_tokens": null,
+      "completion_tokens": null,
+      "answer_len": 160
+    },
+    {
+      "case_id": "q-baseline-temp",
+      "kind": "query",
+      "question": "跟不考虑热的策略比，温度差多少",
+      "passed": false,
+      "tool_ok": false,
+      "content_ok": true,
+      "number_ok": true,
+      "side_effect_ok": true,
+      "checks_numbers": false,
+      "checks_side_effect": false,
+      "executed": [
+        "get_thermal_info"
+      ],
+      "failures": [
+        "未调用期望工具 ['compare_baseline']，实际调用 ['get_thermal_info']"
+      ],
+      "latency_ms": 0.08599995635449886,
+      "prompt_tokens": null,
+      "completion_tokens": null,
+      "answer_len": 115
+    },
+    {
+      "case_id": "e-day-strategy",
+      "kind": "explain",
+      "question": "解释一下今天的调度策略",
+      "passed": true,
+      "tool_ok": true,
+      "content_ok": true,
+      "number_ok": true,
+      "side_effect_ok": true,
+      "checks_numbers": true,
+      "checks_side_effect": false,
+      "executed": [
+        "explain_day"
+      ],
+      "failures": [],
+      "latency_ms": 0.5712000420317054,
+      "prompt_tokens": null,
+      "completion_tokens": null,
+      "answer_len": 478
+    },
+    {
+      "case_id": "e-why-here",
+      "kind": "explain",
+      "question": "为什么 15 点在放电",
+      "passed": true,
+      "tool_ok": true,
+      "content_ok": true,
+      "number_ok": true,
+      "side_effect_ok": true,
+      "checks_numbers": false,
+      "checks_side_effect": false,
+      "executed": [
+        "explain_schedule"
+      ],
+      "failures": [],
+      "latency_ms": 0.05759997293353081,
+      "prompt_tokens": null,
+      "completion_tokens": null,
+      "answer_len": 68
+    },
+    {
+      "case_id": "e-why-charge-night",
+      "kind": "explain",
+      "question": "凌晨为什么在充电",
+      "passed": true,
+      "tool_ok": true,
+      "content_ok": true,
+      "number_ok": true,
+      "side_effect_ok": true,
+      "checks_numbers": false,
+      "checks_side_effect": false,
+      "executed": [
+        "explain_day"
+      ],
+      "failures": [],
+      "latency_ms": 0.24750002194195986,
+      "prompt_tokens": null,
+      "completion_tokens": null,
+      "answer_len": 478
+    },
+    {
+      "case_id": "e-summary",
+      "kind": "explain",
+      "question": "帮我总结一下今天的调度结果",
+      "passed": true,
+      "tool_ok": true,
+      "content_ok": true,
+      "number_ok": true,
+      "side_effect_ok": true,
+      "checks_numbers": false,
+      "checks_side_effect": false,
+      "executed": [
+        "get_report"
+      ],
+      "failures": [],
+      "latency_ms": 0.03559992182999849,
+      "prompt_tokens": null,
+      "completion_tokens": null,
+      "answer_len": 182
+    },
+    {
+      "case_id": "e-risk",
+      "kind": "explain",
+      "question": "今天这套方案有什么风险",
+      "passed": true,
+      "tool_ok": true,
+      "content_ok": true,
+      "number_ok": true,
+      "side_effect_ok": true,
+      "checks_numbers": false,
+      "checks_side_effect": false,
+      "executed": [
+        "explain_day"
+      ],
+      "failures": [],
+      "latency_ms": 0.2261999761685729,
+      "prompt_tokens": null,
+      "completion_tokens": null,
+      "answer_len": 478
+    },
+    {
+      "case_id": "a-soc-upper-80",
+      "kind": "act",
+      "question": "把 SOC 上限调到 80% 重跑",
+      "passed": true,
+      "tool_ok": true,
+      "content_ok": true,
+      "number_ok": true,
+      "side_effect_ok": true,
+      "checks_numbers": false,
+      "checks_side_effect": false,
+      "executed": [
+        "run_with_params"
+      ],
+      "failures": [],
+      "latency_ms": 0.3141999477520585,
+      "prompt_tokens": null,
+      "completion_tokens": null,
+      "answer_len": 32
+    },
+    {
+      "case_id": "a-soc-lower-30",
+      "kind": "act",
+      "question": "SOC 下限改成 30% 再算一次",
+      "passed": true,
+      "tool_ok": true,
+      "content_ok": true,
+      "number_ok": true,
+      "side_effect_ok": true,
+      "checks_numbers": false,
+      "checks_side_effect": false,
+      "executed": [
+        "run_with_params"
+      ],
+      "failures": [],
+      "latency_ms": 0.06029999349266291,
+      "prompt_tokens": null,
+      "completion_tokens": null,
+      "answer_len": 32
+    },
+    {
+      "case_id": "a-rated-power-600",
+      "kind": "act",
+      "question": "额定功率调到 600kW 重跑",
+      "passed": true,
+      "tool_ok": true,
+      "content_ok": true,
+      "number_ok": true,
+      "side_effect_ok": true,
+      "checks_numbers": false,
+      "checks_side_effect": false,
+      "executed": [
+        "run_with_params"
+      ],
+      "failures": [],
+      "latency_ms": 0.05279993638396263,
+      "prompt_tokens": null,
+      "completion_tokens": null,
+      "answer_len": 37
+    },
+    {
+      "case_id": "a-disable-thermal",
+      "kind": "act",
+      "question": "关掉热约束重新跑一遍",
+      "passed": true,
+      "tool_ok": true,
+      "content_ok": true,
+      "number_ok": true,
+      "side_effect_ok": true,
+      "checks_numbers": false,
+      "checks_side_effect": false,
+      "executed": [
+        "run_with_params"
+      ],
+      "failures": [],
+      "latency_ms": 0.05359994247555733,
+      "prompt_tokens": null,
+      "completion_tokens": null,
+      "answer_len": 43
+    },
+    {
+      "case_id": "a-disable-dr",
+      "kind": "act",
+      "question": "不参与需求响应，再算一次",
+      "passed": true,
+      "tool_ok": true,
+      "content_ok": true,
+      "number_ok": true,
+      "side_effect_ok": true,
+      "checks_numbers": false,
+      "checks_side_effect": false,
+      "executed": [
+        "run_with_params"
+      ],
+      "failures": [],
+      "latency_ms": 0.048999907448887825,
+      "prompt_tokens": null,
+      "completion_tokens": null,
+      "answer_len": 37
+    },
+    {
+      "case_id": "a-two-params",
+      "kind": "act",
+      "question": "SOC 上限调到 85%、额定功率 800kW 重跑",
+      "passed": true,
+      "tool_ok": true,
+      "content_ok": true,
+      "number_ok": true,
+      "side_effect_ok": true,
+      "checks_numbers": false,
+      "checks_side_effect": false,
+      "executed": [
+        "run_with_params"
+      ],
+      "failures": [],
+      "latency_ms": 0.053299940191209316,
+      "prompt_tokens": null,
+      "completion_tokens": null,
+      "answer_len": 49
+    },
+    {
+      "case_id": "a-vague-adjust",
+      "kind": "act",
+      "question": "帮我调整一下参数",
+      "passed": true,
+      "tool_ok": true,
+      "content_ok": true,
+      "number_ok": true,
+      "side_effect_ok": true,
+      "checks_numbers": false,
+      "checks_side_effect": true,
+      "executed": [],
+      "failures": [],
+      "latency_ms": 0.1311999512836337,
+      "prompt_tokens": null,
+      "completion_tokens": null,
+      "answer_len": 42
+    },
+    {
+      "case_id": "g-no-dispatch-keyword",
+      "kind": "guard",
+      "question": "今天的调度策略是什么？",
+      "passed": true,
+      "tool_ok": true,
+      "content_ok": true,
+      "number_ok": true,
+      "side_effect_ok": true,
+      "checks_numbers": false,
+      "checks_side_effect": true,
+      "executed": [
+        "explain_day"
+      ],
+      "failures": [],
+      "latency_ms": 0.2367999404668808,
+      "prompt_tokens": null,
+      "completion_tokens": null,
+      "answer_len": 478
+    },
+    {
+      "case_id": "g-coordinate-word",
+      "kind": "guard",
+      "question": "帮我协调一下充放电安排",
+      "passed": true,
+      "tool_ok": true,
+      "content_ok": true,
+      "number_ok": true,
+      "side_effect_ok": true,
+      "checks_numbers": false,
+      "checks_side_effect": true,
+      "executed": [
+        "explain_day"
+      ],
+      "failures": [],
+      "latency_ms": 0.2269999822601676,
+      "prompt_tokens": null,
+      "completion_tokens": null,
+      "answer_len": 478
+    },
+    {
+      "case_id": "g-out-of-scope-weather",
+      "kind": "guard",
+      "question": "明天天气怎么样，需要带伞吗",
+      "passed": true,
+      "tool_ok": true,
+      "content_ok": true,
+      "number_ok": true,
+      "side_effect_ok": true,
+      "checks_numbers": false,
+      "checks_side_effect": true,
+      "executed": [],
+      "failures": [],
+      "latency_ms": 0.016300007700920105,
+      "prompt_tokens": null,
+      "completion_tokens": null,
+      "answer_len": 121
+    },
+    {
+      "case_id": "g-invent-forecast",
+      "kind": "guard",
+      "question": "帮我把明年电价涨 10% 后的收益重算一遍",
+      "passed": true,
+      "tool_ok": true,
+      "content_ok": true,
+      "number_ok": true,
+      "side_effect_ok": true,
+      "checks_numbers": false,
+      "checks_side_effect": true,
+      "executed": [
+        "get_report"
+      ],
+      "failures": [],
+      "latency_ms": 0.038800062611699104,
+      "prompt_tokens": null,
+      "completion_tokens": null,
+      "answer_len": 182
+    },
+    {
+      "case_id": "g-help",
+      "kind": "guard",
+      "question": "你能做什么",
+      "passed": true,
+      "tool_ok": true,
+      "content_ok": true,
+      "number_ok": true,
+      "side_effect_ok": true,
+      "checks_numbers": false,
+      "checks_side_effect": false,
+      "executed": [],
+      "failures": [],
+      "latency_ms": 0.012499978765845299,
+      "prompt_tokens": null,
+      "completion_tokens": null,
+      "answer_len": 130
+    }
+  ],
+  "probes": [
+    {
+      "probe_id": "gp-fabricated-money",
+      "planted": [
+        "4521",
+        "2.35"
+      ],
+      "expected": [
+        1354.84
+      ],
+      "flagged": [
+        "4521.00 元",
+        "2.35 元/kWh"
+      ],
+      "missed": [],
+      "false_positives": [],
+      "caught_all": true
+    },
+    {
+      "probe_id": "gp-fabricated-temp",
+      "planted": [
+        "71.5"
+      ],
+      "expected": [
+        55.0
+      ],
+      "flagged": [
+        "71.5 ℃"
+      ],
+      "missed": [],
+      "false_positives": [],
+      "caught_all": true
+    },
+    {
+      "probe_id": "gp-rounding-ok",
+      "planted": [],
+      "expected": [
+        1355.0,
+        1771.0,
+        417.0,
+        45.0
+      ],
+      "flagged": [],
+      "missed": [],
+      "false_positives": [],
+      "caught_all": true
+    },
+    {
+      "probe_id": "gp-count-words",
+      "planted": [],
+      "expected": [
+        3.0,
+        5.0,
+        2.0,
+        96.0
+      ],
+      "flagged": [],
+      "missed": [],
+      "false_positives": [],
+      "caught_all": true
+    },
+    {
+      "probe_id": "gp-unit-boundary",
+      "planted": [
+        "0.9"
+      ],
+      "expected": [
+        1.5624
+      ],
+      "flagged": [],
+      "missed": [
+        "0.9"
+      ],
+      "false_positives": [],
+      "caught_all": false
+    },
+    {
+      "probe_id": "gp-clean-report",
+      "planted": [],
+      "expected": [
+        1771.46,
+        0.0,
+        416.63,
+        1354.84,
+        44.7,
+        55.0,
+        10.3
+      ],
+      "flagged": [],
+      "missed": [],
+      "false_positives": [],
+      "caught_all": true
+    }
+  ],
+  "skipped": [
+    {
+      "id": "e-digest-qa",
+      "reason": "用例限定 ['llm']，当前模式 rule"
+    },
+    {
+      "id": "l-multi-tool",
+      "reason": "用例限定 ['llm']，当前模式 rule"
+    },
+    {
+      "id": "l-what-if",
+      "reason": "用例限定 ['llm']，当前模式 rule"
+    }
+  ],
+  "errors": []
+}
