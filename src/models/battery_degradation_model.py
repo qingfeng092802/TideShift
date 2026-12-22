@@ -41,11 +41,11 @@
 """
 import math
 from dataclasses import dataclass
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 import numpy as np
 
-from src.utils.config import BatteryConfig, active_config
+from src.utils.config import BatteryConfig, WarrantyConfig, active_config
 
 # SOC 分段衰减的默认边界（与 BatteryConfig.degradation_coeff 键一一对应）
 _SOC_BAND_KEYS: Tuple[Tuple[float, float, str], ...] = (
@@ -396,3 +396,35 @@ def compute_degradation_extended(
         "soc_trajectory": soc,
         "equivalent_cycles": base.equivalent_cycles,
     }
+
+
+def effective_life_years(
+    annual_eq_cycles: float,
+    *,
+    warranty: Optional[WarrantyConfig] = None,
+) -> Tuple[float, bool]:
+    """返回 (受保修与日历年限共同约束的实际寿命年数, 是否触发循环寿命封顶)。"""
+    w = warranty or active_config().warranty
+    cal_life = max(0.1, float(w.calendar_life_years))
+    cyc = max(float(annual_eq_cycles), 1e-6)
+    cyc_life = max(0.1, float(w.warranty_cycles)) / cyc
+    if cyc_life < cal_life:
+        return round(cyc_life, 4), True
+    return round(cal_life, 4), False
+
+
+def capacity_fade_curve(
+    years: int,
+    *,
+    eol_soh_ratio: float = 0.80,
+    life_years: Optional[float] = None,
+) -> np.ndarray:
+    """生成第 1..years 年初的可用容量 SOH 比例曲线（线性退化至 EOL）。"""
+    n = int(years)
+    if n <= 0:
+        return np.empty(0, dtype=float)
+    eol = min(max(float(eol_soh_ratio), 0.1), 1.0)
+    span = float(life_years) if life_years is not None and life_years > 0 else float(n)
+    idx = np.arange(n, dtype=float)
+    fade = 1.0 - (1.0 - eol) * np.clip(idx / max(span, 1e-6), 0.0, 1.0)
+    return fade

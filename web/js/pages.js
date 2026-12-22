@@ -1797,12 +1797,200 @@ async function renderTraces(root) {
   }));
 }
 
+function renderSizingAndBilling(root) {
+  const months = Array.from(new Set((State.boot.dates || []).map((d) => String(d).slice(0, 7)))).sort();
+  const defMonth = months[0] || "2024-07";
+  root.innerHTML = `
+    <div class="page-title">选型与对账</div>
+    <div class="page-subtitle">全年并发容量选型（MW/MWh · 保修吞吐耦合 · NPV/IRR/LCOS）与月度 Bid-to-Bill 守恒对账单</div>
+
+    <div class="section-title">${ico("money")} 规划期容量选型与 ROI 评估（v3.1）</div>
+    <div class="panel-card" id="v31-sizing-card">
+      <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;font-size:12.5px;">
+        <label>功率网格(MW) <input id="v31-pmw" type="text" value="0.5,1.0,1.5,2.0" class="input" style="width:128px;margin-left:4px;"></label>
+        <label>时长网格(h) <input id="v31-dur" type="text" value="1,2,3" class="input" style="width:92px;margin-left:4px;"></label>
+        <label>光伏(kWp) <input id="v31-pv" type="number" min="0" max="20000" step="100" value="0" class="input" style="width:84px;margin-left:4px;"></label>
+        <label>电池单价(元/kWh) <input id="v31-ckwh" type="number" min="100" step="50" value="800" class="input" style="width:82px;margin-left:4px;"></label>
+        <label>贴现率(%) <input id="v31-dr" type="number" min="0" max="30" step="0.5" value="6" class="input" style="width:66px;margin-left:4px;"></label>
+        <label>年限 <input id="v31-yrs" type="number" min="3" max="25" value="12" class="input" style="width:60px;margin-left:4px;"></label>
+        <label style="display:flex;align-items:center;gap:4px;cursor:pointer;"><input type="checkbox" id="v31-dem"> 含需量节省</label>
+        <button class="btn btn-sm" id="v31-sizing-run">${ico("play")} 并发运行容量选型</button>
+      </div>
+      <div id="v31-sizing-out" style="margin-top:12px;font-size:12.5px;color:var(--text-2);">
+        按典型日加权年化至 365 天，基于 HiGHS 多线程并发评估全部候选方案并按 NPV 排序。
+      </div>
+      <div id="v31-sizing-chart" style="width:100%;height:240px;margin-top:10px;display:none;"></div>
+      <div id="v31-sens-wrap" style="margin-top:10px;display:none;"></div>
+    </div>
+
+    <div class="section-title" style="margin-top:20px;">${ico("receipt")} 月度 Bid-to-Bill 结算对账单（v3.1）</div>
+    <div class="panel-card" id="v31-bill-card">
+      <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;font-size:12.5px;">
+        <label>计费月份
+          <select id="v31-month" class="input" style="width:116px;margin-left:4px;">
+            ${months.map((m) => `<option value="${esc(m)}" ${m === defMonth ? "selected" : ""}>${esc(m)}</option>`).join("")}
+          </select>
+        </label>
+        <label>基本电费口径
+          <select id="v31-mode" class="input" style="width:110px;margin-left:4px;">
+            <option value="contract" selected>合同最大需量</option>
+            <option value="actual">实际最大需量</option>
+            <option value="capacity">变压器容量</option>
+            <option value="none">单一制(无)</option>
+          </select>
+        </label>
+        <label style="display:flex;align-items:center;gap:4px;cursor:pointer;"><input type="checkbox" id="v31-bill-md"> 需量联合优化</label>
+        <button class="btn btn-sm" id="v31-bill-run">${ico("play")} 核算整月对账单</button>
+        <button class="btn btn-sm" id="v31-bill-export">${ico("download")} 导出 Excel</button>
+        <span id="v31-bill-badge" class="status-tag st-ok" style="display:none;"></span>
+      </div>
+      <div id="v31-bill-out" style="margin-top:12px;font-size:12.5px;color:var(--text-2);">
+        按尖/峰/平/谷度电费率、1583 号基本电费、DR 净额与衰减计提生成严格闭合对账单（残差 &lt; 0.01 元）。
+      </div>
+    </div>
+  `;
+
+  const fmtY = (v) => {
+    const n = Number(v || 0);
+    return (n < 0 ? "-¥" : "¥") + Math.abs(n).toLocaleString("zh-CN", { maximumFractionDigits: 0 });
+  };
+  const parseGrid = (txt) => String(txt || "").split(/[,，\s]+/).map(Number).filter((x) => Number.isFinite(x) && x > 0);
+
+  const sBtn = $("#v31-sizing-run", root);
+  sBtn.addEventListener("click", async () => {
+    const out = $("#v31-sizing-out", root);
+    const chartEl = $("#v31-sizing-chart", root);
+    const sensWrap = $("#v31-sens-wrap", root);
+    sBtn.disabled = true;
+    out.textContent = "正在多线程并发评估容量网格…";
+    try {
+      const r = await API.post("/api/sizing/run", {
+        power_mw_grid: parseGrid($("#v31-pmw", root).value),
+        duration_hours_grid: parseGrid($("#v31-dur", root).value),
+        pv_kwp: Math.max(0, Number($("#v31-pv", root).value) || 0),
+        capex_per_kwh: Number($("#v31-ckwh", root).value) || 800,
+        discount_rate_pct: Number($("#v31-dr", root).value) || 6,
+        project_years: Number($("#v31-yrs", root).value) || 12,
+        include_demand_saving: $("#v31-dem", root).checked,
+      });
+      const b = r.best;
+      const head = b
+        ? `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(135px,1fr));gap:8px;margin-bottom:10px;">`
+          + `<div><span style="color:var(--text-3);">推荐容量</span><br><b class="num">${b.power_mw}MW / ${b.energy_mwh}MWh</b></div>`
+          + `<div><span style="color:var(--text-3);">NPV</span><br><b class="num">${fmtY(b.npv_yuan)}</b></div>`
+          + `<div><span style="color:var(--text-3);">IRR</span><br><b class="num">${b.irr_pct === null ? "无正根" : b.irr_pct.toFixed(2) + "%"}</b></div>`
+          + `<div><span style="color:var(--text-3);">静态 / 动态回收期</span><br><b class="num">${b.static_payback_years ?? "—"} / ${b.dynamic_payback_years ?? "—"} 年</b></div>`
+          + `<div><span style="color:var(--text-3);">有效寿命</span><br><b class="num">${b.effective_life_years.toFixed(1)} 年${b.warranty_capped ? "(保修封顶)" : ""}</b></div>`
+          + `<div><span style="color:var(--text-3);">LCOS</span><br><b class="num">${b.lcos_yuan_per_kwh === null ? "—" : "¥" + b.lcos_yuan_per_kwh.toFixed(3) + "/kWh"}</b></div>`
+          + `</div>`
+        : "";
+      const rows = (r.candidates || []).map((c, idx) => (
+        `<tr style="${idx === 0 ? "background:var(--accent-soft);" : ""}">`
+        + `<td class="num">${c.power_mw}MW / ${c.energy_mwh}MWh</td>`
+        + `<td class="r num">${fmtY(c.capex_yuan)}</td>`
+        + `<td class="r num">${fmtY(c.year1_net_cashflow_yuan)}</td>`
+        + `<td class="r num">${c.annual_eq_cycles.toFixed(0)}</td>`
+        + `<td class="r num">${fmtY(c.npv_yuan)}</td>`
+        + `<td class="r num">${c.irr_pct === null ? "—" : c.irr_pct.toFixed(2) + "%"}</td>`
+        + `<td class="r num">${c.static_payback_years ?? "—"}</td></tr>`
+      )).join("");
+      out.innerHTML = head
+        + `<div style="font-size:11.5px;color:var(--text-3);margin-bottom:6px;">年化样本：${r.annualized_from_days} 天 → ${r.rep_days_used} 个典型日 · 耗时 ${r.elapsed_s}s</div>`
+        + `<div class="table-wrap"><table class="dtable"><thead><tr><th>配置</th><th class="r">CAPEX</th><th class="r">首年净现金流</th><th class="r">年等效循环</th><th class="r">NPV</th><th class="r">IRR</th><th class="r">静态回收(年)</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+      if (b && Array.isArray(b.cashflows)) {
+        chartEl.style.display = "block";
+        const p = chartPalette();
+        let cum = 0;
+        const cumArr = b.cashflows.map((x) => { cum += Number(x); return Math.round(cum); });
+        const yrs = b.cashflows.map((_, i) => `Y${i}`);
+        mountChart(chartEl, {
+          ...chartOption(),
+          grid: { left: 72, right: 86, top: 32, bottom: 26 },
+          legend: { top: 0, textStyle: { color: p.text, fontSize: 10 } },
+          xAxis: axis({ type: "category", data: yrs }),
+          yAxis: [
+            axis({ type: "value", name: "年度现金流(元)", nameTextStyle: { color: p.title, fontSize: 9.5 } }),
+            axis({ type: "value", name: "累计净现金流(元)", nameTextStyle: { color: p.title, fontSize: 9.5 }, splitLine: { show: false } }),
+          ],
+          series: [
+            { name: "年度净现金流", type: "bar", data: b.cashflows.map((x) => Math.round(x)), itemStyle: { color: p.charge, opacity: 0.7 } },
+            { name: "累计净现金流", type: "line", yAxisIndex: 1, data: cumArr, symbol: "circle", symbolSize: 4, itemStyle: { color: p.discharge }, lineStyle: { color: p.discharge, width: 2 } },
+          ],
+        });
+      }
+      const sm = r.sensitivity_matrix || {};
+      if (sm.npv_grid && sm.npv_grid.length) {
+        sensWrap.style.display = "block";
+        const sRows = sm.npv_grid.map((row, ri) => (
+          `<tr><td>CAPEX ×${sm.capex_scales[ri]}</td>`
+          + row.map((v) => `<td class="r num" style="color:${v >= 0 ? "var(--accent)" : "var(--danger)"};">${fmtY(v)}</td>`).join("")
+          + `</tr>`
+        )).join("");
+        sensWrap.innerHTML = `<div style="font-size:12px;font-weight:600;margin-bottom:4px;">3×3 敏感度矩阵（最优方案 NPV）</div>`
+          + `<table class="dtable"><thead><tr><th>CAPEX / 收益</th>`
+          + sm.spread_scales.map((ss) => `<th class="r">收益 ×${ss}</th>`).join("")
+          + `</tr></thead><tbody>${sRows}</tbody></table>`;
+      }
+      toast("容量选型评估完成", "ok");
+    } catch (e) {
+      out.textContent = "选型失败：" + (e.message || "未知错误");
+    } finally {
+      sBtn.disabled = false;
+    }
+  });
+
+  const bBtn = $("#v31-bill-run", root);
+  bBtn.addEventListener("click", async () => {
+    const out = $("#v31-bill-out", root);
+    const badge = $("#v31-bill-badge", root);
+    bBtn.disabled = true;
+    out.textContent = "正在并发核算整月对账单…";
+    try {
+      const r = await API.post("/api/billing/reconcile", {
+        month: $("#v31-month", root).value,
+        demand_mode: $("#v31-mode", root).value,
+        optimize_demand: $("#v31-bill-md", root).checked,
+      });
+      badge.style.display = "inline-flex";
+      badge.className = "status-tag " + (r.balanced ? "st-ok" : "st-danger");
+      badge.textContent = r.balanced ? `守恒校验通过 · 残差 ¥${r.reconciliation_error_yuan}` : `校验异常 · 残差 ¥${r.reconciliation_error_yuan}`;
+      out.innerHTML = `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(135px,1fr));gap:8px;margin-bottom:10px;">`
+        + `<div><span style="color:var(--text-3);">无储能总账单</span><br><b class="num">${fmtY(r.no_storage_total_yuan)}</b></div>`
+        + `<div><span style="color:var(--text-3);">含储能总成本</span><br><b class="num">${fmtY(r.with_storage_total_yuan)}</b></div>`
+        + `<div><span style="color:var(--text-3);">本月净节省</span><br><b class="num" style="color:var(--accent);">${fmtY(r.bill_saving_yuan)}</b></div>`
+        + `<div><span style="color:var(--text-3);">度电节省</span><br><b class="num">${fmtY(r.energy_saving_yuan)}</b></div>`
+        + `<div><span style="color:var(--text-3);">基本电费节省</span><br><b class="num">${fmtY(r.basic_charge_saving_yuan)}</b></div>`
+        + `<div><span style="color:var(--text-3);">月峰(前 → 后)</span><br><b class="num">${r.no_storage_peak_kw} → ${r.with_storage_peak_kw} kW</b></div>`
+        + `</div>`
+        + `<div style="font-size:12px;color:var(--text-3);">分时购电(kWh)：尖 ${r.period_energy_kwh["尖"]} / 峰 ${r.period_energy_kwh["峰"]} / 平 ${r.period_energy_kwh["平"]} / 谷 ${r.period_energy_kwh["谷"]} · 衰减计提 ${fmtY(r.degradation_cost_yuan)} · 核算天数 ${r.days_count}</div>`;
+      toast("月度对账单核算完成", "ok");
+    } catch (e) {
+      out.textContent = "对账失败：" + (e.message || "未知错误");
+    } finally {
+      bBtn.disabled = false;
+    }
+  });
+
+  $("#v31-bill-export", root).addEventListener("click", async () => {
+    const m = $("#v31-month", root).value;
+    const dm = $("#v31-mode", root).value;
+    const om = $("#v31-bill-md", root).checked ? "true" : "false";
+    try {
+      await API.download(`/api/export/bill?month=${encodeURIComponent(m)}&demand_mode=${encodeURIComponent(dm)}&optimize_demand=${om}`);
+      toast("已导出月度对账单 Excel", "ok");
+    } catch (e) {
+      toast("导出失败：" + (e.message || "未知错误"), "err");
+    }
+  });
+}
+
 const RENDERERS = {
   dashboard: { render: renderDashboard, needsData: true },
   scheduling: { render: renderScheduling, needsData: true },
   forecast: { render: renderForecast, needsData: true },
   thermal: { render: renderThermal, needsData: true },
   dr: { render: renderDemandResponse, needsData: true },
+  sizing: { render: renderSizingAndBilling, needsData: false },
   traces: { render: renderTraces, needsData: false },
   settings: { render: renderSettings, needsData: false },
 };

@@ -8,6 +8,7 @@ const NAV = [
   { id: "forecast", label: "负荷预测", icon: "trend" },
   { id: "thermal", label: "电池热管理", icon: "thermometer" },
   { id: "dr", label: "需求响应", icon: "bulb" },
+  { id: "sizing", label: "选型与对账", icon: "money" },
   { id: "traces", label: "运行追溯", icon: "history" },
   { id: "settings", label: "系统设置", icon: "gear" },
 ];

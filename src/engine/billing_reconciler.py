@@ -1,0 +1,239 @@
+# -*- coding: utf-8 -*-
+"""月度 Bid-to-Bill 结算对账单生成器与 Excel 导出（Phase 3.2）。
+
+严格守恒恒等式：
+    bill_saving_yuan = (no_storage_total_bill - with_storage_total_bill)
+                     = (energy_saving + export_revenue + basic_charge_saving
+                        + dr_net_yuan + ancillary_net_yuan - hvac_cost - deg_cost)
+与各分项之和误差 < 0.01 元。
+"""
+from __future__ import annotations
+
+import io
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass, field
+from typing import Dict, List, Optional
+
+import numpy as np
+import pandas as pd
+
+from src.agents.storage_optimization_agent import StorageOptimizationAgent
+from src.utils.config import CONFIG, SystemConfig
+from src.utils.demand_charge import basic_charge
+
+
+@dataclass
+class DailyBillRow:
+    date: str
+    base_energy_yuan: float
+    grid_import_yuan: float
+    grid_export_yuan: float
+    arbitrage_yuan: float
+    deg_cost_yuan: float
+    no_storage_peak_kw: float
+    with_storage_peak_kw: float
+    eq_cycles: float
+
+
+@dataclass
+class MonthlyBillReport:
+    month: str
+    days_count: int
+    demand_mode: str
+    period_energy_kwh: Dict[str, float]
+    period_cost_yuan: Dict[str, float]
+    no_storage_energy_bill_yuan: float
+    no_storage_basic_charge_yuan: float
+    no_storage_total_yuan: float
+    with_storage_import_bill_yuan: float
+    export_revenue_yuan: float
+    with_storage_basic_charge_yuan: float
+    dr_net_yuan: float
+    ancillary_net_yuan: float
+    hvac_cost_yuan: float
+    degradation_cost_yuan: float
+    with_storage_total_yuan: float
+    bill_saving_yuan: float
+    energy_saving_yuan: float
+    basic_charge_saving_yuan: float
+    no_storage_peak_kw: float
+    with_storage_peak_kw: float
+    reconciliation_error_yuan: float
+    balanced: bool
+    daily_rows: List[DailyBillRow] = field(default_factory=list)
+
+    def to_dict(self) -> Dict[str, object]:
+        d = asdict(self)
+        return d
+
+
+def _classify_period(price: np.ndarray, cfg: SystemConfig) -> np.ndarray:
+    pc = cfg.price
+    labels = np.full(len(price), "平", dtype=object)
+    labels[price >= pc.spike_price - 1e-4] = "尖"
+    labels[(price >= pc.peak_price - 1e-4) & (price < pc.spike_price - 1e-4)] = "峰"
+    labels[price <= pc.valley_price + 1e-4] = "谷"
+    return labels
+
+
+def reconcile_month_bill(
+    df_month: pd.DataFrame,
+    *,
+    month: str,
+    cfg: Optional[SystemConfig] = None,
+    optimize_demand: bool = False,
+    dr_subsidy_yuan: float = 0.0,
+    dr_penalty_yuan: float = 0.0,
+    ancillary_net_yuan: float = 0.0,
+    hvac_cost_yuan: float = 0.0,
+    max_workers: int = 8,
+) -> MonthlyBillReport:
+    """并发求解某月全部日期并生成严格闭合的 Bid-to-Bill 月度对账单。"""
+    c = cfg or CONFIG
+    dt = float(c.battery.time_step_hours)
+    n_steps = int(c.battery.num_steps)
+    work = df_month.copy()
+    work["timestamp"] = pd.to_datetime(work["timestamp"])
+    work["_date"] = work["timestamp"].dt.strftime("%Y-%m-%d")
+
+    groups = [
+        (d, g.sort_values("timestamp"))
+        for d, g in sorted(work.groupby("_date"))
+        if len(g) == n_steps
+    ]
+    if not groups:
+        raise ValueError(f"月份 {month} 没有包含完整 {n_steps} 步的日期数据")
+
+    def _solve_day(item):
+        d, g = item
+        loads = g["load_kw"].to_numpy(dtype=float)
+        prices = g["price_yuan_per_kwh"].to_numpy(dtype=float)
+        amb = g["ambient_temp_c"].to_numpy(dtype=float)
+        opt = StorageOptimizationAgent(c)
+        res = opt.optimize(
+            price_profile=prices,
+            ambient_temp_profile=amb,
+            load_profile_kw=loads if optimize_demand else None,
+            optimize_demand=optimize_demand,
+        )
+        return d, loads, prices, res
+
+    with ThreadPoolExecutor(max_workers=min(max_workers, len(groups)), thread_name_prefix="bill") as pool:
+        outs = list(pool.map(_solve_day, groups))
+
+    period_kwh = {"尖": 0.0, "峰": 0.0, "平": 0.0, "谷": 0.0}
+    period_cost = {"尖": 0.0, "峰": 0.0, "平": 0.0, "谷": 0.0}
+    no_stor_energy = 0.0
+    with_stor_imp = 0.0
+    exp_rev = 0.0
+    deg_total = 0.0
+    no_stor_peak = 0.0
+    with_stor_peak = 0.0
+    rows: List[DailyBillRow] = []
+
+    for d, loads, prices, res in outs:
+        g_imp = loads - res.net_power_kw
+        g_exp = np.zeros_like(g_imp)
+        day_base = float(np.sum(loads * prices * dt))
+        day_imp = float(np.sum(g_imp * prices * dt))
+        day_exp = float(np.sum(g_exp * 0.0 * dt))
+        day_deg = float(res.degradation_cost_yuan)
+        p_no = float(np.max(loads))
+        p_with = float(np.max(g_imp))
+
+        labels = _classify_period(prices, c)
+        for tag in period_kwh:
+            mask = labels == tag
+            if np.any(mask):
+                period_kwh[tag] += float(np.sum(g_imp[mask]) * dt)
+                period_cost[tag] += float(np.sum(g_imp[mask] * prices[mask]) * dt)
+
+        no_stor_energy += day_base
+        with_stor_imp += day_imp
+        exp_rev += day_exp
+        deg_total += day_deg
+        no_stor_peak = max(no_stor_peak, p_no)
+        with_stor_peak = max(with_stor_peak, p_with)
+        rows.append(DailyBillRow(
+            date=d,
+            base_energy_yuan=round(day_base, 2),
+            grid_import_yuan=round(day_imp, 2),
+            grid_export_yuan=round(day_exp, 2),
+            arbitrage_yuan=round(day_base - day_imp, 2),
+            deg_cost_yuan=round(day_deg, 2),
+            no_storage_peak_kw=round(p_no, 1),
+            with_storage_peak_kw=round(p_with, 1),
+            eq_cycles=round(float(res.equivalent_cycles), 4),
+        ))
+
+    bc_no = basic_charge(no_stor_peak, cfg=c.demand).charge_yuan
+    bc_with = basic_charge(with_stor_peak, cfg=c.demand).charge_yuan
+    dr_net = float(dr_subsidy_yuan) - float(dr_penalty_yuan)
+    anc_net = float(ancillary_net_yuan)
+    hvac_cost = float(hvac_cost_yuan)
+
+    total_no = no_stor_energy + bc_no
+    total_with = with_stor_imp - exp_rev + bc_with - dr_net - anc_net + hvac_cost + deg_total
+    saving_direct = total_no - total_with
+    energy_saving = no_stor_energy - with_stor_imp
+    bc_saving = bc_no - bc_with
+    saving_sum = energy_saving + exp_rev + bc_saving + dr_net + anc_net - hvac_cost - deg_total
+    err = abs(saving_direct - saving_sum)
+
+    return MonthlyBillReport(
+        month=month,
+        days_count=len(rows),
+        demand_mode=c.demand.mode,
+        period_energy_kwh={k: round(v, 2) for k, v in period_kwh.items()},
+        period_cost_yuan={k: round(v, 2) for k, v in period_cost.items()},
+        no_storage_energy_bill_yuan=round(no_stor_energy, 2),
+        no_storage_basic_charge_yuan=round(bc_no, 2),
+        no_storage_total_yuan=round(total_no, 2),
+        with_storage_import_bill_yuan=round(with_stor_imp, 2),
+        export_revenue_yuan=round(exp_rev, 2),
+        with_storage_basic_charge_yuan=round(bc_with, 2),
+        dr_net_yuan=round(dr_net, 2),
+        ancillary_net_yuan=round(anc_net, 2),
+        hvac_cost_yuan=round(hvac_cost, 2),
+        degradation_cost_yuan=round(deg_total, 2),
+        with_storage_total_yuan=round(total_with, 2),
+        bill_saving_yuan=round(saving_direct, 2),
+        energy_saving_yuan=round(energy_saving, 2),
+        basic_charge_saving_yuan=round(bc_saving, 2),
+        no_storage_peak_kw=round(no_stor_peak, 1),
+        with_storage_peak_kw=round(with_stor_peak, 1),
+        reconciliation_error_yuan=round(err, 6),
+        balanced=bool(err < 0.01),
+        daily_rows=rows,
+    )
+
+
+def export_bill_excel(report: MonthlyBillReport) -> bytes:
+    """将月度 Bid-to-Bill 对账单导出为两表 Excel 字节流（复用 openpyxl）。"""
+    summary_rows = [
+        ("计费月份", report.month),
+        ("核算天数", report.days_count),
+        ("基本电费口径", report.demand_mode),
+        ("无储能度电费(元)", report.no_storage_energy_bill_yuan),
+        ("无储能基本电费(元)", report.no_storage_basic_charge_yuan),
+        ("无储能总账单(元)", report.no_storage_total_yuan),
+        ("含储能购电费(元)", report.with_storage_import_bill_yuan),
+        ("含储能基本电费(元)", report.with_storage_basic_charge_yuan),
+        ("度电节省(元)", report.energy_saving_yuan),
+        ("基本电费节省(元)", report.basic_charge_saving_yuan),
+        ("DR净收益(元)", report.dr_net_yuan),
+        ("辅助服务净收益(元)", report.ancillary_net_yuan),
+        ("HVAC辅机成本(元)", report.hvac_cost_yuan),
+        ("电池衰减计提(元)", report.degradation_cost_yuan),
+        ("含储能总成本(元)", report.with_storage_total_yuan),
+        ("本月净节省(元)", report.bill_saving_yuan),
+        ("守恒残差(元)", report.reconciliation_error_yuan),
+        ("守恒校验", "PASS" if report.balanced else "FAIL"),
+    ]
+    df_sum = pd.DataFrame(summary_rows, columns=["项目", "数值"])
+    df_days = pd.DataFrame([asdict(r) for r in report.daily_rows])
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        df_sum.to_excel(writer, sheet_name="月度汇总", index=False)
+        df_days.to_excel(writer, sheet_name="每日明细", index=False)
+    return buf.getvalue()

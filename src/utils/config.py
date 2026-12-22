@@ -7,7 +7,7 @@
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 
 import numpy as np
 
@@ -177,6 +177,16 @@ class TransformerConfig:
 
 
 @dataclass(frozen=True)
+class WarrantyConfig:
+    """电芯保修与寿命边界配置（Phase 3.2 容量选型与全周期财务耦合）。"""
+    warranty_years: float = 10.0
+    warranty_cycles: float = 6000.0
+    max_annual_cycles: Optional[float] = 700.0
+    calendar_life_years: float = 15.0
+    eol_soh_ratio: float = 0.80
+
+
+@dataclass(frozen=True)
 class SystemConfig:
     """系统总配置"""
     battery: BatteryConfig = field(default_factory=BatteryConfig)
@@ -185,6 +195,7 @@ class SystemConfig:
     demand: DemandTariffConfig = field(default_factory=DemandTariffConfig)
     pv: PVConfig = field(default_factory=PVConfig)
     transformer: TransformerConfig = field(default_factory=TransformerConfig)
+    warranty: WarrantyConfig = field(default_factory=WarrantyConfig)
     deferrable_loads: Tuple[DeferrableLoadConfig, ...] = ()
 
     # 环境温度（夏季典型日，96点）

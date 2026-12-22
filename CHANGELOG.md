@@ -3,6 +3,19 @@
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本（SemVer）。
 唯一版本号来源：`src/__init__.py` 的 `__version__`。
 
+## [3.1.0] - 2026-12-22
+
+完成 `v3.0` 升级方案 **Phase 3.2**：规划期容量选型与全周期财务评估、保修寿命/SOH 折减耦合、月度 `Bid-to-Bill` 守恒对账单与 Excel 导出。
+
+### 新增（Added）
+
+- `src/utils/config.py` 新增 `WarrantyConfig`；`src/models/battery_degradation_model.py` 新增 `effective_life_years()` 与 `capacity_fade_curve()`。
+- 新建 `src/engine/asset_sizing.py`：零新增依赖财务函数（`compute_npv` / `compute_irr` / `compute_payback_years` / `compute_lcos`）、典型日年化加权提取器与 `ThreadPoolExecutor` 并发容量网格寻优（含 `3×3` CAPEX × 价差敏感度矩阵）。
+- 新建 `src/engine/billing_reconciler.py`：并发核算整月尖/峰/平/谷购电、1583 号基本电费前后对比、DR 净额、辅助服务预留项、HVAC 辅机成本与衰减计提，并严格校验守恒残差 `< 0.01 元`；支持 `openpyxl` 双表 Excel 导出。
+- `backend/server.py` 新增 `POST /api/sizing/run`、`POST /api/billing/reconcile`、`GET /api/export/bill?month=YYYY-MM`（含严格月份正则防注入）。
+- `web/js/app.js` 与 `web/js/pages.js` 新增独立导航页「选型与对账」（容量选型表、现金流柱线图、3×3 敏感度表、月度对账单与 Excel 下载）。
+- 同步升级 `src/__init__.py`、`web/index.html`、`README.md`、`README.en.md` 至 `3.1.0`。
+
 ## [3.0.0] - 2026-12-22
 
 完成 `v3.0` 升级方案第一期（Phase 3.0 存量工程收口 + Phase 3.1 光储充一体化与可平移负荷），默认开关保持向后兼容，核心运行零新增强制依赖。

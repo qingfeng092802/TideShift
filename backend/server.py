@@ -2951,6 +2951,151 @@ def microgrid_simulate(req: MicrogridSimReq, request: Request):
     }
 
 
+# ================= v3.1 容量选型与月度 Bid-to-Bill 对账 =================
+class SizingRunReq(BaseModel):
+    power_mw_grid: list[float] = Field(default_factory=lambda: [0.5, 1.0, 1.5, 2.0])
+    duration_hours_grid: list[float] = Field(default_factory=lambda: [1.0, 2.0, 3.0])
+    pv_kwp: float = Field(default=0.0, ge=0.0, le=20000.0)
+    capex_per_kwh: float = Field(default=800.0, gt=0.0, le=10000.0)
+    capex_per_kw: float = Field(default=400.0, ge=0.0, le=10000.0)
+    pv_capex_per_kwp: float = Field(default=3200.0, ge=0.0, le=20000.0)
+    discount_rate_pct: float = Field(default=6.0, ge=0.0, le=30.0)
+    opex_ratio_pct: float = Field(default=1.5, ge=0.0, le=20.0)
+    project_years: int = Field(default=12, ge=3, le=25)
+    include_demand_saving: bool = False
+    max_rep_days: int = Field(default=24, ge=2, le=31)
+
+
+@app.post("/api/sizing/run", dependencies=[Depends(require_permission("trigger_solve"))])
+def sizing_run(req: SizingRunReq, request: Request):
+    from src.engine.asset_sizing import FinancialParams, run_asset_sizing
+
+    if not (1 <= len(req.power_mw_grid) <= 6) or not (1 <= len(req.duration_hours_grid) <= 5):
+        raise HTTPException(422, "功率网格限 1~6 项，时长网格限 1~5 项")
+    s = _sess()
+    with s.lock:
+        df = s.df.copy()
+        p = dict(s.params)
+    cfg = replace(
+        CONFIG,
+        battery=replace(CONFIG.battery, soc_min=p["soc_min"] / 100.0, soc_max=p["soc_max"] / 100.0),
+    )
+    fin = FinancialParams(
+        capex_per_kwh=req.capex_per_kwh,
+        capex_per_kw=req.capex_per_kw,
+        pv_capex_per_kwp=req.pv_capex_per_kwp,
+        opex_ratio=req.opex_ratio_pct / 100.0,
+        discount_rate=req.discount_rate_pct / 100.0,
+        project_years=req.project_years,
+    )
+    try:
+        rep = run_asset_sizing(
+            df,
+            power_mw_grid=req.power_mw_grid,
+            duration_hours_grid=req.duration_hours_grid,
+            pv_kwp=req.pv_kwp,
+            base_cfg=cfg,
+            fin=fin,
+            max_rep_days=req.max_rep_days,
+            include_demand_saving=req.include_demand_saving,
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    _audit_safe(str(getattr(request.state, "user", "session")), "sizing_run", {
+        "candidates": len(rep.candidates),
+        "best_mw": rep.best.power_mw if rep.best else None,
+        "best_npv": rep.best.npv_yuan if rep.best else None,
+    })
+    return {"ok": True, **rep.to_dict()}
+
+
+class BillingReconcileReq(BaseModel):
+    month: Optional[str] = None
+    demand_mode: Optional[Literal["none", "capacity", "contract", "actual"]] = None
+    optimize_demand: bool = False
+    dr_subsidy_yuan: float = Field(default=0.0, ge=0.0)
+    dr_penalty_yuan: float = Field(default=0.0, ge=0.0)
+    hvac_cost_yuan: float = Field(default=0.0, ge=0.0)
+
+
+def _resolve_month_df(df: pd.DataFrame, month: Optional[str]) -> tuple[str, pd.DataFrame]:
+    ts = pd.to_datetime(df["timestamp"])
+    target = (month or ts.dt.strftime("%Y-%m").iloc[0]).strip()
+    if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", target):
+        raise HTTPException(422, f"month 须为 YYYY-MM 格式，收到 {target!r}")
+    sub = df[ts.dt.strftime("%Y-%m") == target]
+    if sub.empty:
+        raise HTTPException(404, f"数据集不含月份 {target}")
+    return target, sub.copy()
+
+
+@app.post("/api/billing/reconcile", dependencies=[Depends(require_permission("read_dashboard"))])
+def billing_reconcile(req: BillingReconcileReq):
+    from src.engine.billing_reconciler import reconcile_month_bill
+
+    s = _sess()
+    with s.lock:
+        df = s.df.copy()
+        p = dict(s.params)
+    month, sub = _resolve_month_df(df, req.month)
+    dem_mode = req.demand_mode or CONFIG.demand.mode
+    cfg = replace(
+        CONFIG,
+        battery=replace(
+            CONFIG.battery,
+            soc_min=p["soc_min"] / 100.0,
+            soc_max=p["soc_max"] / 100.0,
+            rated_power_kw=p["rated_power"],
+        ),
+        demand=replace(CONFIG.demand, mode=dem_mode, optimize_demand_charge=req.optimize_demand),
+    )
+    try:
+        rep = reconcile_month_bill(
+            sub,
+            month=month,
+            cfg=cfg,
+            optimize_demand=req.optimize_demand,
+            dr_subsidy_yuan=req.dr_subsidy_yuan,
+            dr_penalty_yuan=req.dr_penalty_yuan,
+            hvac_cost_yuan=req.hvac_cost_yuan,
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    return {"ok": True, **rep.to_dict()}
+
+
+@app.get("/api/export/bill", dependencies=[Depends(require_permission("export_report"))])
+def export_bill(
+    month: Optional[str] = None,
+    demand_mode: Optional[Literal["none", "capacity", "contract", "actual"]] = None,
+    optimize_demand: bool = False,
+):
+    from src.engine.billing_reconciler import export_bill_excel, reconcile_month_bill
+
+    s = _sess()
+    with s.lock:
+        df = s.df.copy()
+        p = dict(s.params)
+    target, sub = _resolve_month_df(df, month)
+    cfg = replace(
+        CONFIG,
+        battery=replace(
+            CONFIG.battery,
+            soc_min=p["soc_min"] / 100.0,
+            soc_max=p["soc_max"] / 100.0,
+            rated_power_kw=p["rated_power"],
+        ),
+        demand=replace(CONFIG.demand, mode=demand_mode or CONFIG.demand.mode, optimize_demand_charge=optimize_demand),
+    )
+    rep = reconcile_month_bill(sub, month=target, cfg=cfg, optimize_demand=optimize_demand)
+    xlsx = export_bill_excel(rep)
+    return Response(
+        content=xlsx,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="tideshift-bill-{target}.xlsx"'},
+    )
+
+
 # 静态前端
 # 显式白名单静态文件扩展名——此前整个 web 目录无条件挂载，一旦部署时
 # 误将 config/、.solve_cache/ 等敏感目录放入 web/，任意文件可被 GET 拉取。
