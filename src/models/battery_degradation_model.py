@@ -306,3 +306,93 @@ def calculate_lifetime_extension(
         "extension_ratio": round(extension_ratio, 4),
         "extension_percent": round(extension_ratio * 100, 1),
     }
+
+
+def arrhenius_factor(
+    temp_c: float | np.ndarray,
+    *,
+    ref_temp_c: float = 25.0,
+    ea_over_r: float = 3000.0,
+) -> np.ndarray:
+    """Arrhenius 温度加速因子（25℃ 为 1.0，温度每升高显著加速老化）。"""
+    t_k = np.asarray(temp_c, dtype=float) + 273.15
+    ref_k = float(ref_temp_c) + 273.15
+    return np.exp(float(ea_over_r) * (1.0 / ref_k - 1.0 / np.maximum(t_k, 200.0)))
+
+
+def calendar_aging_cost_yuan(
+    soc_trajectory: np.ndarray,
+    temp_trajectory_c: np.ndarray,
+    *,
+    dt_hours: float,
+    cfg: BatteryConfig,
+    calendar_life_years: float = 15.0,
+) -> float:
+    """日历老化成本估算（高温、高 SOC 静置加速折寿）。"""
+    soc_arr = np.asarray(soc_trajectory, dtype=float)
+    t_arr = np.asarray(temp_trajectory_c, dtype=float)
+    n = min(len(soc_arr), len(t_arr))
+    if n == 0 or dt_hours <= 0:
+        return 0.0
+    s = soc_arr[:n]
+    soc_stress = 0.6 + 0.8 * np.clip(s, 0.0, 1.0) ** 1.5
+    temp_stress = arrhenius_factor(t_arr[:n])
+    base_yuan_per_hour = cfg.total_battery_cost / (calendar_life_years * 8760.0)
+    return float(np.sum(base_yuan_per_hour * dt_hours * soc_stress * temp_stress))
+
+
+def compute_degradation_extended(
+    model: BatteryDegradationModel,
+    power_profile_kw: np.ndarray,
+    temp_profile_c: np.ndarray,
+    *,
+    initial_soc: float = 0.5,
+    time_step_hours: float = 0.25,
+    enable_temp_aging: bool = False,
+    enable_calendar_aging: bool = False,
+    enable_self_discharge: bool = False,
+) -> dict:
+    """扩展寿命核算（默认全部开关关闭，开启后叠加 Arrhenius / 日历老化 / 自放电）。"""
+    cfg = model.cfg
+    p = np.asarray(power_profile_kw, dtype=float)
+    t_arr = np.asarray(temp_profile_c, dtype=float)
+    n = len(p)
+    if len(t_arr) != n:
+        raise ValueError("power_profile_kw 与 temp_profile_c 长度须一致")
+
+    soc = np.zeros(n + 1, dtype=float)
+    soc[0] = float(initial_soc)
+    sd = cfg.self_discharge_rate if enable_self_discharge else 0.0
+    cap = cfg.rated_capacity_kwh
+    for i in range(n):
+        s_prev = soc[i] * (1.0 - sd)
+        if p[i] < 0.0:
+            soc[i + 1] = s_prev + (-p[i]) * time_step_hours * cfg.charge_efficiency / cap
+        else:
+            soc[i + 1] = s_prev - p[i] * time_step_hours / (cfg.discharge_efficiency * cap)
+        soc[i + 1] = float(np.clip(soc[i + 1], 0.0, 1.0))
+
+    base = model.compute_degradation_from_soc_trajectory(soc, time_step_hours=time_step_hours)
+    cyc_cost = float(base.degradation_cost_yuan)
+    if enable_temp_aging and n > 0:
+        segments = soc_degradation_segments(cfg, clip_to_window=False)
+        a = np.minimum(soc[:-1], soc[1:])
+        b = np.maximum(soc[:-1], soc[1:])
+        t_fac = arrhenius_factor(t_arr)
+        weighted = np.zeros(n, dtype=float)
+        for lo, hi, coeff in segments:
+            weighted += np.maximum(0.0, np.minimum(b, hi) - np.maximum(a, lo)) * coeff
+        cyc_cost = float(np.sum(weighted * t_fac) / 2.0 / cfg.cycle_life * cfg.total_battery_cost)
+
+    cal_cost = (
+        calendar_aging_cost_yuan(soc[:-1], t_arr, dt_hours=time_step_hours, cfg=cfg)
+        if enable_calendar_aging
+        else 0.0
+    )
+    return {
+        "cycle_degradation_yuan": round(cyc_cost, 2),
+        "calendar_degradation_yuan": round(cal_cost, 2),
+        "total_degradation_yuan": round(cyc_cost + cal_cost, 2),
+        "soc_trajectory": soc,
+        "equivalent_cycles": base.equivalent_cycles,
+    }
