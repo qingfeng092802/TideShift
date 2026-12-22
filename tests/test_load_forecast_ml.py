@@ -151,3 +151,27 @@ def test_baseline_mape_is_same_day_not_training_mean():
     # 跨口径对照：train() 内部那个 test_df 均值是另一回事，二者不应当相等
     # （合成数据下偶有可能接近，故这里只断言"来源不同"而非数值必须不同）
     assert agent._baseline_mape > 0, "train() 应已记录测试集基线均值，供日志对比用"
+
+
+def test_ml_forecast_invariant_to_future_tampering():
+    """篡改预测日及未来日期负荷为 99999，预测输出必须逐位不变（零未来泄漏）。"""
+    df_clean = _synthetic_history(n_days=16, end_date="2024-08-01 23:45")
+    df_tampered = df_clean.copy()
+    mask_future = df_tampered["timestamp"] >= pd.Timestamp("2024-07-30 00:00")
+    df_tampered.loc[mask_future, "load_kw"] = 99999.0
+
+    a1 = LoadForecastAgent(CONFIG, xgb_params={"n_estimators": 40, "max_depth": 4})
+    a2 = LoadForecastAgent(CONFIG, xgb_params={"n_estimators": 40, "max_depth": 4})
+    r1 = a1.predict(df_clean, "2024-07-30")
+    r2 = a2.predict(df_tampered, "2024-07-30")
+    assert np.array_equal(r1.forecast_load_kw, r2.forecast_load_kw), "未来负荷泄漏影响了预测输出"
+
+
+def test_safe_mape_handles_zero_actual_load():
+    """actual_load 含 0 时 MAPE/RMSE 不返回 inf/nan。"""
+    from src.agents.load_forecast_agent import _safe_mape_rmse
+
+    mape, rmse = _safe_mape_rmse(np.array([0.0, 0.0, 100.0]), np.array([10.0, 0.0, 110.0]))
+    assert np.isfinite(mape) and np.isfinite(rmse)
+    mape_zero, rmse_zero = _safe_mape_rmse(np.zeros(4), np.ones(4))
+    assert np.isfinite(mape_zero) and np.isfinite(rmse_zero)

@@ -42,9 +42,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from io import TextIOWrapper
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, cast
@@ -236,10 +238,13 @@ def clamp_params(params: Dict[str, Any], cfg: SystemConfig
     out = dict(params)
     for key in ("soc_min_pct", "soc_max_pct", "rated_power_kw"):
         if key in out:
+            val = out[key]
+            if isinstance(val, bool) or isinstance(val, float) and not val.is_integer():
+                return None, f"{key} 必须是整数，收到 {val!r}"
             try:
-                out[key] = int(out[key])
+                out[key] = int(val)
             except (TypeError, ValueError):
-                return None, f"{key} 必须是整数，收到 {out[key]!r}"
+                return None, f"{key} 必须是整数，收到 {val!r}"
     for key in POLICY_KNOBS:
         if key in out:
             return None, (f"{key} 是安全策略项，不参与寻优"
@@ -459,7 +464,7 @@ class ParameterSearchAgent:
                  evaluate: Optional[Callable[[Dict[str, Any], int], Candidate]] = None,
                  verify_eval: Optional[Callable[[Dict[str, Any], int], Candidate]] = None,
                  max_steps: int = 6, deadline_s: float = 180.0,
-                 search_steps: int = 48, verify_steps: int = 96,
+                 search_steps: int = 96, verify_steps: int = 96,
                  allow_unsafe_winner: bool = False) -> None:
         self.cfg = config or CONFIG
         self.proposer = proposer if proposer is not None else HeuristicProposer()
@@ -649,43 +654,88 @@ class ParameterSearchAgent:
             self.proposer.reset()
 
         stopped_by = "budget"
-        for step in range(self.max_steps):
-            if time.perf_counter() - t0 > self.deadline_s:
-                stopped_by = "deadline"
-                break
-            proposal = self.proposer.propose(report.candidates, self.cfg)
-            if proposal is None:
-                stopped_by = "proposer_stop"
-                break
-            checked, why = clamp_params(proposal, self.cfg)
-            if checked is None:
-                # 越界不消耗求解预算，但也不中断寻优：记一笔接着试下一案。
-                report.out_of_bounds += 1
-                log.warning("第 %d 步提案被拒（%s），不入库、继续", step + 1, why)
-                continue
-            if _key(checked) in seen:
-                # 重复提案直接吃掉一次 0.4~48 秒的求解：模型连发两次同一组参数时，
-                # 预算应花在没试过的组合上，而不是同一组上。
-                report.duplicate_proposals += 1
-                log.warning("第 %d 步提案与已试过组合重复（%s），跳过求解", step + 1,
-                            _key(checked))
-                continue
-            seen.add(_key(checked))
-            with trace.span("evaluate", resolution=self.search_steps):
-                cand = evaluate(checked, self.search_steps)
-            cand.source = getattr(self.proposer, "mode", "heuristic")
-            report.candidates.append(cand)
-            report.used_steps = step + 1
-            if not cand.feasible:
-                report.rejected_infeasible += 1
-                continue
-            if not cand.safe:
-                report.rejected_unsafe += 1
-                if not self.allow_unsafe_winner:
+        # 启发式提案器候选彼此独立：直接按物理核线程池并行求解（HiGHS 释放 GIL）
+        is_batchable = (
+            isinstance(self.proposer, HeuristicProposer)
+            and self._injected_eval is None
+            and self.max_steps > 1
+        )
+        if is_batchable:
+            batch: List[Dict[str, Any]] = []
+            for _ in range(self.max_steps):
+                if time.perf_counter() - t0 > self.deadline_s:
+                    stopped_by = "deadline"
+                    break
+                proposal = self.proposer.propose(report.candidates + [
+                    Candidate(params=b) for b in batch
+                ], self.cfg)
+                if proposal is None:
+                    stopped_by = "proposer_stop"
+                    break
+                checked, why = clamp_params(proposal, self.cfg)
+                if checked is None:
+                    report.out_of_bounds += 1
+                    log.warning("启发式提案被拒（%s），不入库、继续", why)
                     continue
-            margin = max(1.0, abs(best.net_revenue_yuan) * MATERIAL_GAIN_RATIO)
-            if cand.net_revenue_yuan > best.net_revenue_yuan + margin:
-                best = cand
+                k = _key(checked)
+                if k in seen:
+                    report.duplicate_proposals += 1
+                    continue
+                seen.add(k)
+                batch.append(checked)
+            if batch:
+                workers = min(len(batch), max(1, (os.cpu_count() or 2) // 2))
+                with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="param-search") as pool:
+                    results = list(pool.map(lambda p: evaluate(p, self.search_steps), batch))
+                for cand in results:
+                    cand.source = getattr(self.proposer, "mode", "heuristic")
+                    report.candidates.append(cand)
+                    report.used_steps += 1
+                    if not cand.feasible:
+                        report.rejected_infeasible += 1
+                        continue
+                    if not cand.safe:
+                        report.rejected_unsafe += 1
+                        if not self.allow_unsafe_winner:
+                            continue
+                    margin = max(1.0, abs(best.net_revenue_yuan) * MATERIAL_GAIN_RATIO)
+                    if cand.net_revenue_yuan > best.net_revenue_yuan + margin:
+                        best = cand
+        else:
+            for step in range(self.max_steps):
+                if time.perf_counter() - t0 > self.deadline_s:
+                    stopped_by = "deadline"
+                    break
+                proposal = self.proposer.propose(report.candidates, self.cfg)
+                if proposal is None:
+                    stopped_by = "proposer_stop"
+                    break
+                checked, why = clamp_params(proposal, self.cfg)
+                if checked is None:
+                    report.out_of_bounds += 1
+                    log.warning("第 %d 步提案被拒（%s），不入库、继续", step + 1, why)
+                    continue
+                if _key(checked) in seen:
+                    report.duplicate_proposals += 1
+                    log.warning("第 %d 步提案与已试过组合重复（%s），跳过求解", step + 1,
+                                _key(checked))
+                    continue
+                seen.add(_key(checked))
+                with trace.span("evaluate", resolution=self.search_steps):
+                    cand = evaluate(checked, self.search_steps)
+                cand.source = getattr(self.proposer, "mode", "heuristic")
+                report.candidates.append(cand)
+                report.used_steps += 1
+                if not cand.feasible:
+                    report.rejected_infeasible += 1
+                    continue
+                if not cand.safe:
+                    report.rejected_unsafe += 1
+                    if not self.allow_unsafe_winner:
+                        continue
+                margin = max(1.0, abs(best.net_revenue_yuan) * MATERIAL_GAIN_RATIO)
+                if cand.net_revenue_yuan > best.net_revenue_yuan + margin:
+                    best = cand
         report.stopped_by = stopped_by
 
         if hasattr(self.proposer, "calls"):
@@ -778,7 +828,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--date", default="2024-07-30")
     ap.add_argument("--llm", action="store_true", help="用模型提案（凭据走环境变量）")
     ap.add_argument("--max-steps", type=int, default=6)
-    ap.add_argument("--search-steps", type=int, default=48, help="搜索分辨率（点数）")
+    ap.add_argument("--search-steps", type=int, default=96, help="搜索分辨率（点数）")
     ap.add_argument("--verify-steps", type=int, default=96, help="复验分辨率（点数）")
     ap.add_argument("--with-dr", action="store_true",
                     help="复验阶段携带当日需求响应事件（净收益含 DR 补贴）")

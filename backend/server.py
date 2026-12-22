@@ -28,14 +28,16 @@ import copy
 import hashlib
 import io
 import json
+import math
 import re
 import threading
 import time
 import urllib.request as _ureq
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime
-from typing import Optional
+from typing import Literal, Optional
 
 import auth as auth_mod  # JWT / Fernet / PBKDF2 见 backend/auth.py
 import numpy as np
@@ -52,37 +54,118 @@ from src.agents.demand_response_agent import DRSignal
 from src.agents.langgraph_coordinator import LangGraphCoordinator
 from src.agents.storage_optimization_agent import StorageOptimizationAgent
 from src.data import upload_adapter as _upload_adapter
-from src.data.data_generator import price_by_hour
 from src.data.data_loader import load_load_data
 from src.services import model_config_service
 from src.utils import cache_security, trace
-from src.utils.config import CONFIG, active_config, use_config
+from src.utils.config import CONFIG, SystemConfig, active_config, use_config
 from src.utils.logger import get_logger
 from src.utils.url_guard import SSRFBlockedError, assert_safe_llm_url, normalize_llm_base_url, safe_urlopen
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _log = get_logger("server")
 
-# ================= 全局应用状态（对应原 st.session_state） =================
+# 物理核有界求解池（highspy 释放 GIL 且单实例 threads=1；8C/16T 实测 8 线程达 29.3 solves/s 饱和点）
+_SOLVE_WORKERS = max(1, (os.cpu_count() or 2) // 2)
+_SOLVE_POOL = ThreadPoolExecutor(max_workers=_SOLVE_WORKERS, thread_name_prefix="milp-solver")
+# 登录 PBKDF2 并发信号量（防未认证并发登录打满 CPU）
+_AUTH_SEM = threading.BoundedSemaphore(value=min(4, _SOLVE_WORKERS))
+_SHARED_BASE_DF: Optional[pd.DataFrame] = None
+_SHARED_BASE_FP: str = ""
+_LRU_WRITE_COUNTER = 0
+_LRU_COUNTER_LOCK = threading.Lock()
+
+
+def _default_params() -> dict:
+    """求解参数默认值的唯一事实来源（AppState 初始化与 settings_reset 共用）。"""
+    return {
+        "soc_min": 20, "soc_max": 90, "rated_power": 1000,
+        "include_thermal": True, "include_degradation": True,
+        "use_ml_forecast": True, "enable_dr": True, "orchestrator": "LangGraph",
+        "price_peak": CONFIG.price.spike_price, "price_high": CONFIG.price.peak_price,
+        "price_flat": CONFIG.price.flat_price, "price_valley": CONFIG.price.valley_price,
+        "xgb_max_depth": 6, "xgb_lr": 0.1, "xgb_n_est": 200,
+        "xgb_temp_corr": True, "xgb_floor": True, "xgb_recursive": True,
+        "optimize_demand_charge": False, "month_to_date_peak_kw": 0.0,
+        "dr_settlement_mode": "delta_power",
+    }
+
+
+def _data_fingerprint(_df: pd.DataFrame) -> str:
+    """对整表行数、列名与逐行有序哈希字节流做 SHA-256（避免 .sum() 交换/溢出碰撞）。"""
+    h = hashlib.sha256()
+    h.update(f"{len(_df)}|{','.join(map(str, _df.columns))}|".encode("utf-8"))
+    h.update(pd.util.hash_pandas_object(_df, index=False).to_numpy(dtype=np.uint64).tobytes())
+    return h.hexdigest()[:32]
+
+
+def _shared_base_data() -> tuple[pd.DataFrame, str]:
+    """进程级只读内置数据集与预计算指纹（避免每登录一个用户重读一遍 CSV）。"""
+    global _SHARED_BASE_DF, _SHARED_BASE_FP
+    if _SHARED_BASE_DF is None:
+        _SHARED_BASE_DF = load_load_data()
+        _SHARED_BASE_FP = _data_fingerprint(_SHARED_BASE_DF)
+    return _SHARED_BASE_DF, _SHARED_BASE_FP
+
+
+def _provider_config_path_for(sub: str = "") -> str:
+    """管理员沿用 config/model_providers.json；其余用户按 sub 哈希分文件隔离。"""
+    if not sub or sub == "admin":
+        return os.path.join(ROOT, "config", "model_providers.json")
+    h = hashlib.sha256(sub.encode("utf-8")).hexdigest()[:12]
+    return os.path.join(ROOT, "config", f"model_providers_{h}.json")
+
+
+_USER_CONFIG_KEYS = [
+    "soc_min", "soc_max", "rated_power", "include_thermal", "include_degradation",
+    "use_ml_forecast", "enable_dr", "orchestrator", "price_peak", "price_high",
+    "price_flat", "price_valley", "xgb_max_depth", "xgb_lr", "xgb_n_est",
+    "xgb_temp_corr", "xgb_floor", "xgb_recursive",
+]
+
+
+def _user_config_path() -> str:
+    return os.path.join(ROOT, "config", "user_config.json")
+
+
+def _load_persisted_user_config() -> dict:
+    """加载并校验 config/user_config.json（若存在），使重启恢复名副其实。"""
+    path = _user_config_path()
+    if not os.path.exists(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if not isinstance(raw, dict):
+            return {}
+        filtered = {k: v for k, v in raw.items() if k in _USER_CONFIG_KEYS}
+        validated = ParamsReq.model_validate(filtered).model_dump(exclude_none=True)
+        validated.pop("clear_cache", None)
+        if "soc_min" in validated and "soc_max" in validated and validated["soc_min"] >= validated["soc_max"]:
+            _log.warning("user_config.json SOC 窗口非法，已忽略")
+            validated.pop("soc_min", None)
+            validated.pop("soc_max", None)
+        return validated
+    except Exception:
+        _log.warning("user_config.json 读取或校验失败，使用默认参数", exc_info=True)
+        return {}
+
+
+# ================= 全局应用状态（按会话隔离） =================
 class AppState:
-    def __init__(self):
+    def __init__(self, user_sub: str = ""):
         self.lock = threading.RLock()
-        # --- 求解参数（= 原会话默认值） ---
-        self.params = {
-            "soc_min": 20, "soc_max": 90, "rated_power": 1000,
-            "include_thermal": True, "include_degradation": True,
-            "use_ml_forecast": True, "enable_dr": True, "orchestrator": "LangGraph",
-            "price_peak": CONFIG.price.spike_price, "price_high": CONFIG.price.peak_price,
-            "price_flat": CONFIG.price.flat_price, "price_valley": CONFIG.price.valley_price,
-            "xgb_max_depth": 6, "xgb_lr": 0.1, "xgb_n_est": 200,
-            "xgb_temp_corr": True, "xgb_floor": True, "xgb_recursive": True,
-        }
+        self.pe_lock = threading.Lock()
+        self.user_sub = user_sub
+        self.params = _default_params()
+        # 延后加载 user_config.json 到模块完成 ParamsReq 定义后，或按需调用
         self.custom_data: Optional[pd.DataFrame] = None
-        # 占位值：真实默认日由 default_date() 从当前数据推导后覆盖（见 _get_or_create_session）。
-        # 不再预置 "2024-07-15"，避免任何遗漏路径把它当成合法日期使用。
+        self._custom_fp: Optional[str] = None
+        self._weekday_profile_cache: Optional[tuple[str, dict]] = None
         self.selected_date = ""
         self.manual_dr_signals: list = []
-        # --- 求解结果 ---
+        # --- 求解结果与竞态世代号 ---
+        self.solve_epoch: int = 0
+        self.solve_cfg: Optional[SystemConfig] = None
         self.coordinator = None
         self.report = None
         self.baseline = None
@@ -94,13 +177,14 @@ class AppState:
         self.pe_cache_key = None
         self.pe_report = None
         self.pe_viz = None
-        # --- 求解缓存（内存注册表 + 磁盘 pkl；内存/磁盘均设上限防无界膨胀） ---
+        # --- 求解缓存 ---
         self._SOLVED_KEYS: set = set()
         self._SOLVE_DISK_DIR = os.path.join(ROOT, ".solve_cache")
         self.solve_thread: Optional[threading.Thread] = None
+        self.solve_future: Optional[Future] = None
         self.progress = {"running": False, "percent": 0, "label": "", "cache_hit": False,
                          "done": False, "error": "", "warning": ""}
-        # --- 模型供应商配置 ---
+        # --- 模型供应商配置（按会话隔离，不污染全局默认凭据） ---
         self.mp_state = self._load_model_config()
         self.mp_edit_id = self.mp_state.get("active_id")
         # --- 对话 ---
@@ -115,56 +199,33 @@ class AppState:
     def df(self) -> pd.DataFrame:
         return self.custom_data if self.custom_data is not None else self._base_df
 
+    def data_fingerprint(self) -> str:
+        """O(1) 返回当前生效数据的指纹（上传时计算一次，内置数据启动计算一次）。"""
+        if self.custom_data is not None:
+            if self._custom_fp is None:
+                self._custom_fp = _data_fingerprint(self.custom_data)
+            return self._custom_fp
+        return _SHARED_BASE_FP or _data_fingerprint(self._base_df)
+
     def available_dates(self):
         d = self.df["timestamp"].dt.date.unique()
         return sorted(str(x) for x in d)
 
     def default_date(self) -> str:
-        """默认调度日：一律从当前生效数据的真实日期推导。
-
-        此前无上传数据时直接 return "2024-07-15"（注释写着"2024-07-08..28
-        的 index 7"），与内置 CSV 的真实范围脱钩——一旦内置数据换成别的日期区间
-        （部署真实计量数据时的常规动作），该默认日不存在于数据中，切片得到空
-        day_data，页面拿不到任何结果（前端表现为白屏）。
-        """
         dates = self.available_dates()
         if not dates:
             return ""
         return dates[-1] if len(dates) <= 7 else dates[(len(dates) - 1) // 2]
 
-    # ---------- 供应商配置（统一走 src/services 共享服务层） ----------
+    # ---------- 供应商配置（按会话路径隔离） ----------
     def _model_config_path(self):
-        return os.path.join(ROOT, "config", "model_providers.json")
+        return _provider_config_path_for(self.user_sub)
 
     def _load_model_config(self):
-        state = model_config_service.load_model_config(self._model_config_path())
-        self._sync_llm_credentials(state)
-        return state
+        return model_config_service.load_model_config(self._model_config_path())
 
     def save_model_config(self):
-        # API Key 永不明文落盘——共享服务层以 api_key_enc（Fernet）写入
         model_config_service.save_model_config(self._model_config_path(), self.mp_state)
-        self._sync_llm_credentials(self.mp_state)
-
-    @staticmethod
-    def _sync_llm_credentials(state: dict):
-        """把当前激活 provider 的凭据注入解释层默认值。
-
-        LangGraph 的 explanation_node 以 `LLMExplainer()` 无参构造，只认
-        环境变量回退；Web 界面配置的 Key 此前只对对话 Agent 生效，而调度流程内嵌的
-        「LLM 决策解释」始终降级规则模板（日志长期 source=rule）。同步后两条链路
-        共用同一凭据；对话 Agent 仍走 active_llm()，行为不变。
-        """
-        from src.agents.llm_explainer import set_default_credentials
-
-        act = state.get("active_id")
-        p = next((x for x in state.get("providers", []) if x.get("id") == act),
-                 (state.get("providers") or [{}])[0])
-        set_default_credentials(
-            api_key=p.get("api_key", ""),
-            base_url=p.get("base_url", ""),
-            model=(p.get("models") or [""])[0],
-        )
 
     def active_provider(self):
         act = self.mp_state.get("active_id")
@@ -176,15 +237,17 @@ class AppState:
         return (self.mp_state.get("providers") or _fallback)[0]
 
     def active_llm(self):
-        """(api_key, base_url, model, params)——对话Agent与解释层的唯一取值入口。"""
         p = self.active_provider()
-        _default_params = {"temperature": 0.3, "max_tokens": 2048, "timeout": 60, "stream": False}
-        params = self.mp_state.get("llm_params", _default_params)
+        _default_params_llm = {"temperature": 0.3, "max_tokens": 2048, "timeout": 60, "stream": False}
+        params = self.mp_state.get("llm_params", _default_params_llm)
         key = p.get("api_key") or os.getenv("DEEPSEEK_API_KEY", "") or os.getenv("OPENAI_API_KEY", "")
         model = p["models"][0] if p.get("models") else "deepseek-chat"
         return key, p.get("base_url", ""), model, params
 
     def clear_solve_state(self):
+        # 递增世代号：让任何仍在运行的旧求解/对话线程回写时自动作废，杜绝竞态覆盖
+        self.solve_epoch += 1
+        self.solve_cfg = None
         self.coordinator = self.report = self.baseline = None
         self.dr_signals = []
         self.viz = None
@@ -206,15 +269,12 @@ _CURRENT_SESSION: contextvars.ContextVar = contextvars.ContextVar("current_sessi
 
 # 兼容保留：未登录上下文（exempt 端点/测试直连）使用默认会话
 _DEFAULT_SESSION: "AppState" = AppState()
-_DEFAULT_SESSION._base_df = load_load_data()
+_DEFAULT_SESSION._base_df, _ = _shared_base_data()
 _DEFAULT_SESSION.selected_date = _DEFAULT_SESSION.default_date()
 
 
 def _sess() -> "AppState":
-    """当前请求的会话状态：中间件按 JWT sub 注入；无会话上下文回退默认实例。
-
-    求解工作线程不继承 contextvar——start_solve 启动线程前会显式 set。
-    """
+    """当前请求的会话状态：中间件按 JWT sub 注入；无会话上下文回退默认实例。"""
     s = _CURRENT_SESSION.get()
     return s if s is not None else _DEFAULT_SESSION
 
@@ -222,18 +282,18 @@ def _sess() -> "AppState":
 def _get_or_create_session(sub: str) -> "AppState":
     now = time.time()
     with _SESSIONS_LOCK:
-        # TTL 淘汰
         for k in [k for k, ts in _SESSION_STAMPS.items() if now - ts > _SESSION_TTL_S]:
             _SESSIONS.pop(k, None)
             _SESSION_STAMPS.pop(k, None)
-        # 数量上限：淘汰最久未用
-        if len(_SESSIONS) >= _SESSION_MAX:
-            oldest = min(_SESSION_STAMPS, key=_SESSION_STAMPS.get)
-            _SESSIONS.pop(oldest, None)
-            _SESSION_STAMPS.pop(oldest, None)
         if sub not in _SESSIONS:
-            s = AppState()
-            s._base_df = load_load_data()
+            # 仅在新建会话时淘汰最久未用，防止误踢表满时的活跃用户
+            if len(_SESSIONS) >= _SESSION_MAX:
+                oldest = min(_SESSION_STAMPS, key=_SESSION_STAMPS.get)
+                _SESSIONS.pop(oldest, None)
+                _SESSION_STAMPS.pop(oldest, None)
+            s = AppState(user_sub=sub)
+            _apply_persisted_user_config(s)
+            s._base_df, _ = _shared_base_data()
             s.selected_date = s.default_date()
             _SESSIONS[sub] = s
         _SESSION_STAMPS[sub] = now
@@ -294,51 +354,55 @@ def adapt_uploaded_data(raw_df: pd.DataFrame) -> pd.DataFrame:
 
 
 # ================= 缓存键与求解（= 原 _current_cache_key/_cached_solve） =================
-def _data_fingerprint(_df: pd.DataFrame) -> str:
-    """修复：改用 pandas 内容哈希。
-
-    原指纹只含行数+首末时间戳+电价和+温度和——负荷不同但其余相同的数据会命中
-    同一缓存键；异常分支用 id()（对象回收后可复用 → 跨数据集缓存碰撞）。
-    现在对整表内容做 hash_pandas_object，解析失败直接抛错（拒绝入缓存）。
-    """
-    content_hash = pd.util.hash_pandas_object(_df, index=False).sum()
-    fp = f"{len(_df)}|{content_hash}"
-    # MD5→SHA256（截 128 bit）——缓存键不要求密码学强度，
-    # 但 MD5 在安全审计/合规检查中必被质疑，且 48 bit 截断空间碰撞概率不可忽视。
-    return hashlib.sha256(fp.encode("utf-8")).hexdigest()[:32]
-
-
-# 电价时段划分规则版本：调整时段口径时必须 +1，否则旧缓存会带着新价格被命中。
-# 划分规则本身只在 src/data/data_generator.py::PRICE_PERIODS 定义一处。
-# v3：按粤发改价格〔2021〕331 号重定时段（低谷 0-8、高峰 10-12/14-19、
-#     尖峰 11-12/15-17 且仅 7/8/9 月生效）并加入月份维度。不 +1 的话，
-#     磁盘上 v2 的求解缓存会顶着旧日历的价格被命中——症状是"改了代码数字没变"。
 PRICE_RULE_VERSION = 3
+# v2：切换精确分段积分衰减口径 + 弦上 epigraph 热约束 + DR 按需互斥，强制旧缓存失效
+MODEL_CALIBER_VERSION = 2
 
 
-def current_cache_key() -> str:
-    p = _sess().params
+def _active_manual_dr_for_date(s: "AppState", date: str) -> list:
+    """仅返回匹配指定调度日的手动 DR 信号，防止切换日期后旧信号残留。"""
+    prefix = f"{date} "
+    return [sig for sig in s.manual_dr_signals if str(sig.start_time).startswith(prefix)]
+
+
+def _cache_key_payload(s: "AppState", *, include_degradation: Optional[bool] = None,
+                       include_thermal: Optional[bool] = None) -> str:
+    p = s.params
+    inc_deg = p["include_degradation"] if include_degradation is None else include_degradation
+    inc_th = p["include_thermal"] if include_thermal is None else include_thermal
     dr = []
     if p["enable_dr"]:
         dr.append(("default",))
-    for s in _sess().manual_dr_signals:
-        dr.append((str(s.start_time), str(s.end_time), getattr(s, "target_reduction_kw", 0),
-                   getattr(s, "subsidy_per_kwh", 0), getattr(s, "dr_type", "")))
-    raw = "|".join([
-        str(_sess().selected_date),
-        # 电价时段划分规则版本：口径变化必须让旧缓存失效（规则定义见 data_generator.PRICE_PERIODS）
+    for sig in _active_manual_dr_for_date(s, s.selected_date):
+        dr.append((str(sig.start_time), str(sig.end_time), getattr(sig, "target_reduction_kw", 0),
+                   getattr(sig, "subsidy_per_kwh", 0), getattr(sig, "dr_type", "")))
+    bat = CONFIG.battery
+    return "|".join([
+        str(s.selected_date),
         f"pv{PRICE_RULE_VERSION}",
+        f"mv{MODEL_CALIBER_VERSION}",
         str(p["orchestrator"]),
         f"{p['soc_min']}", f"{p['soc_max']}", f"{p['rated_power']}",
+        f"{bat.rated_capacity_kwh}|{bat.cycle_life}|{bat.total_battery_cost}|{bat.temp_normal_max}",
         ",".join(str(x) for x in (p["price_peak"], p["price_high"], p["price_flat"], p["price_valley"])),
         "1" if p["enable_dr"] else "0", repr(dr),
         "1" if p["use_ml_forecast"] else "0",
-        "1" if p["include_thermal"] else "0",
-        "1" if p["include_degradation"] else "0",
+        "1" if inc_th else "0",
+        "1" if inc_deg else "0",
         f"{p['xgb_max_depth']}", f"{p['xgb_lr']}", f"{p['xgb_n_est']}",
-        _data_fingerprint(_sess().df),
+        "1" if p.get("xgb_temp_corr", True) else "0",
+        "1" if p.get("xgb_floor", True) else "0",
+        "1" if p.get("xgb_recursive", True) else "0",
+        "1" if p.get("optimize_demand_charge", False) else "0",
+        f"{p.get('month_to_date_peak_kw', 0.0)}",
+        str(p.get("dr_settlement_mode", "delta_power")),
+        s.data_fingerprint(),
     ])
-    return hashlib.md5(raw.encode("utf-8")).hexdigest()
+
+
+def current_cache_key() -> str:
+    raw = _cache_key_payload(_sess())
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
 
 
 def _load_disk(cache_key):
@@ -373,13 +437,18 @@ def _load_disk(cache_key):
 
 
 def _save_disk(cache_key, obj):
+    global _LRU_WRITE_COUNTER
     report, baseline, dr, viz = obj
     cache_security.save_signed(_sess()._SOLVE_DISK_DIR,
                                cache_key + cache_security.CACHE_SUFFIX,
                                {"v": 2, "report": report, "baseline": baseline,
                                 "dr": dr, "viz": viz})
-    # 每次写入后执行 mtime LRU 淘汰（上限 50 个文件 / 1GB）
-    cache_security.enforce_disk_lru(_sess()._SOLVE_DISK_DIR, max_files=50, max_total_mb=1024.0)
+    # LRU 节流：每 10 次写入执行一次目录扫描（避免高并发写盘重复 listdir + stat）
+    with _LRU_COUNTER_LOCK:
+        _LRU_WRITE_COUNTER += 1
+        should_prune = (_LRU_WRITE_COUNTER == 1) or (_LRU_WRITE_COUNTER % 10 == 0)
+    if should_prune:
+        cache_security.enforce_disk_lru(_sess()._SOLVE_DISK_DIR, max_files=50, max_total_mb=1024.0)
 
 
 def _cap_solved_keys(s: "AppState", max_keys: int = 64):
@@ -407,9 +476,19 @@ def _do_solve(cache_key: str):
     _df = _sess().df.copy()
     _date = _sess().selected_date
     # CONFIG frozen 不可变——本线程内注入配置快照，不污染全局，用户间互不干扰
-    _solve_cfg = replace(CONFIG, battery=replace(
-        CONFIG.battery, soc_min=p["soc_min"] / 100, soc_max=p["soc_max"] / 100,
-        rated_power_kw=p["rated_power"]))
+    _solve_cfg = replace(
+        CONFIG,
+        battery=replace(
+            CONFIG.battery,
+            soc_min=p["soc_min"] / 100,
+            soc_max=p["soc_max"] / 100,
+            rated_power_kw=p["rated_power"],
+        ),
+        demand=replace(
+            CONFIG.demand,
+            optimize_demand_charge=bool(p.get("optimize_demand_charge", False)),
+        ),
+    )
 
     price_custom = {"peak": p["price_peak"], "high": p["price_high"],
                     "flat": p["price_flat"], "valley": p["price_valley"]}
@@ -427,33 +506,30 @@ def _do_solve(cache_key: str):
             spike_price=price_custom["peak"], peak_price=price_custom["high"],
             flat_price=price_custom["flat"], valley_price=price_custom["valley"])
         _df = _df.copy()
-
-        def _custom_price(_t, _cfg=_custom_price_cfg):
-            # 传时间戳而不是小时：尖峰只在 7/8/9 月生效，只给小时判不出档位
-            _ts = pd.Timestamp(_t)
-            return price_by_hour(_ts.hour + _ts.minute / 60.0,
-                                 month=_ts.month, price_cfg=_cfg)
-
-        _df["price_yuan_per_kwh"] = _df["timestamp"].apply(_custom_price)
+        _df["price_yuan_per_kwh"] = _upload_adapter.vectorized_default_prices(
+            _df["timestamp"], price_cfg=_custom_price_cfg)
 
     dr_list = []
     if p["enable_dr"]:
         dr_list.append(("default",))
-    for s in _sess().manual_dr_signals:
+    for s in _active_manual_dr_for_date(_sess(), _date):
         dr_list.append((str(s.start_time), str(s.end_time), getattr(s, "target_reduction_kw", 0),
                         getattr(s, "subsidy_per_kwh", 0), getattr(s, "dr_type", "")))
     dr_signals = []
+    _dr_mode = str(p.get("dr_settlement_mode", "delta_power"))
     for d in dr_list:
         if d[0] == "default":
             dr_signals.append(DRSignal(start_time=f"{_date} 15:00", end_time=f"{_date} 17:00",
-                                       target_reduction_kw=400.0, subsidy_per_kwh=0.8, dr_type="peak_shaving"))
+                                       target_reduction_kw=400.0, subsidy_per_kwh=0.8,
+                                       dr_type="peak_shaving", settlement_mode=_dr_mode))
             # 第二个事件曾在 19:30-20:30：那是按旧日历的"尖峰 19-21"选的。
             # 331 号文下 19 点后是平段，削峰事件落在平段语义不成立，改到 11-12（尖峰/高峰重叠）。
             dr_signals.append(DRSignal(start_time=f"{_date} 11:00", end_time=f"{_date} 12:00",
-                                       target_reduction_kw=500.0, subsidy_per_kwh=1.0, dr_type="peak_shaving"))
+                                       target_reduction_kw=500.0, subsidy_per_kwh=1.0,
+                                       dr_type="peak_shaving", settlement_mode=_dr_mode))
         else:
             dr_signals.append(DRSignal(start_time=d[0], end_time=d[1], target_reduction_kw=d[2],
-                                       subsidy_per_kwh=d[3], dr_type=d[4]))
+                                       subsidy_per_kwh=d[3], dr_type=d[4], settlement_mode=_dr_mode))
     overlap_warning = ""
     if len(dr_signals) > 1:
         sorted_dr = sorted(dr_signals, key=lambda s: str(s.start_time))
@@ -470,6 +546,8 @@ def _do_solve(cache_key: str):
     ambient = day_data["ambient_temp_c"].values
     baseline = StorageOptimizationAgent(_solve_cfg).baseline_strategy(price, ambient)
 
+    key, base_url, model, _ = _sess().active_llm()
+    llm_creds = (key, base_url, model) if key else None
     # use_config 包住求解全程：LangGraph 节点函数内 active_config() 读到本线程快照
     with use_config(_solve_cfg):
         if p["orchestrator"] == "LangGraph":
@@ -478,7 +556,8 @@ def _do_solve(cache_key: str):
                 date=_date, historical_data=_df, dr_signals=dr_signals,
                 use_ml_forecast=p["use_ml_forecast"], include_thermal=p["include_thermal"],
                 include_degradation=p["include_degradation"], xgb_params=xgb_params,
-                baseline=baseline, progress_cb=lambda node: _on_stage(node))
+                baseline=baseline, progress_cb=lambda node: _on_stage(node),
+                llm_credentials=llm_creds)
         else:
             coordinator = CoordinatorAgent(config=_solve_cfg, xgb_params=xgb_params)
             report = coordinator.run_daily_scheduling(
@@ -487,7 +566,7 @@ def _do_solve(cache_key: str):
                 include_degradation=p["include_degradation"])
     viz = coordinator.get_visualization_data()
     _save_disk(cache_key, (report, baseline, dr_signals, viz))
-    return coordinator, report, baseline, dr_signals, viz, overlap_warning
+    return coordinator, report, baseline, dr_signals, viz, overlap_warning, _solve_cfg
 
 
 def _on_stage(node):
@@ -499,7 +578,7 @@ def _on_stage(node):
 
 
 def start_solve(force_recompute: bool = False):
-    """启动后台求解线程；命中缓存则直接同步装载。返回 dict 描述当前动作。"""
+    """提交求解任务至物理核有界池；命中缓存则同步装载（含世代号防竞态覆盖）。"""
     s = _sess()
     with s.lock:
         if s.progress.get("running"):
@@ -508,24 +587,34 @@ def start_solve(force_recompute: bool = False):
         disk = _load_disk(ck)
         if disk is not None and not force_recompute:
             report, baseline, dr, viz = disk
+            p = s.params
+            s.solve_cfg = replace(CONFIG, battery=replace(
+                CONFIG.battery, soc_min=p["soc_min"] / 100, soc_max=p["soc_max"] / 100,
+                rated_power_kw=p["rated_power"]))
             s.coordinator = _CachedCoordinator(viz)
             s.report, s.baseline, s.dr_signals, s.viz = report, baseline, dr, viz
-            s.engine = s.params["orchestrator"]
+            s.engine = p["orchestrator"]
             s._SOLVED_KEYS.add(ck)
             return {"action": "cache_hit"}
         if force_recompute:
             s._SOLVED_KEYS.discard(ck)
+        epoch = s.solve_epoch
         s.progress.update({"running": True, "percent": 3, "label": "准备调度引擎…",
                            "cache_hit": False, "done": False, "error": "", "warning": ""})
 
     @trace.traced("solve")
     def _worker():
-        # 求解线程不继承 contextvar，必须显式绑定所属会话，否则 _sess() 会拿到别人的状态
-        _CURRENT_SESSION.set(s)
+        token = _CURRENT_SESSION.set(s)
         t0 = time.time()
         try:
-            coordinator, report, baseline, dr, viz, warn = _do_solve(ck)
+            coordinator, report, baseline, dr, viz, warn, solve_cfg = _do_solve(ck)
             with s.lock:
+                if s.solve_epoch != epoch:
+                    _log.info("求解结果已过期（epoch %d != %d），丢弃不覆写", epoch, s.solve_epoch)
+                    if s.progress.get("running"):
+                        s.progress.update({"running": False, "done": True})
+                    return
+                s.solve_cfg = solve_cfg
                 s.coordinator, s.report, s.baseline = coordinator, report, baseline
                 s.dr_signals, s.viz = dr, viz
                 s.engine = s.params["orchestrator"]
@@ -534,19 +623,21 @@ def start_solve(force_recompute: bool = False):
                 _cap_solved_keys(s)
                 s.progress.update({"running": False, "percent": 100,
                                    "label": "✅ 全部智能体执行完毕", "done": True, "warning": warn})
-            _log.info("求解完成 key=%s 用时=%.1fs", ck[:8], time.time() - t0)
+            _log.info("求解完成 key=%s 用时=%.2fs", ck[:8], time.time() - t0)
         except Exception as e:
             import traceback
-            # 异常落盘日志（带堆栈），不再只截断塞内存
             _log.error("求解失败 key=%s: %s", ck[:8], e, exc_info=True)
             with s.lock:
-                s.progress.update({"running": False, "done": True,
-                                   "error": f"{type(e).__name__}: {e}",
-                                   "trace": traceback.format_exc()[-1500:]})
+                if s.solve_epoch == epoch:
+                    s.progress.update({"running": False, "done": True,
+                                       "error": f"{type(e).__name__}: {e}",
+                                       "trace": traceback.format_exc()[-1500:]})
+                elif s.progress.get("running"):
+                    s.progress.update({"running": False, "done": True})
+        finally:
+            _CURRENT_SESSION.reset(token)
 
-    t = threading.Thread(target=_worker, daemon=True)
-    s.solve_thread = t
-    t.start()
+    s.solve_future = _SOLVE_POOL.submit(_worker)
     return {"action": "started", "cache_key": ck}
 
 
@@ -688,13 +779,17 @@ async def lifespan(app: FastAPI):
             _log.warning("web/ 静态目录内发现敏感类型文件（可能被静态挂载暴露）：%s", ", ".join(_sensitive))
     except Exception:
         _log.warning("web 目录安全扫描失败", exc_info=True)
-    # 优雅关闭——SIGTERM 时等待进行中的求解收尾（此前 daemon 线程直接被砍断）
+    # 优雅关闭——等待进行中的求解任务收尾并释放求解池
     yield
     for s in _all_sessions():
-        t = s.solve_thread
-        if t is not None and t.is_alive():
-            _log.info("优雅关闭：等待进行中的求解线程（最长 15s）…")
-            t.join(timeout=15)
+        fut = s.solve_future
+        if fut is not None and not fut.done():
+            _log.info("优雅关闭：等待进行中的求解任务（最长 15s）…")
+            try:
+                fut.result(timeout=15)
+            except Exception:
+                pass
+    _SOLVE_POOL.shutdown(wait=False, cancel_futures=True)
 
 
 # ---------------------------------------------------------------------------
@@ -736,8 +831,8 @@ except auth_mod.AuthConfigError as _auth_cfg_err:
     # 只有开发者才读得懂的调用栈（原因本身已经逐行打印在上面了）。
     raise SystemExit(2) from None
 
-# /api/* 统一 JWT 认证（静态资源与 /api/auth/login、/api/system-info 豁免）
-_AUTH_EXEMPT = {"/api/auth/login", "/api/system-info"}
+# /api/* 统一 JWT 认证（静态资源与登录、系统信息、存活/就绪探针豁免）
+_AUTH_EXEMPT = {"/api/auth/login", "/api/system-info", "/api/healthz", "/api/readyz"}
 # must_change=true 期间仅放行改密接口（此前只回传标志不做拦截，默认口令可直调全部 /api/*）
 _MUST_CHANGE_ALLOW = {"/api/auth/change-password"}
 # 自动文档路径——它们不在 /api/* 前缀下，必须显式纳入鉴权判定，否则未认证
@@ -776,6 +871,7 @@ _DOCS_CSP = ("default-src 'self'; img-src 'self' data: https://fastapi.tiangolo.
 #   1) 条目数上限 _LOGIN_MAX_ENTRIES，超出**只淘汰已过期条目**；
 #   2) 后台 sweeper 线程每 5 分钟清理已过期（locked_until < now）的锁定记录。
 _LOGIN_FAILS: dict = {}          # key -> fail_count
+_LOGIN_FAIL_STAMPS: dict = {}     # key -> last_fail timestamp（清理未满 5 次孤立失败记录）
 _LOGIN_LOCKED_UNTIL: dict = {}   # key -> lock_until timestamp
 _LOGIN_LOCK = threading.Lock()
 _LOGIN_MAX_FAILS = 5
@@ -839,18 +935,16 @@ def _login_record_fail(key: str):
             return
         fails = _LOGIN_FAILS.get(key, 0) + 1
         _LOGIN_FAILS[key] = fails
+        _LOGIN_FAIL_STAMPS[key] = now
         if fails >= _LOGIN_MAX_FAILS:
             lock_s = min(_LOGIN_BASE_LOCK_S * (2 ** (fails - _LOGIN_MAX_FAILS)), _LOGIN_MAX_LOCK_S)
             _LOGIN_LOCKED_UNTIL[key] = now + lock_s
             _log.warning("登录失败过多，已锁定 %ss：ip/账号=%s（第 %d 次失败）", lock_s, key, fails)
-        # 写入后再压一次：入口那次只能腾出"调用前就已超限"的位置，本次插入
-        # 会让计数再 +1。两次合起来才真正维持 len <= _LOGIN_MAX_ENTRIES
-        # （仍受"只淘汰已过期条目"约束，全是生效中锁定时保持原样）。
         _login_prune_over_cap(now)
 
 
 def _login_sweeper_loop():
-    """后台线程每 5 分钟清理已过期的锁定/失败计数记录，长期运行防内存缓慢累积。"""
+    """后台线程每 5 分钟清理已过期的锁定与孤立失败计数记录。"""
     while True:
         time.sleep(300)
         now = time.time()
@@ -859,11 +953,20 @@ def _login_sweeper_loop():
             for k in expired:
                 _LOGIN_LOCKED_UNTIL.pop(k, None)
                 _LOGIN_FAILS.pop(k, None)
+                _LOGIN_FAIL_STAMPS.pop(k, None)
+            stale_fails = [
+                k for k, ts in _LOGIN_FAIL_STAMPS.items()
+                if k not in _LOGIN_LOCKED_UNTIL and now - ts > _LOGIN_MAX_LOCK_S
+            ]
+            for k in stale_fails:
+                _LOGIN_FAILS.pop(k, None)
+                _LOGIN_FAIL_STAMPS.pop(k, None)
 
 
 def _login_record_success(key: str):
     with _LOGIN_LOCK:
         _LOGIN_FAILS.pop(key, None)
+        _LOGIN_FAIL_STAMPS.pop(key, None)
         _LOGIN_LOCKED_UNTIL.pop(key, None)
 
 
@@ -1211,8 +1314,8 @@ def page_scheduling():
     discharge_total = float(np.sum(viz["discharge_power"])) * 0.25
     soc_start = float(viz["soc"][0])
     soc_end = float(viz["soc"][-1])
-    # SOC 能量折算取引擎实际配置的额定容量（原硬编码 2000kWh，改参数后失真）
-    _rated_cap = active_config().battery.rated_capacity_kwh
+    _solve_cfg = _sess().solve_cfg or CONFIG
+    _rated_cap = _solve_cfg.battery.rated_capacity_kwh
     delta_soc_energy = (soc_start - soc_end) * _rated_cap
     effective_charge = charge_total + max(0, delta_soc_energy)
     rt_eff = min(discharge_total / effective_charge * 100 if effective_charge > 0 else 0, 100.0)
@@ -1249,26 +1352,27 @@ def page_scheduling():
 
 
 def _compute_pure_econ():
-    """thermal 页的纯经济口径需要跑第二次完整 MILP（同步，最长 120s）。
-    加 single-flight 锁：并发请求共享同一次计算（后到者等锁后直接命中缓存），
-    且参数/结果读写全部持锁，消除写竞争。完整异步化（后台任务 + 轮询）尚未做。
-    P1-#20 收尾：结果落磁盘缓存（v2 dict 格式，复用 cache_security 签名通道）——
-    服务重启后同参数免重算 120s MILP；缓存键含数据指纹，换数据不碰撞。"""
-    p = _sess().params
-    fp8 = _data_fingerprint(_sess().df)[:8]
-    ck = (f"pe_{fp8}_{_sess().selected_date}_{p['soc_min']}_{p['soc_max']}"
-          f"_{p['rated_power']}_{p['use_ml_forecast']}")
-    with _PE_SINGLE_FLIGHT_LOCK:
-        if _sess().pe_cache_key == ck and _sess().pe_report is not None:
+    """thermal 页纯经济口径（每会话独立 single-flight 锁 + 完整 sha256 键 + 世代号防覆盖）。"""
+    s = _sess()
+    with s.lock:
+        p = dict(s.params)
+        date = s.selected_date
+        df = s.df
+        epoch = s.solve_epoch
+        dr_sigs = list(s.dr_signals)
+        key_raw = _cache_key_payload(s, include_degradation=False, include_thermal=False)
+        ck = "pe_" + hashlib.sha256(key_raw.encode("utf-8")).hexdigest()[:24]
+    with s.pe_lock:
+        if s.pe_cache_key == ck and s.pe_report is not None:
             return
-        # 磁盘缓存优先（内存未命中：首次访问或服务重启后）
         try:
-            disk_obj = cache_security.load_signed(_sess()._SOLVE_DISK_DIR,
-                                                  ck + cache_security.CACHE_SUFFIX)
+            disk_obj = cache_security.load_signed(s._SOLVE_DISK_DIR, ck + cache_security.CACHE_SUFFIX)
             if isinstance(disk_obj, dict) and disk_obj.get("v") == 2:
-                _sess().pe_report = disk_obj["pe_report"]
-                _sess().pe_viz = disk_obj["pe_viz"]
-                _sess().pe_cache_key = ck
+                with s.lock:
+                    if s.solve_epoch == epoch:
+                        s.pe_report = disk_obj["pe_report"]
+                        s.pe_viz = disk_obj["pe_viz"]
+                        s.pe_cache_key = ck
                 log.info("thermal pe 磁盘缓存命中: %s", ck)
                 return
         except Exception:
@@ -1276,27 +1380,44 @@ def _compute_pure_econ():
         _pe_cfg = replace(CONFIG, battery=replace(
             CONFIG.battery, soc_min=p["soc_min"] / 100, soc_max=p["soc_max"] / 100,
             rated_power_kw=p["rated_power"]))
+        pe_df = df
+        price_defaults = {"peak": CONFIG.price.spike_price, "high": CONFIG.price.peak_price,
+                          "flat": CONFIG.price.flat_price, "valley": CONFIG.price.valley_price}
+        price_custom = {"peak": p["price_peak"], "high": p["price_high"],
+                        "flat": p["price_flat"], "valley": p["price_valley"]}
+        if any(abs(price_custom[k] - price_defaults[k]) > 1e-6 for k in price_defaults):
+            _c_price = replace(
+                CONFIG.price,
+                spike_price=price_custom["peak"], peak_price=price_custom["high"],
+                flat_price=price_custom["flat"], valley_price=price_custom["valley"],
+            )
+            pe_df = df.copy()
+            from src.data.upload_adapter import vectorized_default_prices
+            pe_df["price_yuan_per_kwh"] = vectorized_default_prices(pe_df["timestamp"], price_cfg=_c_price)
         with use_config(_pe_cfg):
             if p["orchestrator"] == "LangGraph":
                 coord = LangGraphCoordinator(_pe_cfg)
+                pe_report = coord.run_daily_scheduling(
+                    date=date, historical_data=pe_df, dr_signals=dr_sigs,
+                    use_ml_forecast=p["use_ml_forecast"], include_thermal=False,
+                    include_degradation=False, enable_explanation=False)
             else:
                 coord = CoordinatorAgent(config=_pe_cfg)
-            pe_report = coord.run_daily_scheduling(
-                date=_sess().selected_date, historical_data=_sess().df, dr_signals=_sess().dr_signals,
-                use_ml_forecast=p["use_ml_forecast"], include_thermal=False, include_degradation=False)
-        _sess().pe_report = pe_report
-        _sess().pe_viz = coord.get_visualization_data()
-        _sess().pe_cache_key = ck
-        # 落盘（失败不致命：下次重算即可）
+                pe_report = coord.run_daily_scheduling(
+                    date=date, historical_data=pe_df, dr_signals=dr_sigs,
+                    use_ml_forecast=p["use_ml_forecast"], include_thermal=False,
+                    include_degradation=False)
+        pe_viz = coord.get_visualization_data()
+        with s.lock:
+            if s.solve_epoch == epoch:
+                s.pe_report = pe_report
+                s.pe_viz = pe_viz
+                s.pe_cache_key = ck
         try:
-            cache_security.save_signed(_sess()._SOLVE_DISK_DIR,
-                                       ck + cache_security.CACHE_SUFFIX,
-                                       {"v": 2, "pe_report": pe_report, "pe_viz": _sess().pe_viz})
+            cache_security.save_signed(s._SOLVE_DISK_DIR, ck + cache_security.CACHE_SUFFIX,
+                                       {"v": 2, "pe_report": pe_report, "pe_viz": pe_viz})
         except Exception:
             log.warning("thermal pe 磁盘缓存写入失败", exc_info=True)
-
-
-_PE_SINGLE_FLIGHT_LOCK = threading.Lock()
 
 
 @app.get("/api/page/thermal")
@@ -1343,7 +1464,7 @@ def page_thermal():
         # 热安全预评估（真实计算值，非事件日志）：800kW 持续 1h 的预估温度
         "thermal_preflight": {"power_kw": 800, "duration_hours": 1.0,
                               "estimated_temp_c": round(reject_temp, 1),
-                              "threshold_c": active_config().battery.temp_normal_max},
+                              "threshold_c": (_sess().solve_cfg or CONFIG).battery.temp_normal_max},
     }
 
 
@@ -1380,16 +1501,45 @@ def page_dr():
                         "time": f"{sh.strftime('%H:%M')}-{eh.strftime('%H:%M')}",
                         "target": sig.target_reduction_kw, "actual": d.response_power_kw,
                         "subsidy": d.subsidy_revenue_yuan, "net": d.net_dr_revenue_yuan})
-    max_temp_dr = max((d.max_temp_during_dr_c for d in dr_responses), default=0)
-    temp_pass = max_temp_dr < 45
+    temp_threshold = float((_sess().solve_cfg or CONFIG).battery.temp_normal_max)
+    max_temp_dr = max((d.max_temp_during_dr_c for d in dr_responses), default=0.0)
+    temp_pass = bool(all(
+        (d.feasibility_check or {}).get("thermal_safety", {}).get("safe", d.max_temp_during_dr_c < temp_threshold)
+        for d in dr_responses
+    )) if dr_responses else True
+    soc_checks = [(d.feasibility_check or {}).get("soc_constraint") for d in dr_responses]
+    soc_checks = [c for c in soc_checks if isinstance(c, dict)]
+    soc_pass = bool(all(c.get("feasible", True) for c in soc_checks)) if soc_checks else True
+    if soc_checks:
+        min_avail = min(float(c.get("max_soc_power_kw", 0.0)) for c in soc_checks)
+        soc_detail = f"最大可支撑 {min_avail:.0f}kW" + (" · 充足" if soc_pass else " · SOC不足")
+    else:
+        soc_detail = "无DR事件" if not dr_responses else "电量充足 · 可响应"
+    power_checks = [(d.feasibility_check or {}).get("power_constraint") for d in dr_responses]
+    power_checks = [c for c in power_checks if isinstance(c, dict)]
+    power_pass = bool(all(c.get("feasible", True) for c in power_checks)) if power_checks else True
+    rated_kw = _sess().params["rated_power"]
+    if power_checks:
+        max_feas = min(float(c.get("feasible_kw", rated_kw)) for c in power_checks)
+        power_detail = f"可执行 {max_feas:.0f}kW / 额定 {rated_kw}kW"
+    else:
+        power_detail = f"≤额定功率{rated_kw}kW"
     return {
         "history": hist,
         "kpis": {"total": len(dr_responses), "subsidy": round(total_subsidy, 2),
                  "energy": round(total_energy), "rejected": len(dr_responses) - accepted},
         "gantt": gantt or None,
         "details": details,
-        "feasibility": {"temp_pass": bool(temp_pass), "max_temp": round(max_temp_dr, 1),
-                        "rated_power": _sess().params["rated_power"]},
+        "feasibility": {
+            "temp_pass": temp_pass,
+            "max_temp": round(max_temp_dr, 1),
+            "temp_threshold": temp_threshold,
+            "soc_pass": soc_pass,
+            "soc_detail": soc_detail,
+            "power_pass": power_pass,
+            "power_detail": power_detail,
+            "rated_power": rated_kw,
+        },
     }
 
 
@@ -1425,25 +1575,32 @@ def page_forecast():
         errors = np.zeros(96)
     counts, edges = np.histogram(errors, bins=20, range=(0, 20))
     hist = [{"mid": round((edges[i] + edges[i + 1]) / 2, 2), "count": int(counts[i])} for i in range(20)]
-    # 工作日/周末平均形态
-    _df = _sess().df.copy()
-    _df["_hi"] = _df["timestamp"].dt.hour * 4 + _df["timestamp"].dt.minute // 15
-    _df["_wk"] = _df["timestamp"].dt.weekday >= 5
-    wd = _df[~_df["_wk"]].groupby("_hi")["load_kw"].mean()
-    we = _df[_df["_wk"]].groupby("_hi")["load_kw"].mean()
-    h96 = [round(i / 4, 3) for i in range(96)]
-    wd_vals = [round(float(wd.get(i)), 1) if pd.notna(wd.get(i)) else None for i in range(96)]
-    we_vals = [round(float(we.get(i)), 1) if pd.notna(we.get(i)) else None for i in range(96)]
+    # 工作日/周末平均形态按数据指纹缓存，避免每次切页全表复制与 groupby
+    s = _sess()
+    fp = s.data_fingerprint()
+    if s._weekday_profile_cache is not None and s._weekday_profile_cache[0] == fp:
+        weekday_profile = s._weekday_profile_cache[1]
+    else:
+        _df = s.df
+        _hi = _df["timestamp"].dt.hour * 4 + _df["timestamp"].dt.minute // 15
+        _wk = _df["timestamp"].dt.weekday >= 5
+        wd = _df.loc[~_wk, "load_kw"].groupby(_hi[~_wk]).mean()
+        we = _df.loc[_wk, "load_kw"].groupby(_hi[_wk]).mean()
+        h96 = [round(i / 4, 3) for i in range(96)]
+        wd_vals = [round(float(wd.get(i)), 1) if pd.notna(wd.get(i)) else None for i in range(96)]
+        we_vals = [round(float(we.get(i)), 1) if pd.notna(we.get(i)) else None for i in range(96)]
+        weekday_profile = {"hours": h96, "weekday": wd_vals, "weekend": we_vals}
+        s._weekday_profile_cache = (fp, weekday_profile)
     return {
         "kpis": {"mape": mape_cur, "peak": float(np.max(load_fc)), "valley": float(np.min(load_fc)),
                  "phys_imp": round(phys_imp, 1), "mape_raw": mape_raw,
-                 "is_custom": _sess().custom_data is not None},
+                 "is_custom": s.custom_data is not None},
         "series": viz_series(viz),
         "has_actual": load_act is not None and not np.array_equal(load_act, load_fc),
         "feature_importance": fi,
         "error_hist": hist,
         "error_hist_synthetic": synthetic,  # true=无实际数据，直方图为空（前端显示"暂无数据"）
-        "weekday_profile": {"hours": h96, "weekday": wd_vals, "weekend": we_vals},
+        "weekday_profile": weekday_profile,
     }
 
 
@@ -1494,6 +1651,8 @@ async def upload(request: Request, file: UploadFile = File(...)):
             return JSONResponse({"ok": False, "msg": f"存在 {_bad_ts} 条无法解析的时间戳"}, status_code=400)
         if not udf["timestamp"].is_monotonic_increasing:
             return JSONResponse({"ok": False, "msg": "时间戳未按升序排列（要求时间连续有序）"}, status_code=400)
+        if udf["timestamp"].duplicated().any():
+            return JSONResponse({"ok": False, "msg": "存在重复时间戳，请先去重后上传"}, status_code=400)
         if len(udf) < 96:
             return JSONResponse(
                 {"ok": False, "msg": f"数据仅 {len(udf)} 条，至少需要 96 条（一天 15min 粒度）"},
@@ -1509,6 +1668,8 @@ async def upload(request: Request, file: UploadFile = File(...)):
         btype = str(raw.get("in.comstock_building_type", pd.Series(["标准格式"])).iloc[0])
         with _sess().lock:
             _sess().custom_data = udf
+            _sess()._custom_fp = _data_fingerprint(udf)
+            _sess()._weekday_profile_cache = None
             _sess().clear_solve_state()
             _sess().selected_date = _sess().default_date()
         dates = _sess().available_dates()
@@ -1525,6 +1686,8 @@ async def upload(request: Request, file: UploadFile = File(...)):
 def clear_upload():
     with _sess().lock:
         _sess().custom_data = None
+        _sess()._custom_fp = None
+        _sess()._weekday_profile_cache = None
         _sess().clear_solve_state()
         _sess().selected_date = _sess().default_date()
     # 显式触发垃圾回收——pandas 大 DataFrame 引用计数归零后可能不立即归还 OS，
@@ -1538,12 +1701,15 @@ def clear_upload():
 def export_schedule():
     if not ensure_solved():
         raise HTTPException(409, "not solved")
-    viz = _sess().viz
+    s = _sess()
+    with s.lock:
+        viz = s.viz
+        sel_date = s.selected_date
     res = pd.DataFrame({
         "时间": [str(t) for t in viz["time_index"]][:96],
         "充电功率(kW)": viz["charge_power"][:96],
         "放电功率(kW)": viz["discharge_power"][:96],
-        "SOC(%)": [round(s * 100, 2) for s in viz["soc"][:96]],
+        "SOC(%)": [round(sc * 100, 2) for sc in viz["soc"][:96]],
         "电池温度(℃)": viz["battery_temp"][:96],
         "电价(元/kWh)": viz["price"][:96],
         "预测负荷(kW)": viz["load_forecast"][:96],
@@ -1551,14 +1717,16 @@ def export_schedule():
     buf = io.StringIO()
     res.to_csv(buf, index=False, encoding="utf-8-sig")
     return Response(buf.getvalue(), media_type="text/csv",
-                    headers={"Content-Disposition": f"attachment; filename=schedule_{_sess().selected_date}.csv"})
+                    headers={"Content-Disposition": f"attachment; filename=schedule_{sel_date}.csv"})
 
 
 @app.get("/api/export/plan")
 def export_plan():
     if not ensure_solved():
         raise HTTPException(409, "not solved")
-    viz = _sess().viz
+    s = _sess()
+    with s.lock:
+        viz = s.viz
     buf = io.StringIO()
     buf.write("时间,充电功率(kW),放电功率(kW),SOC(%),电池温度(℃),电价(元/kWh)\n")
     for i in range(96):
@@ -1600,7 +1768,7 @@ class ParamsReq(BaseModel):
     @field_validator("price_peak", "price_high", "price_flat", "price_valley")
     @classmethod
     def _v_price(cls, v):
-        if v is not None and not (0 < v <= 20):
+        if v is not None and (not math.isfinite(v) or not (0 < v <= 20)):
             raise ValueError("电价应在 (0, 20] 元/kWh 之间")
         return v
 
@@ -1614,7 +1782,7 @@ class ParamsReq(BaseModel):
     @field_validator("xgb_lr")
     @classmethod
     def _v_lr(cls, v):
-        if v is not None and not (0.0001 <= v <= 1):
+        if v is not None and (not math.isfinite(v) or not (0.0001 <= v <= 1)):
             raise ValueError("XGBoost 学习率应在 [0.0001, 1] 之间")
         return v
 
@@ -1623,6 +1791,13 @@ class ParamsReq(BaseModel):
     def _v_nest(cls, v):
         if v is not None and not (10 <= v <= 5000):
             raise ValueError("XGBoost 树数量应在 10-5000 之间")
+        return v
+
+    @field_validator("month_to_date_peak_kw")
+    @classmethod
+    def _v_mtd_peak(cls, v):
+        if v is not None and (not math.isfinite(v) or v < 0):
+            raise ValueError("本月已发生最大需量须为非负有限数")
         return v
 
     @model_validator(mode="after")
@@ -1642,45 +1817,69 @@ class ParamsReq(BaseModel):
     include_degradation: Optional[bool] = None
     use_ml_forecast: Optional[bool] = None
     enable_dr: Optional[bool] = None
-    orchestrator: Optional[str] = None
+    orchestrator: Optional[Literal["LangGraph", "Python"]] = None
     xgb_max_depth: Optional[int] = None
     xgb_lr: Optional[float] = None
     xgb_n_est: Optional[int] = None
     xgb_temp_corr: Optional[bool] = None
     xgb_floor: Optional[bool] = None
     xgb_recursive: Optional[bool] = None
+    optimize_demand_charge: Optional[bool] = None
+    month_to_date_peak_kw: Optional[float] = None
+    dr_settlement_mode: Optional[Literal["delta_power", "cbl"]] = None
     clear_cache: bool = False
 
 
-USER_CONFIG_KEYS = ["soc_min", "soc_max", "rated_power", "include_thermal", "include_degradation",
-                    "use_ml_forecast", "enable_dr", "orchestrator", "price_peak", "price_high",
-                    "price_flat", "price_valley", "xgb_max_depth", "xgb_lr", "xgb_n_est",
-                    "xgb_temp_corr", "xgb_floor", "xgb_recursive"]
+USER_CONFIG_KEYS = _USER_CONFIG_KEYS
 
 
-def _user_config_path():
-    return os.path.join(ROOT, "config", "user_config.json")
+def _apply_persisted_user_config(s: "AppState") -> None:
+    persisted = _load_persisted_user_config()
+    if persisted:
+        with s.lock:
+            s.params.update(persisted)
+
+
+# 默认会话在 ParamsReq 定义就绪后应用持久化用户配置
+_apply_persisted_user_config(_DEFAULT_SESSION)
 
 
 @app.post("/api/params")
 def set_params(req: ParamsReq):
-    with _sess().lock:
-        for k, v in req.model_dump(exclude_none=True).items():
-            if k == "clear_cache":
-                continue
-            if k in _sess().params:
-                _sess().params[k] = v
-        if req.clear_cache:
-            _sess().clear_solve_state()
-    return {"ok": True, "params": _sess().params}
+    s = _sess()
+    updates = req.model_dump(exclude_none=True)
+    clear_cache = updates.pop("clear_cache", False)
+    with s.lock:
+        merged_min = updates.get("soc_min", s.params["soc_min"])
+        merged_max = updates.get("soc_max", s.params["soc_max"])
+        if merged_min >= merged_max:
+            raise HTTPException(422, f"最低SOC({merged_min})必须小于最高SOC({merged_max})")
+        changed = False
+        for k, v in updates.items():
+            if k in s.params and s.params[k] != v:
+                s.params[k] = v
+                changed = True
+        if clear_cache or changed:
+            s.clear_solve_state()
+    return {"ok": True, "params": s.params}
 
 
 @app.post("/api/settings/save")
 def settings_save():
-    os.makedirs(os.path.dirname(_user_config_path()), exist_ok=True)
+    path = _user_config_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     cfg = {k: _sess().params.get(k) for k in USER_CONFIG_KEYS}
-    with open(_user_config_path(), "w", encoding="utf-8") as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
     return {"ok": True, "msg": f"配置已保存至 config{os.sep}user_config.json（{len(cfg)}项），重启后自动恢复"}
 
 
@@ -1688,13 +1887,7 @@ def settings_save():
 def settings_reset():
     if os.path.exists(_user_config_path()):
         os.remove(_user_config_path())
-    defaults = {"soc_min": 20, "soc_max": 90, "rated_power": 1000,
-                "include_thermal": True, "include_degradation": True,
-                "use_ml_forecast": True, "enable_dr": True, "orchestrator": "LangGraph",
-                "price_peak": CONFIG.price.spike_price, "price_high": CONFIG.price.peak_price,
-                "price_flat": CONFIG.price.flat_price, "price_valley": CONFIG.price.valley_price,
-                "xgb_max_depth": 6, "xgb_lr": 0.1, "xgb_n_est": 200,
-                "xgb_temp_corr": True, "xgb_floor": True, "xgb_recursive": True}
+    defaults = _default_params()
     with _sess().lock:
         _sess().params.update(defaults)
         _sess().clear_solve_state()
@@ -1713,52 +1906,52 @@ class DRReq(BaseModel):
 
 @app.post("/api/dr/trigger")
 def dr_trigger(req: DRReq):
-    # 时间格式/顺序校验 + 与已有手动 DR 事件重叠阻断（force=true 强制叠加）
-    # （re 已提到模块级 import：P1.5 的 SolveReq.date 校验也要用，函数内再 import 一份
-    #   会让"这个模块到底用不用 re"有两个答案。）
+    # 严格解析 HH:MM（拒绝 24:00 / 25:61 / 99:99）
+    parsed = []
     for _t in (req.start, req.end):
-        if not re.match(r"^\d{2}:\d{2}$", _t):
+        if not re.fullmatch(r"\d{2}:\d{2}", _t):
             raise HTTPException(400, "时间格式应为 HH:MM（如 08:00）")
-    # HH:MM → 当日分钟数。原先写成 `_m = lambda t: ...`，lambda 赋值在 traceback 里
-    # 只会显示 `<lambda>`，定位不到这一行；改用具名函数。
+        try:
+            dt_obj = datetime.strptime(_t, "%H:%M")
+        except ValueError as exc:
+            raise HTTPException(400, f"非法时间值：{_t}（有效范围 00:00~23:59）") from exc
+        parsed.append(dt_obj.hour * 60 + dt_obj.minute)
+    if parsed[0] >= parsed[1]:
+        raise HTTPException(400, "开始时间必须早于结束时间")
+    if not math.isfinite(req.target) or req.target <= 0 or req.target > 10000:
+        raise HTTPException(400, "目标削减功率须在 (0, 10000] kW 之间")
+    if not math.isfinite(req.subsidy) or not (0 <= req.subsidy <= 20):
+        raise HTTPException(400, "补贴单价应在 [0, 20] 元/kWh 之间")
+    if parsed[1] - parsed[0] > 480:
+        raise HTTPException(400, "DR 时段长度不能超过 8 小时")
+    _DR_TYPE_MAP = {"削峰": "peak_shaving", "填谷": "valley_filling", "备用": "reserve"}
+    if req.dr_type not in _DR_TYPE_MAP:
+        raise HTTPException(400, f"未知 DR 类型：{req.dr_type}（可选：削峰 / 填谷 / 备用）")
+
     def _m(t: str) -> int:
         return int(t[:2]) * 60 + int(t[3:5])
-    if _m(req.start) >= _m(req.end):
-        raise HTTPException(400, "开始时间必须早于结束时间")
-    # 补业务范围校验——此前仅 target>0，target=1e9 / subsidy=9999 /
-    # 跨 8 小时的超长时段可被 curl 直调绕过前端 min/max，导致求解异常或经济损失。
-    if req.target > 10000:
-        raise HTTPException(400, "目标削减功率上限 10000 kW")
-    if not (0 <= req.subsidy <= 20):
-        raise HTTPException(400, "补贴单价应在 [0, 20] 元/kWh 之间")
-    if _m(req.end) - _m(req.start) > 480:
-        raise HTTPException(400, "DR 时段长度不能超过 8 小时")
-    if req.target <= 0:
-        raise HTTPException(400, "目标功率必须为正数")
+
     with _sess().lock:
         _overlaps = []
-        for _sig in _sess().manual_dr_signals:
+        for _sig in _active_manual_dr_for_date(_sess(), _sess().selected_date):
             _d, _s0 = str(_sig.start_time).split(" ", 1)
             _d2, _e0 = str(_sig.end_time).split(" ", 1)
-            if _d != _sess().selected_date:
-                continue
-            if _m(_s0) < _m(req.end) and _m(req.start) < _m(_e0):
+            if _m(_s0) < parsed[1] and parsed[0] < _m(_e0):
                 _overlaps.append(f"{_s0}-{_e0}")
         if _overlaps and not req.force:
             return JSONResponse(
                 {"ok": False, "overlap": True, "overlaps": _overlaps,
                  "msg": f"与已有DR事件时间重叠：{'、'.join(_overlaps)}；确需叠加请再次提交（force）"},
                 status_code=409)
-        _DR_TYPE_MAP = {"削峰": "peak_shaving", "填谷": "valley_filling", "备用": "reserve"}
         sig = DRSignal(start_time=f"{_sess().selected_date} {req.start}",
                        end_time=f"{_sess().selected_date} {req.end}",
                        target_reduction_kw=float(req.target),
                        subsidy_per_kwh=float(req.subsidy),
-                       dr_type=_DR_TYPE_MAP.get(req.dr_type, "peak_shaving"))
+                       dr_type=_DR_TYPE_MAP[req.dr_type])
         _sess().manual_dr_signals.append(sig)
         _sess().clear_solve_state()
     return {"ok": True, "msg": f"已触发DR事件：{req.start}-{req.end} · 目标{req.target:.0f}kW",
-            "count": len(_sess().manual_dr_signals)}
+            "count": len(_active_manual_dr_for_date(_sess(), _sess().selected_date))}
 
 
 # ---------------- 供应商管理 ----------------
@@ -1774,21 +1967,51 @@ def get_providers():
     return safe
 
 
+class ProviderItem(BaseModel):
+    id: str = Field(..., min_length=1, max_length=64)
+    name: str = Field(default="", max_length=128)
+    base_url: str = Field(default="", max_length=512)
+    api_key: str = Field(default="", max_length=512)
+    api_format: str = Field(default="OpenAI 兼容 (/v1/chat/completions)", max_length=128)
+    models: list[str] = Field(default_factory=list, max_length=32)
+
+
+class ProviderStateSchema(BaseModel):
+    providers: list[ProviderItem] = Field(default_factory=list, max_length=20)
+    active_id: Optional[str] = Field(default=None, max_length=64)
+    llm_params: Optional[dict] = None
+
+
 class ProviderSaveReq(BaseModel):
-    state: dict
+    state: ProviderStateSchema
 
 
 @app.post("/api/providers/save")
 def save_providers(req: ProviderSaveReq):
-    # 前端脱敏后不回传明文 → api_key 为空的供应商保留原密钥（按 id 匹配）
-    old_keys = {p.get("id"): p.get("api_key", "") for p in _sess().mp_state.get("providers", [])}
-    for p in req.state.get("providers", []):
-        p.pop("api_key_masked", None)
-        p.pop("has_key", None)
-        if not p.get("api_key") and p.get("id") in old_keys:
-            p["api_key"] = old_keys[p["id"]]
-    _sess().mp_state = req.state
-    _sess().save_model_config()
+    state_dict = req.state.model_dump()
+    # 保存入口同样执行 SSRF 校验，堵住“先存内网 URL 再调 /api/explain”绕过链
+    for p in state_dict.get("providers", []):
+        raw_url = (p.get("base_url") or "").strip()
+        if raw_url:
+            norm = normalize_llm_base_url(raw_url)
+            try:
+                assert_safe_llm_url(norm)
+            except SSRFBlockedError as e:
+                raise HTTPException(400, f"供应商 {p.get('name') or p.get('id')} Base URL 被拦截：{e}") from e
+            p["base_url"] = norm
+
+    s = _sess()
+    with s.lock:
+        old_keys = {p.get("id"): p.get("api_key", "") for p in s.mp_state.get("providers", [])}
+        for p in state_dict.get("providers", []):
+            if not p.get("api_key") and p.get("id") in old_keys:
+                p["api_key"] = old_keys[p["id"]]
+        if state_dict.get("llm_params") is None:
+            state_dict["llm_params"] = dict(s.mp_state.get("llm_params") or {
+                "temperature": 0.3, "max_tokens": 2048, "timeout": 60, "stream": False
+            })
+        s.mp_state = state_dict
+        s.save_model_config()
     return {"ok": True}
 
 
@@ -1871,8 +2094,10 @@ class ChatReq(BaseModel):
 def chat(req: ChatReq):
     if not ensure_solved():
         raise HTTPException(409, "not solved")
-    with _sess().lock:
-        _sess().chat_history.append({"role": "user", "content": req.message})
+    s = _sess()
+    with s.lock:
+        epoch = s.solve_epoch
+        s.chat_history.append({"role": "user", "content": req.message})
     key, base, model, params = _sess().active_llm()
     ctx = AgentContext(coordinator=_sess().coordinator, report=_sess().report, baseline=_sess().baseline,
                        viz_data=_sess().viz, dr_signals=_sess().dr_signals, historical_data=_sess().df,
@@ -1898,10 +2123,11 @@ def chat(req: ChatReq):
         if len(s.chat_history) > 200:
             del s.chat_history[:-200]
         tail = s.chat_history[-16:]
-    # 对话工具可能重跑调度：回写必须在会话锁内，否则并发请求会读到半更新的结果
+    # 对话工具可能重跑调度：仅在世代号未过期时回写，防止覆盖新数据/参数结果
     if ctx.report is not None and ctx.report is not s.report:
         with s.lock:
-            s.coordinator, s.report, s.baseline, s.viz = ctx.coordinator, ctx.report, ctx.baseline, ctx.viz_data
+            if s.solve_epoch == epoch:
+                s.coordinator, s.report, s.baseline, s.viz = ctx.coordinator, ctx.report, ctx.baseline, ctx.viz_data
     return {"reply": response, "history": tail,
             "mode": getattr(agent, "mode", "unknown"),
             "notice": getattr(agent, "fallback_reason", "") or ""}
@@ -1948,6 +2174,7 @@ async def chat_stream(req: ChatReq):
     # 因此在进入生成器之前把会话对象捕获进闭包，生成器内一律用 s。
     s = _sess()
     with s.lock:
+        epoch = s.solve_epoch
         s.chat_history.append({"role": "user", "content": req.message})
     key, base, model, params = s.active_llm()
     ctx = AgentContext(coordinator=s.coordinator, report=s.report, baseline=s.baseline,
@@ -2021,11 +2248,12 @@ async def chat_stream(req: ChatReq):
                     if len(s.chat_history) > 200:
                         del s.chat_history[:-200]
                     tail = s.chat_history[-16:]
-            # 与 /api/chat 一致：工具可能重跑调度 → 同步最新结果
+            # 与 /api/chat 一致：工具可能重跑调度 → 校验世代号后同步最新结果
             if ctx.report is not None and ctx.report is not s.report:
                 with s.lock:
-                    s.coordinator, s.report, s.baseline, s.viz = (
-                        ctx.coordinator, ctx.report, ctx.baseline, ctx.viz_data)
+                    if s.solve_epoch == epoch:
+                        s.coordinator, s.report, s.baseline, s.viz = (
+                            ctx.coordinator, ctx.report, ctx.baseline, ctx.viz_data)
             yield _sse({"done": True, "history": tail,
                         "mode": getattr(agent, "mode", "unknown")})
 
@@ -2067,7 +2295,14 @@ def auth_login(req: LoginReq, request: Request):
         return JSONResponse(
             {"ok": False, "detail": f"尝试过于频繁，请 {remaining} 秒后重试"},
             status_code=429, headers={"Retry-After": str(remaining)})
-    if not AUTH.verify(req.username, req.password):
+    if not _AUTH_SEM.acquire(timeout=2.0):
+        return JSONResponse({"ok": False, "detail": "登录服务繁忙，请稍后重试"},
+                            status_code=429, headers={"Retry-After": "2"})
+    try:
+        verified = AUTH.verify(req.username, req.password)
+    finally:
+        _AUTH_SEM.release()
+    if not verified:
         _login_record_fail(gate_key)
         return JSONResponse({"ok": False, "detail": "用户名或密码错误"}, status_code=401)
     _login_record_success(gate_key)
@@ -2087,7 +2322,13 @@ class ChangePwdReq(BaseModel):
 
 @app.post("/api/auth/change-password")
 def auth_change_password(req: ChangePwdReq):
-    if not AUTH.verify(AUTH.username, req.old_password):
+    if not _AUTH_SEM.acquire(timeout=2.0):
+        raise HTTPException(429, "认证服务繁忙，请稍后重试")
+    try:
+        verified = AUTH.verify(AUTH.username, req.old_password)
+    finally:
+        _AUTH_SEM.release()
+    if not verified:
         raise HTTPException(400, "原口令错误")
     if len(req.new_password) < 8:
         raise HTTPException(400, "新口令至少 8 位")
@@ -2133,6 +2374,165 @@ def system_info():
     except Exception:
         lg_ver = "N/A"
     return {"version": __version__, "py": f"{sys.version_info.major}.{sys.version_info.minor}", "langgraph": lg_ver}
+
+
+# ================= v2.1 实用化接口（探针 / MPC 影子 / 分位数门禁 / 审计链） =================
+_TS_STORE_LOCK = threading.Lock()
+_TS_STORE_INSTANCE = None
+
+
+def _get_ts_store():
+    global _TS_STORE_INSTANCE
+    from src.data.ts_store import TSStore
+
+    db_path = os.getenv(
+        "ENERGY_TS_DB_PATH",
+        os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config", "tideshift_ts.sqlite"),
+    )
+    with _TS_STORE_LOCK:
+        if _TS_STORE_INSTANCE is None or _TS_STORE_INSTANCE.db_path != db_path:
+            if _TS_STORE_INSTANCE is not None:
+                try:
+                    _TS_STORE_INSTANCE.close()
+                except Exception:
+                    pass
+            _TS_STORE_INSTANCE = TSStore(db_path)
+        return _TS_STORE_INSTANCE
+
+
+def _audit_safe(actor: str, action: str, detail: dict) -> None:
+    try:
+        _get_ts_store().append_audit(actor, action, detail)
+    except Exception as exc:
+        _log.warning("审计写入失败（不阻断主流程）: %s", exc)
+
+
+@app.get("/api/healthz")
+def healthz():
+    return {"ok": True, "version": __version__}
+
+
+@app.get("/api/readyz")
+def readyz():
+    try:
+        ok, audit_count = _get_ts_store().verify_audit_chain()
+        df, _ = _shared_base_data()
+        ready = bool(ok and len(df) > 0)
+        return {"ok": ready, "version": __version__, "audit_chain_ok": ok, "audit_count": audit_count}
+    except Exception as exc:
+        return JSONResponse({"ok": False, "version": __version__, "error": str(exc)}, status_code=503)
+
+
+class MPCBacktestReq(BaseModel):
+    date: Optional[str] = None
+    horizon_steps: int = Field(default=24, ge=4, le=96)
+    compute_attribution: bool = False
+    optimize_demand: bool = False
+
+
+@app.post("/api/mpc/backtest")
+def mpc_backtest(req: MPCBacktestReq):
+    from src.engine.mpc_runner import MPCConfig, MPCRunner
+
+    s = _sess()
+    with s.lock:
+        date = req.date or s.selected_date or s.default_date()
+        df = s.df.copy()
+        p = dict(s.params)
+    target_date = pd.to_datetime(date).date()
+    day = df[df["timestamp"].dt.date == target_date].sort_values("timestamp")
+    if len(day) < 4:
+        raise HTTPException(400, f"日期 {date} 数据不足（{len(day)} 点）")
+
+    cfg = replace(
+        CONFIG,
+        battery=replace(
+            CONFIG.battery,
+            soc_min=p["soc_min"] / 100.0,
+            soc_max=p["soc_max"] / 100.0,
+            rated_power_kw=p["rated_power"],
+        ),
+        demand=replace(CONFIG.demand, optimize_demand_charge=bool(req.optimize_demand)),
+    )
+    runner = MPCRunner(
+        cfg,
+        MPCConfig(
+            horizon_steps=int(req.horizon_steps),
+            optimize_demand=bool(req.optimize_demand),
+            mode="shadow",
+        ),
+    )
+    summary = runner.run_backtest(
+        timestamps=pd.DatetimeIndex(day["timestamp"]).to_pydatetime().tolist(),
+        prices=day["price_yuan_per_kwh"].to_numpy(dtype=float),
+        ambients=day["ambient_temp_c"].to_numpy(dtype=float),
+        actual_loads=day["load_kw"].to_numpy(dtype=float),
+        initial_soc=float(cfg.battery.soc_initial),
+        initial_mtd_peak_kw=float(p.get("month_to_date_peak_kw", 0.0)),
+        compute_attribution=bool(req.compute_attribution),
+    )
+    _audit_safe("session", "mpc_backtest", {"date": date, "steps": summary.steps, "net": summary.actual_net_yuan})
+    return {
+        "ok": True,
+        "date": date,
+        "mode": "shadow",
+        "steps": summary.steps,
+        "actual_net_yuan": summary.actual_net_yuan,
+        "actual_arb_yuan": summary.actual_arb_yuan,
+        "actual_deg_yuan": summary.actual_deg_yuan,
+        "actual_demand_delta_yuan": summary.actual_demand_delta_yuan,
+        "max_temp_c": summary.max_temp_c,
+        "new_month_peak_kw": summary.new_month_peak_kw,
+        "fallback_steps": summary.fallback_steps,
+        "avg_solve_ms": summary.avg_solve_ms,
+        "max_solve_ms": summary.max_solve_ms,
+        "delta_total_yuan": summary.delta_total_yuan,
+        "delta_forecast_yuan": summary.delta_forecast_yuan,
+        "delta_bms_clamp_yuan": summary.delta_bms_clamp_yuan,
+        "delta_residual_yuan": summary.delta_residual_yuan,
+    }
+
+
+class QuantileForecastReq(BaseModel):
+    date: Optional[str] = None
+    val_days: int = Field(default=3, ge=1, le=7)
+
+
+@app.post("/api/forecast/quantile")
+def forecast_quantile(req: QuantileForecastReq):
+    from src.models.quantile_forecaster import DirectQuantileForecaster
+
+    s = _sess()
+    with s.lock:
+        date = req.date or s.selected_date or s.default_date()
+        df = s.df.copy()
+    quality = _upload_adapter.validate_load_dataset(df)
+    forecaster = DirectQuantileForecaster(
+        val_days=int(req.val_days),
+        xgb_params={"n_estimators": 40, "max_depth": 4, "learning_rate": 0.08},
+    )
+    res = forecaster.predict(df, date)
+    return {
+        "ok": True,
+        "date": date,
+        "model_used": res.model_used,
+        "gate_reason": res.gate_reason,
+        "val_ml_mape": res.val_ml_mape,
+        "val_naive_mape": res.val_naive_mape,
+        "test_mape": res.test_mape,
+        "test_rmse": res.test_rmse,
+        "cv_folds": res.cv_folds,
+        "p10_load_kw": [round(float(x), 1) for x in res.p10_load_kw],
+        "p50_load_kw": [round(float(x), 1) for x in res.p50_load_kw],
+        "p90_load_kw": [round(float(x), 1) for x in res.p90_load_kw],
+        "dataset_quality": quality,
+    }
+
+
+@app.get("/api/audit/verify")
+def audit_verify():
+    ok, count = _get_ts_store().verify_audit_chain()
+    return {"ok": ok, "count": count}
 
 
 # 静态前端

@@ -168,9 +168,9 @@ def test_degradation_is_conservative_vs_physical():
     result = model.compute_degradation_from_soc_trajectory(traj)
     model_cost = result.degradation_cost_yuan
 
-    assert result.equivalent_cycles == pytest.approx(0.9520, abs=1e-3), (
+    assert result.equivalent_cycles == pytest.approx(0.9500, abs=1e-3), (
         f"一次完整循环计入 {result.equivalent_cycles:.4f} 个等效循环，"
-        f"与标定值 0.9520 不符——模块 docstring 与 CHANGELOG 里引用了这个数")
+        f"与精确分段积分解析值 0.9500（0.30×1.5 + 0.30×1.0 + 0.10×2.0）不符")
 
     physical_cost = BAT.total_battery_cost / physical_lifetime_cycles(dod)
 
@@ -180,10 +180,9 @@ def test_degradation_is_conservative_vs_physical():
         f"（比值 {ratio:.3f}）——衰减成本变成了**低估**，这是危险方向："
         f"会把实际亏钱的充放电判成赚钱。若刚改过分子（去掉 SOC 区间加权）"
         f"或分母（6000→4000），请先读 battery_degradation_model.py 的模块 docstring")
-    assert ratio == pytest.approx(1.213, abs=0.01), (
-        f"保守度 {ratio:.3f} 偏离实测标定值 1.213（模型 {model_cost:.2f} 元/循环 vs "
-        f"物理 {physical_cost:.2f} 元/循环）。这个数写进了模块 docstring 与 CHANGELOG，"
-        f"改了就要同步改文档")
+    assert ratio == pytest.approx(1.211, abs=0.01), (
+        f"保守度 {ratio:.3f} 偏离精确积分标定值 1.211（模型 {model_cost:.2f} 元/循环 vs "
+        f"物理 {physical_cost:.2f} 元/循环）")
 
 
 def test_battery_cost_per_kwh_matches_total_cost():

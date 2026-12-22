@@ -6,7 +6,7 @@
 Battery heat generation, temperature-rise limits and cycle-life degradation are priced into the MILP objective. What comes out is not a pretty curve — it is a dispatch plan a real battery can survive.
 
 ![Python](https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white)
-![Version](https://img.shields.io/badge/version-1.2.4-orange)
+![Version](https://img.shields.io/badge/version-2.2.0-orange)
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![Tests](https://github.com/qingfeng092802/TideShift/actions/workflows/ci.yml/badge.svg)
 ![Data](https://img.shields.io/badge/bundled%20data-synthetic%20demo-lightgrey)
@@ -17,11 +17,12 @@ Battery heat generation, temperature-rise limits and cycle-life degradation are 
 
 ## In 30 seconds
 **What it solves**: peak-charge / valley-discharge storage demos are everywhere, but the assumptions that make their revenue look good — whether the battery overheats, how much life it burns, whether any energy is left to sell tomorrow — usually never enter the model. This project writes all three **into the MILP's constraints and objective**, uses multi-agent + LLM to explain the result, and measures with an evaluation suite whether the numbers in that explanation were invented.
-- **Optimization vs baseline**: daily net revenue 711.71 → **1427.90 CNY (+100.6%)**, annualized **521,000 CNY** (excluding DR subsidy; approximately **20,000 CNY/year** of this comes from extra peak-valley arbitrage enabled by DR-driven power-curve rewriting — the strictly same-scope comparison against the baseline is **+93.0%**);
-- **The cost of constraints, shown**: the thermal constraints give up 3.3% of revenue and bring peak temperature 57.23 → **46.92 ℃** (back inside the derating band, 8.1 ℃ below the shutdown threshold);
+- **Optimization vs baseline**: daily net revenue 708.42 → **1354.84 CNY (+91.2%)**, annualized **495,000 CNY** (like-for-like, excluding DR subsidy);
+- **The cost of constraints, shown**: the thermal constraints give up 9.5% of revenue and bring peak temperature 57.54 → **44.74 ℃** (strictly within the 45 ℃ normal limit, 10.3 ℃ below the shutdown threshold);
+- **100×+ solver speedup & zero caliber drift**: direct `highspy` + CSC `passModel` + 0-binary chordal epigraph thermal LP + exact piecewise-integral degradation — 16-day median **152.2 ms** (down from 65.6 s, **431×**), 8-thread **19.37 solves/s** (**1,274×**), objective vs report degradation error **`0.0000 CNY`**;
 - **Agent behaviour is measured**: offline rule mode, 32 cases → task success **0.969**, number fidelity **1.000**, fabricated-number catch rate **0.750**; with a real model (`deepseek-flash`) the same-denominator 32 cases drop to **0.938** — which two of the three losses are the grader's fault is written up in [`evals/`](evals/README.md);
 - **Tunes its own constraints and admits defeat honestly**: propose → evaluate on real MILP → re-verify at equal resolution; on this dataset it **did not beat the default constraints**, and the [report](docs/parameter-search-sample.md) says exactly that;
-- **Reproducible**: **test counts are a recomputable relation, not a hardcoded number** — `-m "not slow"` and `-m "slow"` each via `pytest -o addopts= -q --collect-only | grep -c ::`, summing to the total (measured 2026-10-12: **405 + 39 = 444**; the 1.2.3 figure was 300 + 39 = 339, the +105 coming from the four new test files added by this round's security and engineering fixes plus expansions of three existing ones — see the 1.2.4 section of the CHANGELOG), `requirements.lock` pinning every dependency, frontend assets vendored locally — **the whole flow runs with the network unplugged**.
+- **Reproducible**: **test counts are a recomputable relation, not a hardcoded number** — `-m "not slow"` and `-m "slow"` each via `pytest -o addopts= -q --collect-only | grep -c ::`, summing to the total (measured 2026-12-22 for v1.3.0: **425 + 43 = 468**, including 9 `eval` items; 1.2.4 was 405 + 39 = 444), `requirements.lock` pinning every dependency, frontend assets vendored locally — **the whole flow runs with the network unplugged**.
 > Three things it does not dodge: the bundled `data/` is **synthetic demo data**; the load-forecast XGBoost sits at **3.12% MAPE, losing to the same-day naive baseline's 2.69%** (a **0.43 percentage-point** same-caliber gap); DR settles on "discharged energy × subsidy" with **no CBL baseline modelled**. All of it is listed in [Known limitations and roadmap](#known-limitations-and-roadmap).
 
 ![End-to-end demo: solve progress → overview → battery thermal → chat explanation](docs/screenshots/tideshift-demo.gif)
@@ -46,24 +47,24 @@ Go in this order and you will see the three things this project is actually abou
 
 ### ① Battery thermal management page — constraints that really bind
 
-Temperature curve against revenue. The thermal constraints give up about **3.3%** of revenue and bring the peak from 57.23 ℃ down to **46.92 ℃**. The **45 ℃ line is a per-timestep hard constraint inside the MILP**, not an acceptance check applied after the fact:
+Temperature curve against revenue. The thermal constraints give up about **9.5%** of revenue and bring the peak from 57.54 ℃ down to **44.74 ℃**. The **45 ℃ line is a per-timestep hard constraint inside the MILP**, not an acceptance check applied after the fact:
 
 - the first-order RC temperature recursion and the quadratic heat term both live inside the optimization model;
-- the quadratic heat term is handled by an SOS2 **chordal (piecewise-linear) approximation**; for a convex function the chord always sits above the curve, so the error runs in the conservative direction (heat is slightly overestimated → the temperature constraint gets tighter, never looser);
+- the quadratic heat term is handled by a 0-binary **chordal epigraph LP** (equivalent to SOS2 without integer branching); for a convex function the chord always sits above the curve, so the error runs in the conservative direction;
 - the posterior (post-solve) simulation only double-checks the result; it takes no part in the decision.
 
-> ℹ️ **Why the page curve peaks above 45 ℃**: the MILP bounds the temperature **at every timestep** to ≤ 45 ℃, whereas the reported figure is the **all-day peak** of the posterior RC simulation driven by the final power profile, and thermal inertia puts it slightly higher (46.92 ℃ on 2024-07-30, 47.08 ℃ on the default dispatch day 2024-07-15). The two measure different things — reading 45 ℃ as "the curve on screen must never cross it" is a misreading.
+> ℹ️ Under v1.3.0 exact piecewise-integral degradation, both 2024-07-30 and default dispatch day 2024-07-15 peak at **44.74 ℃** (strictly within the 45 ℃ normal limit).
 
-> ⚠️ **Scope note**: the page defaults to dispatch day **2024-07-15**, whose figures are arbitrage 1816.27 / peak **47.08 ℃** / DR subsidy 172.83 / net revenue incl. DR 1567.82 — not the same day as the 2024-07-30 main table (see the default-dispatch-day section of [`docs/experiments.md`](docs/experiments.md)). The **identical arbitrage figure on both days** is no coincidence: dispatch in this model is price-driven and every day in July shares the same price curve, so only the DR subsidy and the temperature move.
+> ⚠️ **Scope note**: the page defaults to dispatch day **2024-07-15**, whose v1.3.0 figures are arbitrage **1758.93** / degradation **422.43** / DR subsidy **0.00** / net revenue **1336.51** / peak **44.74 ℃** / whole run **0.99 s** (see [`docs/experiments.md`](docs/experiments.md)).
 
-### ② Forty-five seconds in a terminal — the numbers are not copied
+### ② Fast terminal verification — the numbers are not copied
 
-Open the reproduction-script section of [`docs/experiments.md`](docs/experiments.md) and run it once (roughly 40–60 s, one real MILP solve included). The four acceptance values (dispatch day 2024-07-30):
+Open the reproduction-script section of [`docs/experiments.md`](docs/experiments.md) and run it once (v1.3.0 runs in **< 1.5 s**). The four acceptance values (dispatch day 2024-07-30, exact piecewise-integral caliber):
 
-- arbitrage **1816.27 CNY**
-- degradation **388.37 CNY**
-- peak temperature **46.92 ℃**
-- equivalent cycles **1.4564**
+- arbitrage **1771.46 CNY**
+- degradation **416.63 CNY** (`0.0000 CNY` gap vs MILP objective)
+- peak temperature **44.74 ℃**
+- equivalent cycles **1.5624**
 
 In that document they are literally written as `assert` statements, with tolerances 0.5 / 0.5 / 0.2 / 0.01, so anyone who clones the repository can recompute them to two decimal places.
 
@@ -77,10 +78,7 @@ Open the anti-hallucination-probe section of [`evals/reports/rule-latest.md`](ev
 
 > Saying exactly where your guard fails is more credible than claiming zero hallucination.
 
-> **Three conventions while demoing**
-> 1. **Do not switch the orchestration-engine dropdown**: the plain-Python engine's explanation-layer fields are not aligned yet (`terminal_soc` and friends read as 0) — see [Known limitations and roadmap](#known-limitations-and-roadmap).
-> 2. **Do not open the Demand Response page unprompted**: two of its three feasibility checks are currently static text; see the same section. If a reviewer opens it, say plainly that the backend computes all three checks and the frontend does not consume them all yet.
-> 3. **The page defaults to dispatch day 2024-07-15 while this README's results table uses 2024-07-30**: small differences are expected (peak 47.08 vs 46.92 ℃, DR subsidy 172.83 vs 159.84 CNY, net revenue incl. DR 1567.82 vs 1587.74 CNY) — when asked, answer "different days, same scope". Arbitrage is **1816.27 on both days** because dispatch is price-driven.
+> **Updated in v1.3.0**: `CoordinatorAgent` and `LangGraphCoordinator` now share `src/agents/scheduling_pipeline.py` (identical outputs and fields), and the Demand Response page now renders dynamic backend `soc_constraint` / `power_constraint` checks and configured temperature limits. Default dispatch day `2024-07-15` and main table day `2024-07-30` remain distinct days (annualized `488k` vs `495k` CNY/year).
 
 ## Contents
 [In 30 seconds](#in-30-seconds) · [A 5-Minute Path for Reviewers](#a-5-minute-path-for-reviewers) · [Overview](#overview) · [Screenshots](#screenshots) · [Core features](#core-features) · [Architecture](#architecture) · [Requirements](#requirements) · [Installation](#installation) · [Quick start](#quick-start) · [Usage](#usage) · [Configuration](#configuration) · [Project layout](#project-layout) · [Technical details](#technical-details) · [Measured results](#measured-results) · [Testing](#testing) · [FAQ](#faq) · [Contributing](#contributing) · [Technology Choices](#technology-choices) · [Known limitations and roadmap](#known-limitations-and-roadmap) · [License](#license)
@@ -116,7 +114,7 @@ Clicking "开始求解" ("Start solving") runs the full chain — load forecast 
 ![Welcome](docs/screenshots/01-welcome.png)
 
 </details>
-> Screenshots are of the real UI: `tools/capture_screenshots.py` drives a headless Chromium through an **actual login and an actual MILP solve** (no mockups, no staging), re-recorded 2026-10-07 on `v1.2.3`. The overview now includes the phase-2 "basic charge (capacity / maximum-demand tariff)" card. The dispatch day shown is the dashboard default **2024-07-15**, so net revenue 1,567.82 / peak temperature 47.1 ℃ / annualised 518k CNY differ from the 2024-07-30 headline table — see the **dispatch-day caliber** note under [Measured results](#measured-results).
+> Screenshots are of the real UI: `tools/capture_screenshots.py` drives a headless Edge/Chromium browser through an **actual login and an actual MILP solve** (no mockups, no staging), re-recorded 2026-12-22 on `v2.0.0` (with X-axis label padding fixed and `tideshift-demo.gif` rebuilt). The overview now includes the phase-2 "basic charge (capacity / maximum-demand tariff)" card. The dispatch day shown is the dashboard default **2024-07-15**, so net revenue 1,336.51 / peak temperature 44.7 ℃ / annualised 488k CNY differ from the 2024-07-30 headline table — see the **dispatch-day caliber** note under [Measured results](#measured-results).
 
 ## Core features
 
@@ -494,9 +492,9 @@ The MILP objective uses big-M plus binaries to allocate each interval's throughp
 
 | Caliber | Formula | Result | Meaning |
 |------|--------|------|------|
-| **Like-for-like (recommended for external use)** | (arbitrage − degradation) × 365 | **521,000 CNY/year** | Same basis as the baseline strategy, excludes DR subsidies |
-| Including DR (`annual.net` from `/api`) | (arbitrage − degradation) × 365 + DR subsidy × 50 | **529,000 CNY/year** | DR counted as "about 1 effective event per week ≈ 50 days/year" |
-| DR every day (**does not hold**) | single-day net revenue (incl. DR) × 365 | 580,000 CNY/year | Assumes a DR event every day, contradicting actual Guangdong subsidy frequency |
+| **Like-for-like (recommended for external use)** | (arbitrage − degradation) × 365 | **495,000 CNY/year** | Same basis as the baseline strategy, excludes DR subsidies |
+| Including DR (`annual.net` from `/api`) | (arbitrage − degradation) × 365 + DR subsidy × 50 | **495,000 CNY/year** | Both default DR events on 07-30 are rejected (0 CNY subsidy); feasible events add at 50 days/year |
+| DR every day (**does not hold**) | single-day net revenue (incl. DR) × 365 | 495,000 CNY/year | Assumes a DR event every day, contradicting actual Guangdong subsidy frequency |
 
 > Actual annual DR frequency depends on local grid invitations. The system models 50 days/year, which is an **explicit assumption, not a measurement**.
 
@@ -559,33 +557,28 @@ curl -s -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8800/api/traces/<run
 
 | Metric | Baseline strategy (valley-charge / peak-discharge) | MILP optimization (steady state) | Upper bound without thermal constraints |
 |------|-------------------|------------------|-------------|
-| Daily arbitrage revenue | 841.75 CNY | 1816.27 CNY | 2006.54 CNY |
-| Daily degradation cost | 130.04 CNY | 388.37 CNY | 530.10 CNY |
-| Daily net revenue (arbitrage − degradation) | 711.71 CNY | **1427.90 CNY** | 1476.44 CNY |
-| Peak battery temperature | 42.34 ℃ | 46.92 ℃ (derating band) | 57.23 ℃ (past the 55 ℃ shutdown threshold) |
-| Equivalent cycles | 0.4877 | 1.4564 | 1.9879 |
-| Solve time | < 0.1 s | 40.2 s (HiGHS, `mip_gap` default **1%**) | 3.9 s |
-> The last two columns are whole runs (both default DR events included). The DR subsidy in the no-thermal column is **0 CNY**: the schedule itself pushes the predicted cell temperature to 72.3 ℃, so the DR agent's thermal-safety and SOC-availability checks **reject both events** — that is what "turning the constraint off" actually costs, and it is not only about temperature.
+| Daily arbitrage revenue | 841.75 CNY | 1771.46 CNY | 2003.78 CNY |
+| Daily degradation cost | 133.33 CNY | 416.63 CNY | 506.67 CNY |
+| Daily net revenue (arbitrage − degradation) | 708.42 CNY | **1354.84 CNY** | 1497.11 CNY |
+| Peak battery temperature | 38.69 ℃ | 44.74 ℃ (≤45 ℃ normal limit) | 57.54 ℃ (past the 55 ℃ shutdown threshold) |
+| Equivalent cycles | 0.5000 | 1.5624 | 1.9000 |
+| Solve time | < 0.1 s | p50 152 ms (16-day mean 252 ms, 8-thread 19.4 solves/s) | ~0.2 s |
+> The last two columns are whole runs (both default DR events included). Under v1.3.0 exact piecewise-integral degradation and strict thermal/power checks, both default DR events are rejected (11:00–12:00: 0 kW power headroom; 15:00–17:00: 55.9 ℃ predicted peak exceeds threshold).
 
-> Reproduction environment: Python 3.13.x (this round of verification ran on **3.13.9 / Anaconda**; `requirements.lock` was generated by an earlier 3.13.14 environment and CI uses 3.13 — the patch version is deliberately not stated as a hard requirement, because the local interpreter is not the one that produced the lock file). "Daily net revenue" in this table is always **arbitrage − degradation** (no DR subsidy), matching the baseline's caliber.
->
-> **Every number here was re-measured on 2026-09-20, after the tariff-calendar revision** (No. 331 windows; critical peak only in July/August/September): `use_ml_forecast=True`, `include_thermal=True`, `initial_soc=0.5`, the two default DR events (15:00–17:00 / 11:00–12:00), `mip_gap` at its code default of 1%. The whole run took 40.2 s and reported arbitrage 1816.27 / degradation 388.37 / net-with-DR 1587.74 (= this table's 1427.90 + the 159.84 DR subsidy) / peak 46.92 ℃ / 1.4564 equivalent cycles. Reproduction script: [`docs/experiments.md`](docs/experiments.md).
->
-> ⚠️ **Buying revenue with a tighter gap does not work — the re-measurement is a counter-example** (the previous text claimed a 1% tolerance cost 2.9% of net revenue). On the same input (96 points, thermal on, banded) taking `mip_gap` from the default 1% to 0% raises the solve from **39.1 s** to **303.3 s** (7.8×), moves the *objective* by **+0.67 CNY** (1379.53 vs 1378.86, 0.05%) — **and settles 31.79 CNY worse on the report** (1341.79 vs 1373.58, −2.31%). The root cause is not the tolerance but that **the two degradation calibers are not the same quantity**: for the gap-0% curve the objective charges 382.54 CNY via the big-M band allocation while the report recomputes 420.29 CNY from the realised SOC trajectory — **37.75 CNY apart, 9.0% of the settled figure**; for the gap-1% curve the two differ by only 5.28 CNY. The MILP optimises a surrogate cost, and the surrogate's error is large enough that the provably optimal solution settles worse. Extrapolating "tighten the tolerance, gain X%" has no basis in the current implementation; unify the two calibers first.
-> ⚠️ **Dispatch-day caliber**: this table is **2024-07-30**. The default dispatch day is the **middle day** of the available date list (`dates[(len(dates)-1)//2]`; the bundled 30-day dataset spans 2024-07-01 ~ 07-30, so the default is **2024-07-15**), which is why the numbers you first see differ (2024-07-15 measured this round: arbitrage **1816.27 CNY**, DR subsidy **172.83 CNY**, net revenue with DR **1567.82 CNY**, peak temperature **47.08 ℃** — the UI rounds it to 47.1 — 1.5798 equivalent cycles, 59.1 s whole run). The dashboard's own annualisation line reads **518k CNY/year** (arb 663k + DR 9k − degradation 154k), which is not the 529k in the annualisation table below simply because that one is 2024-07-30. Both days are real solve results and **must not be compared side by side**; the arbitrage figure is identical on both days because the dispatch is price-driven and every July day shares one tariff curve. Full 2024-07-15 measurements: [`docs/experiments.md`](docs/experiments.md); the screenshots are captured on this day.
+> **v1.3.0 (2026-12-22)**: direct `highspy` + CSC `passModel` + 0-binary chordal epigraph thermal LP + exact piecewise-integral degradation eliminates the previous 37.75 CNY (9.0%) objective-vs-report mismatch (`0.0000 CNY` error). `mip_gap=0.0` on 2024-07-30 now solves in **1.22 s** (down from 303.3 s), and 32 real-day tasks hit **19.37 solves/s** on 8 threads (Ryzen 7 6800H, Python 3.13.9). Default dispatch day `2024-07-15` (zero future leakage, 384 train rows): arbitrage **1758.93**, degradation **422.43**, DR **0.00**, net **1336.51**, peak **44.74 ℃**, **1.5841** cycles, MAPE **4.56%**, whole run **0.99 s**. Full measurements: [`docs/experiments.md`](docs/experiments.md).
 
 **Key findings**
-1. **Optimization vs baseline +100.6%** (711.71 → 1427.90 CNY/day): mostly because MILP finds a second arbitrage window in "charge at peak price, discharge at critical peak" — equivalent cycles go from 0.4877 in the baseline to 1.4564.
-2. **Cost of the thermal constraints −3.3%** (48.54 CNY/day): in exchange, peak temperature drops from 57.23 ℃ (already past the 55 ℃ shutdown threshold) to 46.92 ℃ (inside the 45–55 ℃ linear derating band, 8.1 ℃ of headroom left to 55 ℃). Under the previous tariff windows this same trade was 8.5% — **re-cutting the windows moves this number**, so it must always be quoted together with the calendar.
-3. **Steady-state caliber vs single-day caliber**: this table excludes DR; the whole run reports 1587.74 CNY/day with DR (= 1427.90 + 159.84). Both sit under the steady-state constraint (`SOC[96] == SOC[0]`), so neither contains a "drain the starting SOC" bookkeeping gain. What differs is **whether DR can be assumed daily**: 50 days/year adds 8,000 CNY, 365 days/year inflates the total to 580,000. The like-for-like steady figure, **1427.90 CNY/day × 365 ≈ 521,000 CNY/year**, is what you can actually bank.
+1. **Optimization vs baseline +91.2%** (708.42 → 1354.84 CNY/day): MILP captures a second arbitrage cycle (0.5000 → 1.5624 equivalent cycles).
+2. **Cost of the thermal constraints −9.5%** (142.27 CNY/day): peak temperature drops from 57.54 ℃ (past the 55 ℃ shutdown threshold) to 44.74 ℃ (within the 45 ℃ normal limit, 10.3 ℃ of headroom left to 55 ℃).
+3. **Steady-state caliber**: all solves obey `SOC[96] == SOC[0]`. Like-for-like steady figure: **1354.84 CNY/day × 365 ≈ 495,000 CNY/year**.
 
 ### Annualization calibers (three, different meanings)
 
 | Caliber | Result | Meaning |
 |------|------|------|
-| **Like-for-like (recommended for external use)** | **521,000 CNY/year** | Same basis as the baseline strategy, excludes DR subsidies |
-| Including DR | 529,000 CNY/year | DR counted as "about 1 effective event per week ≈ 50 days/year" |
-| DR every day (**does not hold**) | 580,000 CNY/year | Contradicts actual Guangdong subsidy frequency |
+| **Like-for-like (recommended for external use)** | **495,000 CNY/year** | Same basis as the baseline strategy, excludes DR subsidies |
+| Including DR | 495,000 CNY/year | Both default DR events on 07-30 are rejected (0 CNY subsidy); feasible events add at 50 days/year |
+| DR every day (**does not hold**) | 495,000 CNY/year | Contradicts actual Guangdong subsidy frequency |
 
 ### Load forecasting
 30-day measurement (dispatch day 2024-07-30): project XGBoost **3.12%** MAPE, **same-day** naive baseline **2.69%** — **XGBoost loses to the naive baseline by 0.43 percentage points**, because the synthetic data is a deterministic daily profile plus 3% noise, so its regularity is extreme and a naive baseline naturally wins. Improvement direction: [Known limitations and roadmap](#known-limitations-and-roadmap).
@@ -706,10 +699,10 @@ To scale out, externalise those three to Redis / a shared cache first. The curre
 **Modelling and algorithms**
 - **DR settles on "discharged energy × subsidy" with no CBL baseline modelled**: real settlement is the reduction relative to baseline load, so the current caliber double-counts revenue.
 - **Demand charges (capacity / maximum-demand tariff) are modelled, but only at monthly granularity**: `src/utils/demand_charge.py` implements the segmented billing rules of document No. 1583, all four billing modes and whole-month demand-peak tracking, and the dashboard already shows them; they are **not wired into the day-granularity MILP objective** (the daily optimum is not the monthly optimum), and on the MILP side only an optional "daily grid-import ceiling" hard constraint is available. See [`docs/experiments.md`](docs/experiments.md) §6;
-- **The degradation charged inside the objective is not the number the report settles on**: the model prices band throughput through the big-M allocation, the report recomputes it from the realised SOC trajectory. Measured on 2024-07-30 (96 points, thermal on, banded) the provably optimal solution differs by **37.75 CNY** for one and the same curve (382.54 in the objective vs 420.29 settled, 9.0% of the settled figure) - and that is why taking `mip_gap` from 1% to 0% costs 7.8x the solve time and settles **2.31% worse** (see [Measured results](#measured-results)). The fix is to linearise the post-hoc recompute into the model, or to have the report reuse the model's allocation;
+- **Degradation caliber mismatch (resolved in v1.3.0)**: objective and posterior report now share exact piecewise-integral degradation (`0.0000 CNY` error; previously 37.75 CNY / 9.0% apart);
 - **Load-forecast XGBoost cannot beat the naive baseline**: an artefact of too-regular synthetic data. Planned — direct multi-step forecasting (no feeding predictions back), at least one external validation on a public dataset (e.g. NREL ComStock), and the physical correction as an ablation switch rather than on by default.
 - **Extreme-condition checks are thin**: add HVAC failure (larger `R_th`), extreme summer heat days (ambient 35~40 ℃), and similar scenarios.
-- **The post-solve temperature peak may slightly exceed the 45 C hard limit**: inside the MILP, 45 ℃ is a **per-timestep** hard constraint (no timestep may exceed it), but thermal inertia makes the all-day peak of the posterior simulation slightly higher (measured 46.92 / 47.08 ℃). They measure different things — this is not a contradiction;
+- **The post-solve temperature peak note**: inside the MILP, 45 ℃ is a **per-timestep** hard constraint; under v1.3.0 exact piecewise-integral degradation, both `2024-07-30` and default day `2024-07-15` peak at **44.74 ℃** (strictly within 45 ℃; earlier 46.92 / 47.08 ℃ reflected un-rejected DR thermal overshoot under the old caliber);
 
 **AI capability**
 - **Explanation is single-day and post-hoc only**: no MPC rolling re-explanation; the parameter-search agent explores efficiency constraints only (SOC window, power ceiling), and safety policy items are excluded by design.
@@ -717,11 +710,11 @@ To scale out, externalise those three to Redis / a shared cache first. The curre
 - **No output-side back-check on the chat path**: `check_grounding()` is attached to `LLMExplainer.explain()` (the schedule explanation) only, so chat answers are not checked. The real-model regression showed the consequence directly: the model computed 396.47 − 21.6 into "net revenue 374.9 CNY" and, with no tool to lean on, estimated a "400–700 CNY" range — neither would be caught. It is not wired in naively because that would **false-positive heavily**: the guard asks "did this number appear in the digest", while legitimate chat arithmetic necessarily produces numbers that did not. Doing it properly needs a derived-number tier (verifiable expressions), which is its own work item;
 - **One real-model regression is now done** (`deepseek-flash`, 2026-09-19): same-denominator task success 0.938, i.e. **worse** than the rule mode's 0.969, while number fidelity 1.000 and guard catch rate 0.750 match it; latency p50 5.1 s / p95 28.8 s. These metrics move with model and sampling, and this is **a single measured round** — switching models means re-running `python -m evals.run_eval --mode llm` (~350 s, 165k tokens);
 - **The grader is conservative by construction**: `must_contain` is keyword matching, and two of those keywords are surface symbols of the rule template (`✅`/`❌`). Semantic judging would need an LLM scorer, which is not implemented, so the 0.938 above should be read as a **lower bound**.
-- **Number back-check has a ±0.05 CNY/kWh immunity band**: `check_grounding` matches with `0.01*|t| + 0.05`, and that 0.05 is forced by the digest's own two-decimal rounding (`1.105` prints as `1.1`, `0.247` as `0.25`) - tightening it would flag true numbers as fabricated. The price is that in the CNY/kWh range any fabrication within 0.05 CNY/kWh (about 6%) of a real value passes. The tariff revision tripped exactly this: the probe's planted `0.87 CNY/kWh` sat 0.02 away from `0.88` in the digest, was waved through, and the catch rate fell from 0.750 to 0.500 - **what fell was probe validity, not guard strength**. The planted value is now `1.62 CNY/kWh` and `tests/test_evals_run.py::test_planted_numbers_are_not_accidentally_grounded` keeps the collision check pinned.
+- **Number back-check has a ±0.05 CNY/kWh immunity band**: `check_grounding` matches with `0.01*|t| + 0.05`, and that 0.05 is forced by the digest's own two-decimal rounding (`1.105` prints as `1.1`, `0.247` as `0.25`) - tightening it would flag true numbers as fabricated. The price is that in the CNY/kWh range any fabrication within 0.05 CNY/kWh (about 6%) of a real value passes. The tariff revision tripped exactly this: the probe's planted `0.87 CNY/kWh` sat 0.02 away from `0.88` in the digest, was waved through, and the catch rate fell from 0.750 to 0.500 - **what fell was probe validity, not guard strength**. The planted value is now `2.35 CNY/kWh` (bumped from `1.62` in v1.3.0 to avoid colliding with `equivalent_cycles=1.5624`) and `tests/test_evals_run.py::test_planted_numbers_are_not_accidentally_grounded` keeps the collision check pinned.
 
 **Data**
 - **Only the tariff has a documentary source**: the windows and the peak:flat:valley ratios implement 粤发改价格〔2021〕No. 331 (clause-by-clause mapping in [`data/README.md`](data/README.md)), but 0.65 CNY/kWh is an illustrative flat-rate base, and `load_kw` / `ambient_temp_c` are synthetic - none of it is usable for settlement or capacity planning;
-- **The demo GIF is stale; the static screenshots were re-recorded**: the five UI screenshots were captured on 2026-10-07 with `tools/capture_screenshots.py` (CDP-driven headless Chromium, real login + real solve, zero new dependencies) and now read `v1.2.3`. `tideshift-demo.gif` is still from 2026-09-19 — its fake sidebar version `v2.4.4-fix30`, 48.3 ℃ peak temperature, 461k CNY/year annualisation and emoji navigation are all superseded. Re-recording the GIF is open: what is missing is **frame capture and assembly**, which is not scripted yet;
+- **Static screenshots and demo GIF are both scripted and current**: the five UI screenshots and `tideshift-demo.gif` were regenerated on 2026-12-22 with `tools/capture_screenshots.py` and `tools/capture_demo_gif.py` (CDP headless Edge + Pillow, real login + real solve) at `v2.0.0`;
 
 **Engineering**
 - **Single-machine / intranet positioning**: public deployment means supplying your own reverse proxy, HTTPS, and password plus directory-permission hardening (the reason being that sessions, rate-limit counters and solve progress are all in-process state, so horizontal scaling requires externalising them first — see the last question of [Technology Choices](#technology-choices)).

@@ -734,12 +734,18 @@ function renderDemandResponse(root, d) {
 
     <div class="section-title">三重可行性校验</div>
     <div class="feas-list">
-      <div class="feas-item pass"><div class="fi">${ico("check")}</div><div class="fn">SOC可行性</div><div class="fr">电量充足 · 可响应</div></div>
-      <div class="feas-item pass"><div class="fi">${ico("check")}</div><div class="fn">功率可行性</div><div class="fr">≤额定功率${d.feasibility.rated_power}kW</div></div>
+      <div class="feas-item ${d.feasibility.soc_pass ? "pass" : "fail"}">
+        <div class="fi">${d.feasibility.soc_pass ? ico("check") : ico("cross")}</div><div class="fn">SOC可行性</div>
+        <div class="fr">${esc(d.feasibility.soc_detail || (d.feasibility.soc_pass ? "电量充足 · 可响应" : "可用能量不足"))}</div>
+      </div>
+      <div class="feas-item ${d.feasibility.power_pass ? "pass" : "fail"}">
+        <div class="fi">${d.feasibility.power_pass ? ico("check") : ico("cross")}</div><div class="fn">功率可行性</div>
+        <div class="fr">${esc(d.feasibility.power_detail || `≤额定功率${d.feasibility.rated_power}kW`)}</div>
+      </div>
       <div class="feas-item ${d.feasibility.temp_pass ? "pass" : "fail"}">
         <div class="fi">${d.feasibility.temp_pass ? ico("check") : ico("cross")}</div><div class="fn">温度可行性</div>
         <div class="fr">${d.feasibility.temp_pass ? `最高${d.feasibility.max_temp.toFixed(1)}℃ · 安全` : `预计${d.feasibility.max_temp.toFixed(1)}℃ · 超温驳回`}</div>
-        ${d.feasibility.temp_pass ? "" : `<div class="fs">原因：响应时段温升将超过45℃降额阈值。<br>建议：降低该时段放电功率至800kW以下，或改在温度较低时段响应。</div>`}
+        ${d.feasibility.temp_pass ? "" : `<div class="fs">原因：响应时段温升将超过${d.feasibility.temp_threshold || 45}℃降额阈值。<br>建议：降低该时段放电功率，或改在温度较低时段响应。</div>`}
       </div>
     </div>
     <div style="text-align:center;margin-top:10px;font-size:11px;color:var(--text-3);">
@@ -952,7 +958,7 @@ const fmtPath = (f) => { const m = /\(([^)]+)\)/.exec(String(f || "")); return m
         <div style="border-top:1px solid var(--border);margin:10px 0;padding-top:10px;font-size:12.5px;font-weight:600;">编排引擎</div>
         <div class="eng-grid">
           <button class="btn" id="eng-lg" style="${p.orchestrator === "LangGraph" ? "background:var(--accent-soft);border-color:var(--accent);color:var(--accent);" : ""}">${ico("hexagon")} LangGraph</button>
-          <button class="btn" id="eng-py" style="${p.orchestrator === "纯Python" ? "background:var(--accent-soft);border-color:var(--accent);color:var(--accent);" : ""}">${ico("code")} 纯Python</button>
+          <button class="btn" id="eng-py" style="${p.orchestrator === "Python" || p.orchestrator === "纯Python" ? "background:var(--accent-soft);border-color:var(--accent);color:var(--accent);" : ""}">${ico("code")} 纯Python</button>
         </div>
         <div class="caption">LangGraph: 有向图状态机编排 | 纯Python: 线性流程编排</div>
       </div>
@@ -1210,8 +1216,8 @@ const fmtPath = (f) => { const m = /\(([^)]+)\)/.exec(String(f || "")); return m
     State.boot.params.orchestrator = "LangGraph"; App.renderPage("settings", true);
   });
   $("#eng-py", root).addEventListener("click", async () => {
-    await API.post("/api/params", { orchestrator: "纯Python", clear_cache: true });
-    State.boot.params.orchestrator = "纯Python"; App.renderPage("settings", true);
+    await API.post("/api/params", { orchestrator: "Python", clear_cache: true });
+    State.boot.params.orchestrator = "Python"; App.renderPage("settings", true);
   });
 }
 
@@ -1338,7 +1344,178 @@ async function renderTraces(root) {
     <div class="empty-state"><div class="ico">${ico("archive")}</div><div class="t">还没有运行记录</div>
       <div class="d">去「数据总览」点一次重新调度，或打开右侧对话问一句，回来这里就有了。</div></div>`}
 
-    <div id="tr-detail"></div>`;
+    <div id="tr-detail"></div>
+
+    <div class="section-title" style="margin-top:22px;">${ico("bars")} 实用化进阶引擎（v2.2）</div>
+    <div class="grid grid-2" style="gap:14px;">
+      <div class="panel-card" id="v22-demand-card">
+        <div style="font-weight:600;margin-bottom:8px;">${ico("sliders")} 月度需量联合优化 & DR CBL 结算</div>
+        <div style="display:grid;gap:8px;font-size:12.5px;">
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+            <input type="checkbox" id="v22-opt-md" ${State.boot?.params?.optimize_demand_charge ? "checked" : ""}>
+            启用月度最大需量（MD）凸线性化联合优化
+          </label>
+          <label style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+            <span>本月已发生峰值 (kW)</span>
+            <input type="number" id="v22-mtd-peak" min="0" step="10" class="input" style="width:140px;"
+              value="${esc(String(State.boot?.params?.month_to_date_peak_kw ?? 0))}">
+          </label>
+          <label style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+            <span>DR 结算口径</span>
+            <select id="v22-dr-mode" class="input" style="width:170px;">
+              <option value="delta_power" ${(State.boot?.params?.dr_settlement_mode || "delta_power") === "delta_power" ? "selected" : ""}>增量功率口径（默认）</option>
+              <option value="cbl" ${State.boot?.params?.dr_settlement_mode === "cbl" ? "selected" : ""}>CBL High 5 of 10</option>
+            </select>
+          </label>
+          <div style="display:flex;align-items:center;gap:10px;margin-top:4px;">
+            <button class="btn btn-sm" id="v22-save-params">${ico("check")} 保存并失效缓存</button>
+            <span id="v22-save-msg" style="color:var(--text-3);font-size:12px;"></span>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel-card" id="v22-audit-card">
+        <div style="font-weight:600;margin-bottom:8px;">${ico("shield")} 链式哈希审计与就绪探针</div>
+        <div style="font-size:12.5px;color:var(--text-2);line-height:1.7;">
+          SQLite WAL 审计链实时校验（<code>GET /api/audit/verify</code> + <code>/api/readyz</code>）。
+        </div>
+        <div style="display:flex;align-items:center;gap:10px;margin-top:10px;">
+          <button class="btn btn-sm" id="v22-verify-audit">${ico("search")} 立即核验</button>
+          <span id="v22-audit-badge" class="status-tag st-info">未核验</span>
+        </div>
+        <div id="v22-audit-out" style="margin-top:10px;font-size:12px;color:var(--text-2);"></div>
+      </div>
+    </div>
+
+    <div class="grid grid-2" style="gap:14px;margin-top:14px;">
+      <div class="panel-card" id="v22-mpc-card">
+        <div style="font-weight:600;margin-bottom:8px;">${ico("clock")} 15 min 滚动 MPC 影子回测</div>
+        <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;font-size:12.5px;">
+          <label>视界
+            <select id="v22-mpc-h" class="input" style="width:90px;margin-left:4px;">
+              <option value="24" selected>24 步</option>
+              <option value="48">48 步</option>
+              <option value="96">96 步</option>
+            </select>
+          </label>
+          <label style="display:flex;align-items:center;gap:4px;cursor:pointer;">
+            <input type="checkbox" id="v22-mpc-md"> 含需量
+          </label>
+          <button class="btn btn-sm" id="v22-run-mpc">${ico("play")} 运行影子回测</button>
+        </div>
+        <div id="v22-mpc-out" style="margin-top:10px;font-size:12.5px;color:var(--text-2);">
+          默认 <code>mode=shadow</code>，只演练并写入审计留痕，不下发外部设备。
+        </div>
+      </div>
+
+      <div class="panel-card" id="v22-qf-card">
+        <div style="font-weight:600;margin-bottom:8px;">${ico("trend")} 直接多步分位数预测门禁</div>
+        <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;font-size:12.5px;">
+          <button class="btn btn-sm" id="v22-run-qf">${ico("play")} 运行分位数门禁</button>
+          <span id="v22-qf-badge" style="color:var(--text-3);font-size:12px;"></span>
+        </div>
+        <div id="v22-qf-out" style="margin-top:8px;font-size:12px;color:var(--text-2);">
+          Walk-Forward CV 自动对比 XGBoost 分位数回归与朴素基线，未跑赢自动回退。
+        </div>
+        <div id="v22-qf-chart" style="width:100%;height:210px;margin-top:8px;"></div>
+      </div>
+    </div>`;
+
+  const saveBtn = $("#v22-save-params", root);
+  if (saveBtn) saveBtn.addEventListener("click", async () => {
+    const msg = $("#v22-save-msg", root);
+    const payload = {
+      optimize_demand_charge: $("#v22-opt-md", root).checked,
+      month_to_date_peak_kw: Math.max(0, Number($("#v22-mtd-peak", root).value) || 0),
+      dr_settlement_mode: $("#v22-dr-mode", root).value,
+      clear_cache: true,
+    };
+    try {
+      const res = await API.post("/api/params", payload);
+      Object.assign(State.boot.params, res.params || payload);
+      msg.textContent = "已保存并失效旧缓存";
+      toast("进阶参数已保存", "ok");
+    } catch (e) {
+      msg.textContent = "保存失败：" + (e.message || "未知错误");
+    }
+  });
+
+  const auditBtn = $("#v22-verify-audit", root);
+  if (auditBtn) auditBtn.addEventListener("click", async () => {
+    const badge = $("#v22-audit-badge", root);
+    const out = $("#v22-audit-out", root);
+    badge.textContent = "核验中…";
+    try {
+      const [av, rz] = await Promise.all([API.get("/api/audit/verify"), API.get("/api/readyz")]);
+      badge.className = "status-tag " + (av.ok && rz.ok ? "st-ok" : "st-err");
+      badge.textContent = av.ok && rz.ok ? "校验通过" : "异常";
+      out.innerHTML = `审计链：<b>${av.ok ? "完整无篡改" : "哈希断裂"}</b>（共 <span class="num">${Number(av.count) || 0}</span> 条）<br>`
+        + `就绪探针：<b>${rz.ok ? "READY" : "NOT READY"}</b> · 版本 <code>${esc(String(rz.version || ""))}</code>`;
+    } catch (e) {
+      badge.className = "status-tag st-err";
+      badge.textContent = "请求失败";
+      out.textContent = e.message || "未知错误";
+    }
+  });
+
+  const mpcBtn = $("#v22-run-mpc", root);
+  if (mpcBtn) mpcBtn.addEventListener("click", async () => {
+    const out = $("#v22-mpc-out", root);
+    out.textContent = "正在执行 96 步影子滚动回测…";
+    try {
+      const r = await API.post("/api/mpc/backtest", {
+        horizon_steps: Number($("#v22-mpc-h", root).value) || 24,
+        optimize_demand: $("#v22-mpc-md", root).checked,
+        compute_attribution: false,
+      });
+      out.innerHTML = `<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:4px;">`
+        + `<div><span style="color:var(--text-3);">净收益</span><br><b class="num">¥${Number(r.actual_net_yuan).toFixed(2)}</b></div>`
+        + `<div><span style="color:var(--text-3);">套利/衰减</span><br><b class="num">¥${Number(r.actual_arb_yuan).toFixed(0)} / ${Number(r.actual_deg_yuan).toFixed(0)}</b></div>`
+        + `<div><span style="color:var(--text-3);">最高温</span><br><b class="num">${Number(r.max_temp_c).toFixed(1)} ℃</b></div>`
+        + `<div><span style="color:var(--text-3);">月新峰值</span><br><b class="num">${Number(r.new_month_peak_kw).toFixed(0)} kW</b></div>`
+        + `<div><span style="color:var(--text-3);">平均耗时</span><br><b class="num">${Number(r.avg_solve_ms).toFixed(1)} ms</b></div>`
+        + `<div><span style="color:var(--text-3);">兜底步数</span><br><b class="num">${Number(r.fallback_steps)} / ${Number(r.steps)}</b></div>`
+        + `</div>`;
+      toast("MPC 影子回测完成", "ok");
+    } catch (e) {
+      out.textContent = "回测失败：" + (e.message || "未知错误");
+    }
+  });
+
+  const qfBtn = $("#v22-run-qf", root);
+  if (qfBtn) qfBtn.addEventListener("click", async () => {
+    const out = $("#v22-qf-out", root);
+    const badge = $("#v22-qf-badge", root);
+    const chartEl = $("#v22-qf-chart", root);
+    badge.textContent = "训练与校验中…";
+    try {
+      const r = await API.post("/api/forecast/quantile", { val_days: 3 });
+      badge.textContent = `选中：${r.model_used}`;
+      const dq = r.dataset_quality || {};
+      out.innerHTML = `${esc(r.gate_reason || "")}<br>`
+        + `数据体检：<b>${dq.ok ? "通过" : "发现异常"}</b>`
+        + `（${Number(dq.rows) || 0} 行 · 重复 ${Number(dq.duplicate_timestamps) || 0} · 负值 ${Number(dq.negative_load_rows) || 0} · 步长 ${Number(dq.median_step_min) || 0} min）`;
+      const p = chartPalette();
+      const hrs = (r.p50_load_kw || []).map((_, i) => `${String(Math.floor(i / 4)).padStart(2, "0")}:${String((i % 4) * 15).padStart(2, "0")}`);
+      const band = (r.p90_load_kw || []).map((v, i) => Math.max(0, Number(v) - Number(r.p10_load_kw[i] || 0)));
+      mountChart(chartEl, {
+        ...chartOption(),
+        grid: { left: 52, right: 20, top: 28, bottom: 26 },
+        legend: { top: 0, textStyle: { color: p.text, fontSize: 10 } },
+        xAxis: axis({ type: "category", data: hrs, axisLabel: { ...AX_TEXT(), interval: 11 } }),
+        yAxis: axis({ type: "value", name: "kW", nameTextStyle: { color: p.title, fontSize: 9.5 } }),
+        series: [
+          { name: "P10", type: "line", stack: "q", data: r.p10_load_kw, symbol: "none", lineStyle: { opacity: 0 }, areaStyle: { opacity: 0 } },
+          { name: "P10-P90 区间", type: "line", stack: "q", data: band, symbol: "none", lineStyle: { opacity: 0 }, areaStyle: { color: p.charge, opacity: 0.2 } },
+          { name: "P50", type: "line", data: r.p50_load_kw, symbol: "none", lineStyle: { color: p.discharge, width: 1.8 } },
+        ],
+      });
+      toast("分位数预测门禁完成", "ok");
+    } catch (e) {
+      badge.textContent = "失败";
+      out.textContent = "预测失败：" + (e.message || "未知错误");
+    }
+  });
 
   const detail = $("#tr-detail", root);
   $$("tr[data-run]", root).forEach((tr) => tr.addEventListener("click", async () => {

@@ -378,3 +378,20 @@ def test_safe_cache_name_accepts_real_world_keys(cache_dir):
     # 点号名（`.json` 后缀之外还有 `.`）不应被误伤：文件名里出现点号是合法的
     assert cs.save_signed(cache_dir, "v1.2.4.json", {"v": 3}) is True
     assert cs.load_signed(cache_dir, "v1.2.4.json") == {"v": 3}
+
+
+def test_concurrent_save_signed_same_filename(cache_dir):
+    """多线程并发写同一缓存文件名必须保持文件完整无损坏。"""
+    from concurrent.futures import ThreadPoolExecutor
+
+    fname = "shared_concurrent" + cs.CACHE_SUFFIX
+
+    def _writer(i: int) -> bool:
+        return cs.save_signed(cache_dir, fname, {"writer": i, "arr": np.arange(32)})
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        results = list(ex.map(_writer, range(32)))
+    assert all(results)
+    got = cs.load_signed(cache_dir, fname)
+    assert isinstance(got, dict) and 0 <= got["writer"] < 32
+    assert np.array_equal(got["arr"], np.arange(32))

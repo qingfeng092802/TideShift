@@ -204,5 +204,82 @@ def test_reported_degradation_is_self_consistent(agent):
           f"年衰减率 {annual_rate:.2f}%，折合寿命 {100/annual_rate:.1f} 年")
 
 
+# ------------------------------------------------------------------ #
+#  精确分段积分、性能、DR 防作弊与输入校验（重构回归防线）
+# ------------------------------------------------------------------ #
+def test_exact_degradation_alignment_and_speed(agent):
+    """目标函数内衰减与后验精确分段积分严格同源（<0.05元），96点求解 <1.0s。"""
+    import time
+
+    t0 = time.perf_counter()
+    r = agent.optimize(PRICE, AMB, initial_soc=0.5, terminal_soc="cyclic",
+                       include_thermal_constraint=True, include_degradation_cost=True)
+    elapsed_s = time.perf_counter() - t0
+    assert r.solver_status == "Optimal"
+    assert abs(r.degradation_in_objective_yuan - r.degradation_cost_yuan) < 0.05, (
+        f"目标衰减 {r.degradation_in_objective_yuan} != 后验衰减 {r.degradation_cost_yuan}"
+    )
+    assert elapsed_s < 1.0, f"96 点 MILP 求解过慢: {elapsed_s:.3f}s"
+
+
+def test_dr_high_subsidy_no_simul_and_valley_filling(agent):
+    """DR 高补贴关闭衰减与负电价下禁止同充同放骗补贴；填谷增加充电。"""
+    # 1) 高补贴 + 关闭衰减
+    dr_peak = {
+        "start_idx": 44, "end_idx": 48,
+        "target_reduction_kw": 500.0, "subsidy_per_kwh": 2.0, "dr_type": "peak_shaving",
+    }
+    r_peak = agent.optimize(PRICE, AMB, initial_soc=0.5, include_degradation_cost=False,
+                            dr_signal=dr_peak)
+    simul_peak = np.minimum(r_peak.charge_power_kw, r_peak.discharge_power_kw)
+    assert simul_peak.max() < 1e-6, "高补贴关闭衰减下出现同时充放电骗补贴"
+
+    # 2) 负电价时段禁止同充同放
+    neg_price = PRICE.copy()
+    neg_price[8:16] = -0.3
+    r_neg = agent.optimize(neg_price, AMB, initial_soc=0.5, include_degradation_cost=False)
+    simul_neg = np.minimum(r_neg.charge_power_kw, r_neg.discharge_power_kw)
+    assert simul_neg.max() < 1e-6, "负电价下出现同时充放电"
+
+    # 3) 填谷 DR 提升窗口充电量
+    no_dr = agent.optimize(PRICE, AMB, initial_soc=0.5, terminal_soc="cyclic",
+                           include_degradation_cost=False)
+    dr_valley = {
+        "start_idx": 48, "end_idx": 56,
+        "target_reduction_kw": 500.0, "subsidy_per_kwh": 1.0, "dr_type": "valley_filling",
+    }
+    r_val = agent.optimize(PRICE, AMB, initial_soc=0.5, terminal_soc="cyclic",
+                           include_degradation_cost=False, dr_signal=dr_valley)
+    assert r_val.charge_power_kw[48:56].sum() > no_dr.charge_power_kw[48:56].sum()
+
+
+def test_optimize_rejects_invalid_inputs(agent):
+    """非法输入必须显式抛 ValueError。"""
+    with pytest.raises(ValueError):
+        agent.optimize(PRICE, AMB, initial_soc=1.5)
+    bad_price = PRICE.copy()
+    bad_price[0] = np.nan
+    with pytest.raises(ValueError):
+        agent.optimize(bad_price, AMB, initial_soc=0.5)
+    bad_amb = AMB.copy()
+    bad_amb[0] = np.inf
+    with pytest.raises(ValueError):
+        agent.optimize(PRICE, bad_amb, initial_soc=0.5)
+    with pytest.raises(ValueError):
+        agent.optimize(PRICE, AMB, dr_signal={"start_idx": 90, "end_idx": 120, "subsidy_per_kwh": 1.0})
+
+
+def test_baseline_strategy_causal_when_valley_after_peak(agent):
+    """谷段晚于峰段的合成电价下，基准策略仍保持零越界与能量守恒。"""
+    syn_price = np.full(96, 0.8)
+    syn_price[16:32] = 1.5  # 峰段在前
+    syn_price[64:80] = 0.2  # 谷段在后
+    b = agent.baseline_strategy(syn_price, AMB, initial_soc=0.5, terminal_soc="cyclic")
+    assert b.soc_violation_steps == 0
+    assert b.energy_balance_error_kwh < 1e-3
+    assert b.soc.min() >= BAT.soc_min - 1e-6
+    assert b.soc.max() <= BAT.soc_max + 1e-6
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v", "-s"]))

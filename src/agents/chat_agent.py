@@ -11,6 +11,7 @@
 1. LLM模式：配置API Key后用LangChain Agent + 工具调用
 2. 规则模式：无API Key时用关键词匹配，保证可演示
 """
+import asyncio
 import re
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -27,7 +28,7 @@ from src.agents.llm_stream_compat import chat_model_class as _chat_model_class
 from src.agents.storage_optimization_agent import ScheduleResult, StorageOptimizationAgent
 from src.utils.config import active_config, use_config
 from src.utils.logger import get_logger
-from src.utils.url_guard import normalize_llm_base_url
+from src.utils.url_guard import assert_safe_llm_url, normalize_llm_base_url
 
 log = get_logger("chat_agent")
 
@@ -142,7 +143,12 @@ class SchedulingTools:
             return "请先运行调度。"
         res = self._explainer().explain(digest, question or None)
         self.last_explain_source = res.source
-        tag = "🤖 LLM 决策解释" if res.used_llm else "📋 规则模板解释（未配置 API Key）"
+        if res.used_llm:
+            tag = "🤖 LLM 决策解释"
+        elif res.error:
+            tag = "📋 规则模板解释（LLM 调用失败，已降级）"
+        else:
+            tag = "📋 规则模板解释（未配置 API Key）"
         head = f"{tag}\n\n"
         if res.error:
             head += f"> 已降级：{res.error}\n\n"
@@ -156,8 +162,8 @@ class SchedulingTools:
         res = self._explainer().explain(digest, question)
         if res.used_llm:
             return res.text
-        # 规则模式下没有 LLM，退回关键词路由
-        return RuleBasedAgent(self).respond(question)
+        prefix = f"> LLM 调用失败已降级：{res.error}\n\n" if res.error else ""
+        return prefix + RuleBasedAgent(self).respond(question)
 
     def get_report(self) -> str:
         """获取当日能效报表摘要"""
@@ -183,12 +189,20 @@ class SchedulingTools:
             return "请先运行调度。"
         r = self.ctx.report
         b = self.ctx.baseline
-        rev_imp = (r.arbitrage_revenue_yuan - b.arbitrage_revenue_yuan) / b.arbitrage_revenue_yuan * 100
-        deg_red = (b.degradation_cost_yuan - r.degradation_cost_yuan) / b.degradation_cost_yuan * 100
+        rev_str = (
+            f"{(r.arbitrage_revenue_yuan - b.arbitrage_revenue_yuan) / b.arbitrage_revenue_yuan * 100:+.1f}%"
+            if abs(b.arbitrage_revenue_yuan) > 1e-9
+            else "—"
+        )
+        deg_str = (
+            f"降低{(b.degradation_cost_yuan - r.degradation_cost_yuan) / b.degradation_cost_yuan * 100:.1f}%"
+            if abs(b.degradation_cost_yuan) > 1e-9
+            else "—"
+        )
         return (
             f"📈 优化策略 vs 基准策略（低谷充满高峰放完）：\n"
-            f"• 套利收益：{b.arbitrage_revenue_yuan:.0f} → {r.arbitrage_revenue_yuan:.0f} 元（{rev_imp:+.1f}%）\n"
-            f"• 衰减成本：{b.degradation_cost_yuan:.0f} → {r.degradation_cost_yuan:.0f} 元（降低{deg_red:.1f}%）\n"
+            f"• 套利收益：{b.arbitrage_revenue_yuan:.0f} → {r.arbitrage_revenue_yuan:.0f} 元（{rev_str}）\n"
+            f"• 衰减成本：{b.degradation_cost_yuan:.0f} → {r.degradation_cost_yuan:.0f} 元（{deg_str}）\n"
             f"• 最高温度：{b.max_battery_temp_c:.1f}℃ → {r.max_battery_temp_c:.1f}℃\n"
             f"  （基准策略不考虑热约束，温度飙到{b.max_battery_temp_c:.0f}℃，工程上不可行）\n"
             f"• 等效循环：{b.equivalent_cycles:.4f} → {r.equivalent_cycles:.4f} 次"
@@ -198,8 +212,10 @@ class SchedulingTools:
         """解释某时段的调度策略"""
         if self.ctx.viz_data is None:
             return "请先运行调度。"
+        if not (0 <= hour <= 23):
+            return "请输入0-23之间的小时。"
         idx = hour * 4  # 15分钟粒度
-        if idx >= 96:
+        if idx >= len(self.ctx.viz_data["net_power"]):
             return "请输入0-23之间的小时。"
         net_power = self.ctx.viz_data["net_power"][idx]
         price = self.ctx.viz_data["price"][idx]
@@ -284,45 +300,61 @@ class SchedulingTools:
         if self.ctx.historical_data is None:
             return "缺少历史数据。"
 
-        # 参数打包为配置快照注入，不再改动全局 CONFIG
         from dataclasses import replace as _dc_replace
         _bat = active_config().battery
+        new_min = soc_min / 100.0 if soc_min is not None else _bat.soc_min
+        new_max = soc_max / 100.0 if soc_max is not None else _bat.soc_max
+        if not (0.0 < new_min < new_max <= 1.0):
+            return f"参数非法：SOC 窗口须满足 0 < 下限 < 上限 ≤ 100%，收到 [{new_min*100:.0f}%, {new_max*100:.0f}%]。"
+        if rated_power is not None and not (50 <= rated_power <= 10000):
+            return f"参数非法：额定功率须在 50~10000 kW 之间，收到 {rated_power}。"
         if soc_min is not None:
-            _bat = _dc_replace(_bat, soc_min=soc_min / 100)
+            _bat = _dc_replace(_bat, soc_min=new_min)
         if soc_max is not None:
-            _bat = _dc_replace(_bat, soc_max=soc_max / 100)
+            _bat = _dc_replace(_bat, soc_max=new_max)
         if rated_power is not None:
-            _bat = _dc_replace(_bat, rated_power_kw=rated_power)
+            _bat = _dc_replace(_bat, rated_power_kw=float(rated_power))
         _cfg = active_config() if _bat is active_config().battery else _dc_replace(active_config(), battery=_bat)
 
         dr_signals = self.ctx.dr_signals if enable_dr is not False else []
+        prev_price = self.ctx.viz_data.get("price") if isinstance(self.ctx.viz_data, dict) else None
 
-        # 运行。coordinator 显式标注 Any：两条分支返回的是不同类
-        # （LangGraphCoordinator / CoordinatorAgent），但接口一致（都有
-        # run_daily_scheduling）。不标注时 mypy 取首个分支的类型，
-        # 第二个分支就报"类型不兼容"。
         coordinator: Any
         with use_config(_cfg):
             if self.ctx.engine == "LangGraph" and LangGraphCoordinator is not None:
                 coordinator = LangGraphCoordinator(_cfg)
+                report = coordinator.run_daily_scheduling(
+                    date=self.ctx.selected_date,
+                    historical_data=self.ctx.historical_data,
+                    dr_signals=dr_signals,
+                    use_ml_forecast=True,
+                    include_thermal=include_thermal if include_thermal is not None else True,
+                    include_degradation=include_degradation if include_degradation is not None else True,
+                    llm_credentials=(self.ctx.llm_api_key, self.ctx.llm_base_url, self.ctx.llm_model)
+                    if self.ctx.llm_api_key else None,
+                )
             else:
                 coordinator = CoordinatorAgent(config=_cfg)
-            report = coordinator.run_daily_scheduling(
-                date=self.ctx.selected_date,
-                historical_data=self.ctx.historical_data,
-                dr_signals=dr_signals,
-                use_ml_forecast=True,
-                include_thermal=include_thermal if include_thermal is not None else True,
-                include_degradation=include_degradation if include_degradation is not None else True,
-            )
+                report = coordinator.run_daily_scheduling(
+                    date=self.ctx.selected_date,
+                    historical_data=self.ctx.historical_data,
+                    dr_signals=dr_signals,
+                    use_ml_forecast=True,
+                    include_thermal=include_thermal if include_thermal is not None else True,
+                    include_degradation=include_degradation if include_degradation is not None else True,
+                )
 
-        # 基准
         day_data = self.ctx.historical_data[
             self.ctx.historical_data["timestamp"].dt.date == pd.to_datetime(self.ctx.selected_date).date()
-        ]
+        ].sort_values("timestamp")
+        base_price = (
+            np.asarray(prev_price, dtype=float)
+            if prev_price is not None and len(prev_price) == _bat.num_steps
+            else day_data["price_yuan_per_kwh"].to_numpy(dtype=float)
+        )
         baseline = StorageOptimizationAgent(_cfg).baseline_strategy(
-            day_data["price_yuan_per_kwh"].values,
-            day_data["ambient_temp_c"].values,
+            base_price,
+            day_data["ambient_temp_c"].to_numpy(dtype=float),
         )
 
         # 更新上下文
@@ -391,20 +423,22 @@ class RuleBasedAgent:
     def _has_adjust_verb(self, text: str) -> bool:
         return self.ADJUST_VERB_RE.search(text) is not None
 
-    def _extract_params(self, text: str) -> Dict[str, Any]:
-        """从指令里抽取 run_with_params 的参数；抽不到返回空字典。
+    _DOUBLE_NEG_RE = re.compile(r"(?:不|不要|别|并非)(?:关掉?|取消|禁用|去掉)|保留")
 
-        正则中间段用惰性量词 `{0,5}?`。原先是贪婪 `{0,5}`：对「SOC上限调到80%」
-        它会先尽量多吃字符，最后只把 "0" 当数字捕获，于是**按 soc_max=0 去跑真实
-        MILP**——README 自己的示例就会触发。惰性匹配让数字段尽早从 "80" 起捕。
-        """
-        text = (text or "").lower()   # 自己兜底归一化，不依赖调用方已 lower
+    @classmethod
+    def _is_negated(cls, text: str) -> bool:
+        if cls._DOUBLE_NEG_RE.search(text):
+            return False
+        return any(n in text for n in cls.NEGATIONS)
+
+    def _extract_params(self, text: str) -> Dict[str, Any]:
+        """从指令里抽取 run_with_params 的参数；抽不到返回空字典。"""
+        text = (text or "").lower()
         params: Dict[str, Any] = {}
         soc_min_m = re.search(r'soc.{0,5}?(?:下限|最低|min).{0,5}?(\d{1,3})', text)
         soc_max_m = re.search(r'soc.{0,5}?(?:上限|最高|max).{0,5}?(\d{1,3})', text)
-        power_m = re.search(r'(\d{3,4})\s*(?:kw|千瓦|功率)', text)
+        power_m = re.search(r'(\d{2,5})\s*(?:kw|千瓦|功率)', text)
 
-        # SOC 只接受 1~100：越界值会让 MILP 静默按错误约束求解，宁可不传并留日志。
         for match, key in ((soc_min_m, "soc_min"), (soc_max_m, "soc_max")):
             if match:
                 value = int(match.group(1))
@@ -412,12 +446,20 @@ class RuleBasedAgent:
                     params[key] = value
                 else:
                     log.warning("忽略越界 SOC 值 %s=%d（应在 1~100）", key, value)
+        if "soc_min" in params and "soc_max" in params and params["soc_min"] >= params["soc_max"]:
+            log.warning("忽略非法 SOC 窗口：%d >= %d", params["soc_min"], params["soc_max"])
+            params.pop("soc_min", None)
+            params.pop("soc_max", None)
         if power_m:
-            params["rated_power"] = int(power_m.group(1))
+            pw = int(power_m.group(1))
+            if 50 <= pw <= 10000:
+                params["rated_power"] = pw
+            else:
+                log.warning("忽略越界功率值 %d（应在 50~10000 kW）", pw)
         if "热约束" in text or "温度约束" in text:
-            params["include_thermal"] = not any(n in text for n in self.NEGATIONS)
+            params["include_thermal"] = not self._is_negated(text)
         if self._has_word(text, "需求响应") or self._has_word(text, "dr"):
-            params["enable_dr"] = not any(n in text for n in self.NEGATIONS)
+            params["enable_dr"] = not self._is_negated(text)
         return params
 
     def respond(self, user_input: str) -> str:
@@ -593,7 +635,7 @@ class LLMAgent:
             return tools.get_dr_info()
 
         @tool
-        def run_with_params(
+        async def run_with_params(
             soc_min: Optional[int] = None,
             soc_max: Optional[int] = None,
             rated_power: Optional[int] = None,
@@ -606,7 +648,9 @@ class LLMAgent:
             include_thermal: 是否包含热安全约束
             enable_dr: 是否启用需求响应
             """
-            return tools.run_with_params(
+            # 异步卸载到线程池，避免 LangGraph astream() 中同步 MILP 阻塞事件循环
+            return await asyncio.to_thread(
+                tools.run_with_params,
                 soc_min=soc_min, soc_max=soc_max, rated_power=rated_power,
                 include_thermal=include_thermal, enable_dr=enable_dr,
             )
@@ -625,6 +669,8 @@ class LLMAgent:
                      get_thermal_info, get_dr_info, run_with_params,
                      explain_day, ask]
 
+        if base_url:
+            assert_safe_llm_url(normalize_llm_base_url(base_url))
         # LLM（超时/重试：LLM 卡死不能拖死对话主流程）
         llm = _chat_model_class()(**_llm_kwargs(api_key, base_url, model, params))
 

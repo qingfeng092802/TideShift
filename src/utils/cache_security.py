@@ -26,8 +26,10 @@ import hashlib
 import hmac
 import importlib
 import json
+import math
 import os
 import secrets
+import threading
 import time
 from typing import Any, Optional
 
@@ -41,7 +43,10 @@ from src.utils.logger import get_logger
 # 旧文件必须判为未命中，否则就会走到下面那条已被删除的 pickle 分支。
 _MAGIC = b"TSJ1"
 _KEY_FILE = ".cache_secret"
-_KEY_CACHE = None
+_KEY_CACHE: dict[str, tuple[float, bytes]] = {}
+_KEY_LOCK = threading.Lock()
+# Windows NTFS 下多线程并发 os.replace 覆盖同一目标文件会触发 WinError 5
+_WRITE_LOCK = threading.Lock()
 _HARDEN_WARNED: set = set()  # 权限收敛失败只告警一次（按路径去重）
 # 上面这个标注不是装饰：mypy 2.x 对"空集合字面量赋值给无标注变量"报
 # var-annotated（1.x 不报），而 CI 的 lint job 装的是无上界的 mypy。
@@ -66,6 +71,8 @@ _MAX_CACHE_BYTES = 64 * 1024 * 1024
 _ALLOWED_DATACLASSES: dict = {
     "src.agents.coordinator_agent.DailyReport":
         ("src.agents.coordinator_agent", "DailyReport"),
+    "src.agents.scheduling_pipeline.DailyReport":
+        ("src.agents.scheduling_pipeline", "DailyReport"),
     "src.agents.storage_optimization_agent.ScheduleResult":
         ("src.agents.storage_optimization_agent", "ScheduleResult"),
     "src.agents.demand_response_agent.DRSignal":
@@ -153,8 +160,19 @@ def _decode(obj: Any) -> Any:
         dt = np.dtype(spec["dtype"])
         if dt.kind in ("O", "V"):
             raise CacheDecodeError(f"array dtype not allowed: {dt}")
-        arr = np.array(spec["data"], dtype=dt)
-        return arr.reshape(tuple(spec["shape"]))
+        shape = spec.get("shape")
+        data = spec.get("data")
+        if not isinstance(shape, list) or len(shape) > 4 or not all(
+            isinstance(d, int) and not isinstance(d, bool) and d >= 0 for d in shape
+        ):
+            raise CacheDecodeError(f"invalid array shape: {shape!r}")
+        expected_size = math.prod(shape) if shape else 1
+        if expected_size > 1_000_000 or not isinstance(data, list) or len(data) != expected_size:
+            raise CacheDecodeError(
+                f"array size mismatch: shape={shape!r}, data_len={len(data) if isinstance(data, list) else -1}"
+            )
+        arr = np.array(data, dtype=dt)
+        return arr.reshape(tuple(shape))
     if _T_INDEX in obj:
         return pd.DatetimeIndex(pd.to_datetime(list(obj[_T_INDEX])))
     if _T_TUPLE in obj:
@@ -185,79 +203,72 @@ def _secret_key_path(cache_dir: str) -> str:
 
 
 def _secret_key(cache_dir: str) -> bytes:
-    """加载（或首次生成）缓存签名密钥。密钥不入库、不入 git（config/ 已排除）。
-
-    O_EXCL 锁文件保证首启并发时只有一个线程/进程生成密钥，
-    其余等待锁释放后读取，避免两份密钥互相 O_TRUNC 覆盖导致旧缓存全部失效。
-
-    密钥文件是本模块的安全根：读得到它就能伪造合法签名，所以生成后与读取命中时
-    都收敛一次 ACL（Windows 上 chmod 只切只读位，必须走 icacls）。
-    """
-    global _KEY_CACHE
-    if _KEY_CACHE is not None:
-        return _KEY_CACHE
+    """加载（或首次生成）缓存签名密钥（线程安全 + 按 path/mtime 感知环境变量切换）。"""
     os.makedirs(cache_dir, exist_ok=True)
     key_path = _secret_key_path(cache_dir)
     key_dir = os.path.dirname(key_path)
     os.makedirs(key_dir, exist_ok=True)
     lock_path = key_path + ".lock"
 
-    try:
-        with open(key_path, "rb") as f:
-            raw = f.read().strip()
-        if len(raw) >= 32:
-            _harden_key_file(key_path)
-            _KEY_CACHE = raw
-            return _KEY_CACHE
-    except OSError:
-        pass
-
-    # 获取互斥锁（O_CREAT|O_EXCL 原子性；持锁进程异常退出时锁文件随 stale 检测清理）
-    lock_fd = None
-    for _attempt in range(200):  # 最多等 10s
+    global _KEY_CACHE
+    with _KEY_LOCK:
+        if _KEY_CACHE is None:
+            _KEY_CACHE = {}
+        cached = _KEY_CACHE.get(key_path)
         try:
-            lock_fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            break
-        except FileExistsError:
+            st = os.stat(key_path)
+            if cached is not None and cached[0] == st.st_mtime:
+                return cached[1]
+            with open(key_path, "rb") as f:
+                raw = f.read().strip()
+            if len(raw) >= 32:
+                _harden_key_file(key_path)
+                _KEY_CACHE[key_path] = (st.st_mtime, raw)
+                return raw
+        except OSError:
+            pass
+
+        lock_fd = None
+        for _attempt in range(200):
             try:
-                # stale 锁：超过 30s 视为持锁者已死，强占
-                if time.time() - os.path.getmtime(lock_path) > 30:
-                    os.remove(lock_path)
+                lock_fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                break
+            except FileExistsError:
+                try:
+                    if time.time() - os.path.getmtime(lock_path) > 30:
+                        os.remove(lock_path)
+                        continue
+                except OSError:
                     continue
-            except OSError:
-                continue
-            time.sleep(0.05)
-    raw = secrets.token_hex(32).encode("ascii")
-    try:
-        if lock_fd is not None:
-            # 双检：拿到锁后密钥可能已被上一持锁者写出
-            try:
-                with open(key_path, "rb") as f:
-                    existing = f.read().strip()
-                if len(existing) >= 32:
-                    _harden_key_file(key_path)
-                    _KEY_CACHE = existing
-                    return _KEY_CACHE
-            except OSError:
-                pass
-            # 0600：仅当前用户可读写（Windows 上 chmod 无效，随后 icacls 收敛）
-            fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "wb") as f:
-                f.write(raw)
-            _harden_key_file(key_path)
-        else:
-            # 等锁超时：退化为本进程自用密钥（旧缓存失效但不阻塞启动）
-            _log.warning("缓存密钥锁等待超时，本进程使用临时密钥（旧缓存将失效）")
-            return raw
-    finally:
-        if lock_fd is not None:
-            os.close(lock_fd)
-            try:
-                os.remove(lock_path)
-            except OSError:
-                pass
-    _KEY_CACHE = raw
-    return _KEY_CACHE
+                time.sleep(0.05)
+        raw = secrets.token_hex(32).encode("ascii")
+        try:
+            if lock_fd is not None:
+                try:
+                    with open(key_path, "rb") as f:
+                        existing = f.read().strip()
+                    if len(existing) >= 32:
+                        _harden_key_file(key_path)
+                        _KEY_CACHE[key_path] = (os.stat(key_path).st_mtime, existing)
+                        return existing
+                except OSError:
+                    pass
+                fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "wb") as f:
+                    f.write(raw)
+                _harden_key_file(key_path)
+                _KEY_CACHE[key_path] = (os.stat(key_path).st_mtime, raw)
+            else:
+                _log.warning("缓存密钥锁等待超时，本进程使用临时密钥（旧缓存将失效）")
+                return raw
+        finally:
+            if lock_fd is not None:
+                os.close(lock_fd)
+                try:
+                    os.remove(lock_path)
+                except OSError:
+                    pass
+        return raw
 
 
 def _harden_key_file(key_path: str) -> None:
@@ -321,53 +332,58 @@ def _is_safe_cache_name(filename: str) -> bool:
 
 
 def save_signed(cache_dir: str, filename: str, obj) -> bool:
-    """签名写入缓存对象。成功返回 True，失败（IO/不可编码/非法文件名）返回 False 且不留半截文件。"""
+    """签名写入缓存对象。唯一临时文件防并发踩踏，失败自动清理。"""
     if not _is_safe_cache_name(filename):
         _log.warning("拒绝写入非法缓存文件名（疑似路径穿越）: %r", filename)
         return False
+    tmp = ""
     try:
         os.makedirs(cache_dir, exist_ok=True)
-        # JSON 而非 pickle：载荷只能是纯数据，写入侧就把不可序列化的对象挡在门外
         payload = json.dumps(_encode(obj), ensure_ascii=False,
                              separators=(",", ":")).encode("utf-8")
         sig = hmac.new(_secret_key(cache_dir), payload, hashlib.sha256).hexdigest()
-        tmp = os.path.join(cache_dir, filename + ".tmp")
+        tmp = os.path.join(
+            cache_dir, f"{filename}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp"
+        )
         with open(tmp, "wb") as f:
             f.write(_MAGIC + b"\n" + sig.encode("ascii") + b"\n" + payload)
-        os.replace(tmp, os.path.join(cache_dir, filename))  # 原子替换，防写一半
+        with _WRITE_LOCK:
+            os.replace(tmp, os.path.join(cache_dir, filename))
+        tmp = ""
         return True
     except Exception:
         _log.warning("缓存写入失败: %s", filename, exc_info=True)
         return False
+    finally:
+        if tmp and os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
 
 
 def load_signed(cache_dir: str, filename: str) -> Optional[Any]:
-    """验签读取缓存对象。文件不存在/被篡改/格式异常 → 返回 None（调用方按未命中重算）。
-
-    顺序固定：魔数 → 体积上限 → 验签 → 纯数据解码。
-    先验签后解码，任何未通过验签的字节都不会进入解码器。
-    非法文件名（含分隔符/穿越片段）直接按未命中返回 None，见 _is_safe_cache_name。
-    """
+    """验签读取缓存对象（单次 open + fstat 消除 TOCTOU）。"""
     if not _is_safe_cache_name(filename):
         _log.warning("拒绝读取非法缓存文件名（疑似路径穿越）: %r", filename)
         return None
     path = os.path.join(cache_dir, filename)
     try:
-        if not (os.path.exists(path) and os.path.getsize(path) > 0):
-            return None
-        if os.path.getsize(path) > _MAX_CACHE_BYTES:
-            _log.warning("缓存文件超过 %dMB 上限，按未命中处理: %s",
-                         _MAX_CACHE_BYTES // (1024 * 1024), filename)
-            return None
         with open(path, "rb") as f:
+            st = os.fstat(f.fileno())
+            if st.st_size <= 0:
+                return None
+            if st.st_size > _MAX_CACHE_BYTES:
+                _log.warning("缓存文件超过 %dMB 上限，按未命中处理: %s",
+                             _MAX_CACHE_BYTES // (1024 * 1024), filename)
+                return None
             raw = f.read()
         head, sig, payload = raw.split(b"\n", 2)
         if head != _MAGIC:
-            # 含 v1.2.3 及更早的 pickle 缓存（b"HMAC1"）：不再解析，按未命中重算
             return None
         expect = hmac.new(_secret_key(cache_dir), payload, hashlib.sha256).hexdigest()
         if not hmac.compare_digest(sig.decode("ascii"), expect):
-            return None  # 验签失败：缓存被篡改或密钥已更换
+            return None
         return _decode(json.loads(payload.decode("utf-8")))
     except Exception:
         return None

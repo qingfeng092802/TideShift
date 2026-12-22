@@ -3,6 +3,89 @@
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本（SemVer）。
 唯一版本号来源：`src/__init__.py` 的 `__version__`。
 
+## [2.2.0] - 2026-12-22
+
+将 `v2.1.0` 新增后端能力接入 Web 控制台并完成远端 GitHub 历史衔接。
+
+### 新增（Added）
+
+- `web/js/pages.js`（「运行追溯」页）新增「实用化进阶引擎（v2.2）」4 张交互卡片：
+  - 月度需量联合优化 & DR CBL 结算参数卡（读写 `POST /api/params`）；
+  - 链式哈希审计与就绪探针卡（调用 `GET /api/audit/verify` 与 `GET /api/readyz`）；
+  - 15 min 滚动 MPC 影子回测卡（调用 `POST /api/mpc/backtest`，支持 24/48/96 步视界与含需量开关）；
+  - 直接多步分位数预测门禁卡（调用 `POST /api/forecast/quantile`，展示数据体检结果并渲染 `P10-P90` 置信带与 `P50` 曲线）。
+- 同步升级 `src/__init__.py` 与 `web/index.html` 缓存位至 `2.2.0`。
+
+### 修复（Fixed）
+
+- `web/js/pages.js`：修复「系统设置」纯Python 编排切换按钮仍向 `/api/params` 传递 `"纯Python"`（触发 `Literal["LangGraph", "Python"]` 422 校验错误）的问题，统一传 `"Python"`。
+
+## [2.1.0] - 2026-12-22
+
+将 `v2.0.0` 核心实用化模块接线至后端 API 层（所有新开关默认关闭 / 只读，完全向后兼容）。
+
+### 新增（Added）
+
+- `backend/server.py` 参数与缓存键透传：`optimize_demand_charge`（默认 `False`）、`month_to_date_peak_kw`（默认 `0.0`）、`dr_settlement_mode`（默认 `"delta_power"`，可选 `"cbl"`），自动注入 `_solve_cfg` 与 `DRSignal` 并纳入缓存键哈希。
+- 新增存活/就绪探针（免鉴权，零敏感字段）：`GET /api/healthz`、`GET /api/readyz`（核查 SQLite 审计链与内置数据集）。
+- 新增受 JWT 保护的实用化接口：
+  - `POST /api/mpc/backtest`：单日滚动 MPC 影子回测（默认 `horizon_steps=24`，绝不触碰外部设备）并写入链式哈希审计；
+  - `POST /api/forecast/quantile`：返回 `DirectQuantileForecaster` 的 `P10 / P50 / P90` 区间、门禁选择原因及 `validate_load_dataset()` 数据质量体检；
+  - `GET /api/audit/verify`：核验 SQLite 链式哈希审计日志完整性。
+- `src/__init__.py` 与 `web/index.html` 缓存位同步升级至 `2.1.0`；新增端到端测试 `tests/test_v21_api.py`。
+
+## [2.0.0] - 2026-12-22
+
+面向现场实用化的五阶段全量升级（默认开关全部保持关闭/只读，与 `v1.3.0` 基线 100% 兼容）。
+
+### 新增（Added）
+
+- **Phase 2.0 结算真实性闭环**：
+  - `src/agents/storage_optimization_agent.py`：新增 0 二进制凸 epigraph 月度最大需量联合优化（`contract` / `actual` 双模式，`highspy` 与 `PuLP` 同源），新增 `month_to_date_peak_kw`、`optimize_demand` 与 `demand_charge_delta_yuan` / `new_month_peak_kw`；`src/utils/demand_charge.py` 新增 `incremental_demand_charge()`。
+  - `src/models/dr_cbl.py`：新增严格因果 High 5 of 10 CBL 基线计算与当日比例校准（钳制 `±20%`）、履约达标率门槛（默认 `80%`）与欠发罚金结算；`DemandResponseAgent` 支持 `settlement_mode="cbl"`。
+- **Phase 2.1 在线滚动控制与影子模式**：
+  - `src/engine/mpc_runner.py`：依托 152 ms 求解速度实现 15 min 滚动 MPC（`TelemetrySnapshot` / `MPCConfig` / `ShadowRecord` / `ShadowSummary`），内置求解失败兜底（移位计划 → 0 kW 待机）、热/SOC 安全硬联锁与可核验偏差归因恒等式。
+- **Phase 2.2 真数据体检与直接多步分位数预测**：
+  - `src/models/quantile_forecaster.py`：新增 `DirectQuantileForecaster`（XGBoost `reg:quantileerror` 输出单调 `P10 / P50 / P90`）+ 严格因果 Purged Walk-Forward CV + 未跑赢自动回退朴素基线的门禁路由。
+  - `src/data/upload_adapter.py`：新增 `validate_load_dataset()` 数据质量体检报告。
+- **Phase 2.3 物理深化与极端工况**：
+  - `src/models/battery_thermal_model.py`：新增 `TwoRCHVACThermalModel`（电芯/壳体 2-RC + 子步积分 + HVAC 辅机耗电 + 自动降额保护）。
+  - `src/models/battery_degradation_model.py`：新增 `arrhenius_factor()`、`calendar_aging_cost_yuan()` 与 `compute_degradation_extended()`（支持开关式温度加速老化、日历老化与自放电率）。
+- **Phase 2.4 准生产工程化与体验收口**：
+  - `src/data/ts_store.py`：新增线程安全 SQLite WAL 时序仓库（`meter_series` / `dispatch_runs` / `mpc_shadow_log`）与链式 SHA-256 防篡改 `audit_log`。
+  - `src/services/state_store.py`：新增 `StateStore` 协议（默认内存，配置 `REDIS_URL` 可切换 Redis）。
+  - `src/adapters/ems_protocol.py`：新增 `EMSAdapter`、`SimulatedEMSAdapter` 与不可逆安全硬联锁栈（默认 `EMS_WRITE_ENABLED=false` 只读）。
+  - `src/services/rbac.py`：新增 `viewer` / `operator` / `admin` 最小权限矩阵（fail-closed）。
+  - `src/agents/llm_explainer.py`：新增 `check_grounding_with_derived()`（验证 `a ± b = r` 派生算式来源）。
+  - `tools/capture_demo_gif.py`：基于无头 Edge + Pillow 脚本化合成全新 `docs/screenshots/tideshift-demo.gif`。
+
+### 修复（Fixed）
+
+- `web/js/charts.js`：修复 4 张折线/柱状图 X 轴右缘“时间(h)”标签被容器微裁切（`grid.right` 统一扩至 `52`）；同步重录 `v2.0.0` 全部 5 张静态截图与演示 GIF，`web/index.html` 缓存位升级 `?v=2.0.0`。
+
+## [1.3.0] - 2026-12-22
+
+全链路性能重构、数学模型口径统一、边界漏洞清零与架构收口。
+
+### 性能（Performance）
+
+- **MILP 求解器直连 `highspy` + CSC `passModel`**：移除热约束 SOS2 二进制变量，改为等价的 0 二进制弦上 epigraph LP；衰减建模改为精确分段积分（嵌套二进制 `b[t,j] <= b[t,j-1]` + 固定端常量折叠）；仅在 DR 窗口/负电价/关闭衰减时按需添加互斥二进制。16 个真实日期串行 `min=145.4 ms / p50=152.2 ms / mean=252.3 ms`（旧 PuLP 基线 `65.6 s`，中位数加速 **431×**）；8 线程并发 32 个真实日期达 **`19.37 solves/s`**（相对单次基线吞吐提升 **1,274×**）。
+- **负荷预测与默认电价提速**：`LoadForecastAgent` 改为预分配 NumPy 缓冲区 + `Booster.inplace_predict()`，`predict_simple()` 向量化 `groupby`；`upload_adapter.vectorized_default_prices()` 采用 12×96 查表，100 万行 `DatetimeIndex` 耗时 **98.5 ms**。
+- **后端资源共享与并发隔离**：进程级只读共享 `_SHARED_BASE_DF` / `_SHARED_BASE_FP`，`AppState._custom_fp` O(1) 指纹；`_SOLVE_POOL` 物理核线程池与每会话 `pe_lock` 取代全局 `_PE_SINGLE_FLIGHT_LOCK`；磁盘 LRU 按每 10 次写入节流。
+
+### 修复（Fixed）
+
+- **衰减口径偏差归零**：`battery_degradation_model.py` 与 `storage_optimization_agent.py` 统一为精确分段积分衰减（`soc_degradation_segments` 单一事实来源），消除原 37.75 元（9.0%）偏差；`2024-07-30` 基准更新为套利 `1771.46` / 衰减 `416.63` / 净收益 `1354.84` / 最高温 `44.74 ℃` / 等效循环 `1.5624`。
+- **DR 防作弊与物理校验闭环**：按需互斥二进制封死高补贴/负电价同时充放电骗补贴漏洞；支持 `valley_filling`；`_check_thermal_safety` 从 DR 起点仿真至日末并二分安全降额复核；`_check_energy_floor` 按真实净负荷 `load - base_power` 校验；区分“功率裕度不足”与“SOC 不足”拒绝文案；多 DR 串联实时重放温/SOC 并在 SOC 裁剪时联动扣减补贴。
+- **预测零泄漏与稳健性**：`LoadForecastAgent.predict()` 与 `predict_simple()` 严格排除预测日及未来数据（`timestamp < forecast_dt.normalize()`）；提取 `_safe_mape_rmse()` 根除除零。
+- **基准策略时间因果律**：`baseline_strategy()` 按连续谷/非谷段与后缀余量推进，实算 `energy_balance_error_kwh`。
+- **安全与竞态硬化**：`llm_explainer.py` 改走 `safe_urlopen`（防 SSRF）；`/api/providers/save` 校验 Pydantic schema 与 SSRF 并隔离多用户凭据（消除进程级 `set_default_credentials` 覆写）；`AppState.solve_epoch` 防止陈旧求解/对话回写覆盖新状态；`_data_fingerprint` 改为顺序敏感 `sha256`；`MODEL_CALIBER_VERSION = 2` 防命中旧缓存；`ParamsReq` 合并后复核 `soc_min < soc_max`；`dr_trigger` 严格 `strptime("%H:%M")`；`cache_security.py` 增加 `_KEY_LOCK`、按 mtime 感知密钥切换、唯一临时文件与 Windows 并发 `os.replace` 保护锁、单次 `open+fstat` 与数组形状校验；修复 `chat_agent` 负小时/零除与 `parameter_search` `bool`/浮点校验及 `used_steps` 计数。
+
+### 架构与前端（Changed）
+
+- 提取共享核心 `src/agents/scheduling_pipeline.py`，`CoordinatorAgent` 与 `LangGraphCoordinator` 薄包装收敛，双编排同构。
+- `page_dr` 与 `web/js/pages.js` 接通动态 `soc_constraint` / `power_constraint` 与配置化温度阈值；`web/index.html` 缓存位同步至 `?v=1.3.0`。
+
 ## [1.2.4] - 2026-10-12
 
 一次**安全与工程完备性修复**，来自外部代码审查（`review/reports/`）。SemVer 取 patch：

@@ -1,24 +1,10 @@
 # -*- coding: utf-8 -*-
-"""上传数据适配（前后端共享的单一事实来源）。
-
-背景：`adapt_uploaded_data` 与"默认分时电价"曾在两个入口各写一份，于是分叉：
-
-  - 分时电价：两份 `_default_price_by_hour` 都自行硬编码了一组时段划分，与
-    `data_generator.PRICE_PERIODS`（前端时段图例用的那份）不一致 —— 24 小时里
-    11 小时档位不同、等权日均价差 23%，且该分叉曲线含 6 小时连续同价区间，
-    使 MILP 最优解大量退化，实测把求解从 7.2s 拖到 120s（撞满时限）。
-  - 标准格式：两份实现都直接 `return raw_df` 原样透传，而下游校验要求的是内部
-    字段名 `price_yuan_per_kwh` / `ambient_temp_c`，文档与 UI 却告诉用户用
-    `price` / `temp` —— 按文档上传必定报「缺少必要列」。
-
-本模块是这两段逻辑的唯一实现，调用方一律 import；不要在别处再抄一份。
-"""
+"""上传数据适配（前后端共享的单一事实来源）。"""
 import numpy as np
 import pandas as pd
 
 from src.data.data_generator import price_by_hour
 
-# 上传列名别名表：把用户文件里的常见列名（含中英文）归一到内部字段名
 UPLOAD_COL_ALIASES = {
     "timestamp": ("timestamp", "time", "datetime", "date_time", "时间", "日期", "时刻"),
     "load_kw": ("load_kw", "load", "power_kw", "负荷", "用电负荷", "负荷功率"),
@@ -28,17 +14,45 @@ UPLOAD_COL_ALIASES = {
                        "温度", "环境温度", "气温"),
 }
 
-# 各月基准气温（℃），用于无温度列时合成季节曲线
 _MONTH_BASE_TEMP = {1: 5, 2: 8, 3: 14, 4: 20, 5: 25, 6: 29,
                     7: 32, 8: 31, 9: 27, 10: 21, 11: 14, 12: 7}
 
 
-def default_price_by_hour(timestamp) -> float:
-    """默认分时电价（元/kWh）——统一委托 PRICE_PERIODS 单一事实来源。
+def build_price_lut(price_cfg=None) -> np.ndarray:
+    """构建 12×96（月×15分钟槽）默认分时电价查找表（派生自 PRICE_PERIODS 单一来源）。"""
+    lut = np.empty((12, 96), dtype=float)
+    for m in range(1, 13):
+        for slot in range(96):
+            lut[m - 1, slot] = price_by_hour(slot / 4.0, month=m, price_cfg=price_cfg)
+    return lut
 
-    参数是**时间戳**而不是小时：尖峰只在 7/8/9 月生效，只给小时就判不出档位。
-    此前这里传 `.dt.hour`，等于让上传数据的电价日历退化成"不分月份"。
-    """
+
+def vectorized_default_prices(timestamps: pd.Series | pd.DatetimeIndex, price_cfg=None) -> np.ndarray:
+    """向量化计算默认分时电价（非 15min 整刻处自动回退精确 price_by_hour）。"""
+    ts = pd.to_datetime(timestamps)
+    if isinstance(ts, pd.DatetimeIndex):
+        ts = pd.Series(ts)
+    lut = build_price_lut(price_cfg)
+    months = ts.dt.month.to_numpy(dtype=int) - 1
+    hours = ts.dt.hour.to_numpy(dtype=int)
+    minutes = ts.dt.minute.to_numpy(dtype=int)
+    seconds = ts.dt.second.to_numpy(dtype=int)
+    slots = hours * 4 + minutes // 15
+    prices = lut[months, slots].copy()
+    irregular = ((minutes % 15) != 0) | (seconds != 0)
+    if np.any(irregular):
+        for i in np.where(irregular)[0]:
+            t = ts.iloc[int(i)]
+            prices[i] = price_by_hour(
+                t.hour + t.minute / 60.0 + t.second / 3600.0,
+                month=t.month,
+                price_cfg=price_cfg,
+            )
+    return prices
+
+
+def default_price_by_hour(timestamp) -> float:
+    """默认分时电价（元/kWh）——统一委托 PRICE_PERIODS 单一事实来源。"""
     ts = pd.Timestamp(timestamp)
     return price_by_hour(ts.hour + ts.minute / 60.0, month=ts.month)
 
@@ -51,35 +65,41 @@ def _synthesize_ambient_temp(timestamp: pd.Series) -> pd.Series:
 
 
 def adapt_uploaded_data(raw_df: pd.DataFrame) -> pd.DataFrame:
-    """把三种支持的上传格式统一为: timestamp, load_kw, price_yuan_per_kwh, ambient_temp_c
-
-    支持：
-      1. NREL ComStock 预聚合时间序列（含 out.electricity.total.energy_consumption.kwh）
-      2. 中国工业负荷（timestamp + consumption）
-      3. 标准格式（timestamp + load_kw，price/temp 可省略，省略时自动补全）
-    """
+    """把三种支持的上传格式统一为: timestamp, load_kw, price_yuan_per_kwh, ambient_temp_c。"""
     raw_df = raw_df.rename(columns={str(c).strip(): c for c in raw_df.columns})
 
     # ---- 1. 中国工业负荷：consumption(Wh/15min) -> load_kw ----
     if "consumption" in raw_df.columns and "load_kw" not in raw_df.columns:
         result = pd.DataFrame()
-        result["timestamp"] = (pd.to_datetime(raw_df["timestamp"], utc=True)
-                               .dt.tz_convert("Asia/Shanghai").dt.tz_localize(None))
-        result["load_kw"] = (raw_df["consumption"] / 1000 * 4).round(1)
-        result["price_yuan_per_kwh"] = result["timestamp"].apply(default_price_by_hour)
+        ts = pd.to_datetime(raw_df["timestamp"], utc=True, errors="coerce")
+        valid = ts.notna()
+        result["timestamp"] = ts[valid].dt.tz_convert("Asia/Shanghai").dt.tz_localize(None)
+        cons = pd.to_numeric(raw_df.loc[valid, "consumption"], errors="coerce")
+        result["load_kw"] = (cons / 1000.0 * 4.0).round(1)
+        result["price_yuan_per_kwh"] = vectorized_default_prices(result["timestamp"])
         result["ambient_temp_c"] = _synthesize_ambient_temp(result["timestamp"])
-        return result
+        return result.reset_index(drop=True)
 
     # ---- 2. NREL ComStock：15min kWh -> kW（按 models_used 归一化到单栋建筑）----
     if "out.electricity.total.energy_consumption.kwh" in raw_df.columns:
         result = pd.DataFrame()
-        result["timestamp"] = pd.to_datetime(raw_df["timestamp"])
-        models = raw_df.get("models_used", pd.Series(1, index=raw_df.index)).replace(0, 1)
-        result["load_kw"] = (raw_df["out.electricity.total.energy_consumption.kwh"]
-                             / models * 4).round(1)
-        result["price_yuan_per_kwh"] = result["timestamp"].apply(default_price_by_hour)
+        ts = pd.to_datetime(raw_df["timestamp"], errors="coerce")
+        valid = ts.notna()
+        result["timestamp"] = ts[valid]
+        raw_models = (
+            raw_df.loc[valid, "models_used"]
+            if "models_used" in raw_df.columns
+            else pd.Series(1.0, index=result.index)
+        )
+        models = pd.to_numeric(raw_models, errors="coerce")
+        if (models < 0).any() or models.isna().any():
+            raise ValueError("NREL ComStock 数据中 models_used 含负值或非数值")
+        models = models.replace(0, 1.0)
+        energy = pd.to_numeric(raw_df.loc[valid, "out.electricity.total.energy_consumption.kwh"], errors="coerce")
+        result["load_kw"] = (energy / models * 4.0).round(1)
+        result["price_yuan_per_kwh"] = vectorized_default_prices(result["timestamp"])
         result["ambient_temp_c"] = _synthesize_ambient_temp(result["timestamp"])
-        return result
+        return result.reset_index(drop=True)
 
     # ---- 3. 标准格式：列名归一化 + 按需补全 ----
     _lookup = {str(c).strip().lower(): c for c in raw_df.columns}
@@ -93,13 +113,13 @@ def adapt_uploaded_data(raw_df: pd.DataFrame) -> pd.DataFrame:
                 break
     result = raw_df.rename(columns=_renames).copy()
     if "timestamp" not in result.columns:
-        return result  # 完全无法识别：交由上层报「缺少必要列」并提示支持的格式
+        return result
 
     result["timestamp"] = pd.to_datetime(result["timestamp"], errors="coerce")
     result = result.dropna(subset=["timestamp"]).reset_index(drop=True)
 
     if "price_yuan_per_kwh" not in result.columns:
-        result["price_yuan_per_kwh"] = result["timestamp"].apply(default_price_by_hour)
+        result["price_yuan_per_kwh"] = vectorized_default_prices(result["timestamp"])
     if "ambient_temp_c" not in result.columns:
         result["ambient_temp_c"] = _synthesize_ambient_temp(result["timestamp"])
     return result
@@ -114,3 +134,59 @@ def synthesized_columns(raw_df: pd.DataFrame) -> list:
     if not ({"temp", "temperature", "ambient_temp_c", "ambient_temp"} & cols):
         out.append("环境温度（季节模型）")
     return out
+
+
+def validate_load_dataset(df: pd.DataFrame, *, expected_step_min: int = 15) -> dict:
+    """数据集质量体检报告（供公开真数据 NREL ComStock / 园区 CSV 导入前门禁）。"""
+    if df.empty or "timestamp" not in df.columns or "load_kw" not in df.columns:
+        return {
+            "ok": False,
+            "rows": int(len(df)),
+            "issues": ["缺少必需列 timestamp 或 load_kw，或数据集为空"],
+        }
+    ts = pd.to_datetime(df["timestamp"], errors="coerce")
+    load = pd.to_numeric(df["load_kw"], errors="coerce")
+    invalid_ts = int(ts.isna().sum())
+    dup_ts = int(ts.dropna().duplicated().sum())
+    missing_load = int(load.isna().sum())
+    negative_load = int((load < 0).sum())
+    zero_load = int((load == 0).sum())
+
+    ts_sorted = ts.dropna().sort_values().drop_duplicates()
+    diffs = ts_sorted.diff().dropna().dt.total_seconds() / 60.0
+    median_step = float(diffs.median()) if len(diffs) else 0.0
+    irregular_steps = int((np.abs(diffs - expected_step_min) > 1e-6).sum()) if len(diffs) else 0
+
+    valid_load = load.dropna()
+    spike_ratio = 0.0
+    if len(valid_load) > 10:
+        mu = float(valid_load.mean())
+        sd = float(valid_load.std(ddof=0))
+        if sd > 1e-9:
+            spike_ratio = float((np.abs(valid_load - mu) > 3.0 * sd).mean())
+
+    issues = []
+    if invalid_ts > 0:
+        issues.append(f"存在 {invalid_ts} 个非法时间戳")
+    if dup_ts > 0:
+        issues.append(f"存在 {dup_ts} 个重复时间戳")
+    if missing_load > 0:
+        issues.append(f"存在 {missing_load} 个缺失负荷值")
+    if negative_load > 0:
+        issues.append(f"存在 {negative_load} 个负负荷值")
+    if median_step > 0 and abs(median_step - expected_step_min) > 1e-3:
+        issues.append(f"中位采样步长为 {median_step:.1f} min，预期 {expected_step_min} min")
+
+    return {
+        "ok": len(issues) == 0,
+        "rows": int(len(df)),
+        "invalid_timestamps": invalid_ts,
+        "duplicate_timestamps": dup_ts,
+        "missing_load_ratio": round(missing_load / max(1, len(df)), 4),
+        "negative_load_rows": negative_load,
+        "zero_load_rows": zero_load,
+        "median_step_min": round(median_step, 2),
+        "irregular_step_count": irregular_steps,
+        "spike_3sigma_ratio": round(spike_ratio, 4),
+        "issues": issues,
+    }

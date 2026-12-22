@@ -244,3 +244,79 @@ def test_auto_docs_paths_are_auth_gated_when_enabled():
     assert "cdn.jsdelivr.net" in server._DOCS_CSP
     # 全局 CSP 保持零外部 CDN
     assert "cdn.jsdelivr.net" not in server._SECURITY_HEADERS["Content-Security-Policy"]
+
+
+# ---------- P0/P1 安全、竞态、校验与缓存键回归 ----------
+def test_providers_save_blocks_internal_ssrf_url(client):
+    hdr = _auth_headers(client)
+    r = client.post(
+        "/api/providers/save",
+        headers=hdr,
+        json={"state": {"providers": [{"id": "p1", "name": "evil", "base_url": "http://127.0.0.1:8080/v1"}]}},
+    )
+    assert r.status_code == 400
+
+
+def test_params_single_field_soc_min_cross_check(client):
+    hdr = _auth_headers(client)
+    s = server._sess()
+    old_params = dict(s.params)
+    try:
+        r = client.post("/api/params", headers=hdr, json={"soc_min": 95})
+        assert r.status_code == 422
+    finally:
+        with s.lock:
+            s.params = old_params
+
+
+@pytest.mark.parametrize("bad_start,bad_end", [
+    ("25:00", "26:00"),
+    ("24:00", "25:00"),
+    ("99:99", "99:99"),
+])
+def test_dr_trigger_rejects_invalid_clock_times(client, bad_start, bad_end):
+    hdr = _auth_headers(client)
+    r = client.post(
+        "/api/dr/trigger",
+        headers=hdr,
+        json={"start": bad_start, "end": bad_end, "target": 300, "subsidy": 0.8, "dr_type": "削峰"},
+    )
+    assert r.status_code == 400
+
+
+def test_data_fingerprint_distinguishes_row_swap():
+    import pandas as pd
+
+    df1 = pd.DataFrame({"a": [1, 2, 3], "b": [10.0, 20.0, 30.0]})
+    df2 = pd.DataFrame({"a": [2, 1, 3], "b": [20.0, 10.0, 30.0]})
+    assert server._data_fingerprint(df1) != server._data_fingerprint(df2)
+
+
+def test_pure_econ_cache_key_tracks_price_and_dr():
+    from src.agents.demand_response_agent import DRSignal
+
+    s = server._sess()
+    old_params = dict(s.params)
+    old_dr = list(s.manual_dr_signals)
+    try:
+        k_base = server._cache_key_payload(s, include_degradation=False, include_thermal=False)
+        s.params["price_peak"] = float(s.params.get("price_peak", 1.0)) + 0.123
+        k_price = server._cache_key_payload(s, include_degradation=False, include_thermal=False)
+        assert k_price != k_base
+        s.manual_dr_signals.append(
+            DRSignal(start_time="2024-07-15 15:00", end_time="2024-07-15 16:00",
+                     target_reduction_kw=300.0, subsidy_per_kwh=0.8)
+        )
+        k_dr = server._cache_key_payload(s, include_degradation=False, include_thermal=False)
+        assert k_dr != k_price
+    finally:
+        with s.lock:
+            s.params = old_params
+            s.manual_dr_signals = old_dr
+
+
+def test_solve_epoch_prevents_stale_overwrite():
+    s = server._sess()
+    e0 = s.solve_epoch
+    s.clear_solve_state()
+    assert s.solve_epoch == e0 + 1

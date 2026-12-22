@@ -272,7 +272,7 @@ def _fake_urlopen(payload):
         assert json.loads(req.data.decode("utf-8"))["model"] == "deepseek-chat"
         return _Resp(json.dumps(payload).encode("utf-8"))
 
-    with mock.patch("urllib.request.urlopen", _opener):
+    with mock.patch("src.agents.llm_explainer.safe_urlopen", _opener):
         yield
 
 
@@ -295,3 +295,22 @@ def test_call_chat_completions_raises_on_bad_payload():
     with _fake_urlopen({"unexpected": True}):
         with pytest.raises(LLMError):
             call_chat_completions(messages=[], api_key="sk-test")
+
+
+@pytest.mark.parametrize("bad_url", [
+    "http://127.0.0.1:1/v1",
+    "http://169.254.169.254/latest/meta-data",
+])
+def test_call_chat_completions_blocks_ssrf_and_explainer_falls_back(bad_url):
+    """内网/元数据地址必须被 SSRF 防护拦截并优雅降级至 rule。"""
+    with pytest.raises(LLMError):
+        call_chat_completions(
+            messages=[{"role": "user", "content": "hi"}],
+            api_key="sk-test",
+            base_url=bad_url,
+        )
+    expl = LLMExplainer(api_key="sk-test", base_url=bad_url)
+    res = expl.explain(_make_digest())
+    assert res.source == "rule"
+    assert res.used_llm is False
+    assert res.error

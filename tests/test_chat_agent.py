@@ -350,5 +350,35 @@ def test_llm_params_reach_the_chat_model():
     assert "base_url" not in empty
 
 
+def test_explain_schedule_rejects_negative_hour(tools):
+    t, _ = tools
+    out = t.explain_schedule(-1)
+    assert "0-23" in out or "0" in out
+
+
+def test_compare_baseline_zero_flat_price_no_division_error():
+    import numpy as np
+
+    from src.agents.storage_optimization_agent import StorageOptimizationAgent
+
+    flat_price = np.full(96, 0.5)
+    amb = np.full(96, 25.0)
+    sa = StorageOptimizationAgent(CONFIG)
+    base = sa.baseline_strategy(flat_price, amb, initial_soc=0.5, terminal_soc="cyclic")
+    opt = sa.optimize(flat_price, amb, initial_soc=0.5, terminal_soc="cyclic")
+    from src.agents.scheduling_pipeline import DailyReport
+
+    rep = DailyReport(
+        date=DATE, arbitrage_revenue_yuan=opt.arbitrage_revenue_yuan,
+        dr_subsidy_yuan=0.0, degradation_cost_yuan=opt.degradation_cost_yuan,
+        net_revenue_yuan=opt.net_revenue_yuan, charge_energy_kwh=opt.charge_energy_kwh,
+        discharge_energy_kwh=opt.discharge_energy_kwh, max_battery_temp_c=opt.max_battery_temp_c,
+        equivalent_cycles=opt.equivalent_cycles, forecast_mape=0.0, dr_events_count=0, alerts=[],
+    )
+    t = SchedulingTools(AgentContext(report=rep, baseline=base))
+    out = t.compare_baseline()
+    assert isinstance(out, str) and len(out) > 10
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v", "-s"]))

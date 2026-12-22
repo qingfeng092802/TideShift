@@ -31,7 +31,7 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from src.utils import trace
-from src.utils.url_guard import normalize_llm_base_url
+from src.utils.url_guard import SSRFBlockedError, normalize_llm_base_url, safe_urlopen
 
 DEFAULT_BASE_URL = "https://api.deepseek.com/v1"
 DEFAULT_MODEL = "deepseek-chat"
@@ -112,8 +112,10 @@ def call_chat_completions(
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        with safe_urlopen(req, timeout=timeout_s) as resp:
             body = json.loads(resp.read().decode("utf-8"))
+    except SSRFBlockedError as e:
+        raise LLMError(f"SSRF 防护拦截: {e}") from e
     except urllib.error.HTTPError as e:
         raise LLMError(f"HTTP {e.code}: {e.read().decode('utf-8', 'ignore')[:200]}") from e
     except Exception as e:  # 网络/超时/解析
@@ -402,6 +404,53 @@ def check_grounding(text: str, digest: DecisionDigest, rtol: float = 0.01, atol:
             rep.grounded += 1
         else:
             rep.unknown.append(raw)
+    return rep
+
+
+_DERIVED_EXPR_RE = re.compile(
+    r"(?P<a>-?\d+(?:\.\d+)?)\s*(?P<op>[+\-−])\s*(?P<b>-?\d+(?:\.\d+)?)\s*(?:=|＝|为|约|等于)\s*(?P<r>-?\d+(?:\.\d+)?)"
+)
+
+
+def check_grounding_with_derived(
+    text: str,
+    digest: DecisionDigest,
+    rtol: float = 0.01,
+    atol: float = 0.05,
+) -> GroundingReport:
+    """带派生算式验算层的数字回查（面向对话路径）。
+
+    仅当算式 `a ± b = r` 的操作数 a、b 均在摘要真值中，且算术结果与 r 吻合时，
+    放行 r（不误报合法加减）；无来源心算数字仍被严格拦截。
+    """
+    truth = list(digest.ground_truth_numbers())
+
+    def _in_truth(v: float) -> bool:
+        return any(abs(v - t) <= (abs(t) * rtol + atol) for t in truth)
+
+    derived_ok: List[float] = []
+    for m in _DERIVED_EXPR_RE.finditer(text or ""):
+        a = float(m.group("a"))
+        b = float(m.group("b"))
+        r = float(m.group("r"))
+        op = m.group("op")
+        if _in_truth(a) and _in_truth(b):
+            expected = (a + b) if op == "+" else (a - b)
+            if abs(r - expected) <= (abs(expected) * rtol + atol):
+                derived_ok.append(r)
+
+    rep = check_grounding(text, digest, rtol=rtol, atol=atol)
+    if not derived_ok or not rep.unknown:
+        return rep
+    still_unknown: List[str] = []
+    for raw in rep.unknown:
+        mm = _UNIT_NUM_RE.match(raw)
+        val = float(mm.group(1)) if mm else None
+        if val is not None and any(abs(val - d) <= (abs(d) * rtol + atol) for d in derived_ok):
+            rep.grounded += 1
+        else:
+            still_unknown.append(raw)
+    rep.unknown = still_unknown
     return rep
 
 

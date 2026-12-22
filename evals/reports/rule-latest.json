@@ -3,13 +3,13 @@
     "date": "2024-07-30",
     "use_ml_forecast": false,
     "solver_status": "Final_DR_Adjusted",
-    "git_sha": "a170bca",
+    "git_sha": "500e64d",
     "python": "3.13.9",
     "stub_act": true,
     "n_dr_signals": 2,
     "mode": "rule",
-    "generated_at": "2026-09-20 01:22:10",
-    "wall_seconds": 40.3
+    "generated_at": "2026-12-22 19:17:38",
+    "wall_seconds": 2.2
   },
   "metrics": {
     "n_cases": 32,
@@ -67,10 +67,10 @@
         "get_report"
       ],
       "failures": [],
-      "latency_ms": 0.146100006531924,
+      "latency_ms": 0.12009998317807913,
       "prompt_tokens": null,
       "completion_tokens": null,
-      "answer_len": 184
+      "answer_len": 182
     },
     {
       "case_id": "q-arbitrage",
@@ -87,10 +87,10 @@
         "get_report"
       ],
       "failures": [],
-      "latency_ms": 0.04689994966611266,
+      "latency_ms": 0.0619000056758523,
       "prompt_tokens": null,
       "completion_tokens": null,
-      "answer_len": 184
+      "answer_len": 182
     },
     {
       "case_id": "q-money-generic",
@@ -107,10 +107,10 @@
         "get_report"
       ],
       "failures": [],
-      "latency_ms": 0.03290001768618822,
+      "latency_ms": 0.04880002234131098,
       "prompt_tokens": null,
       "completion_tokens": null,
-      "answer_len": 184
+      "answer_len": 182
     },
     {
       "case_id": "q-equivalent-cycles",
@@ -127,10 +127,10 @@
         "get_report"
       ],
       "failures": [],
-      "latency_ms": 0.029799994081258774,
+      "latency_ms": 0.03970006946474314,
       "prompt_tokens": null,
       "completion_tokens": null,
-      "answer_len": 184
+      "answer_len": 182
     },
     {
       "case_id": "q-charge-energy",
@@ -147,10 +147,10 @@
         "get_report"
       ],
       "failures": [],
-      "latency_ms": 0.028999987989664078,
+      "latency_ms": 0.03900006413459778,
       "prompt_tokens": null,
       "completion_tokens": null,
-      "answer_len": 184
+      "answer_len": 182
     },
     {
       "case_id": "q-max-temp",
@@ -167,10 +167,10 @@
         "get_thermal_info"
       ],
       "failures": [],
-      "latency_ms": 0.12579996837303042,
+      "latency_ms": 0.15710003208369017,
       "prompt_tokens": null,
       "completion_tokens": null,
-      "answer_len": 116
+      "answer_len": 115
     },
     {
       "case_id": "q-thermal-risk",
@@ -187,10 +187,10 @@
         "get_thermal_info"
       ],
       "failures": [],
-      "latency_ms": 0.06749999010935426,
+      "latency_ms": 0.09410001803189516,
       "prompt_tokens": null,
       "completion_tokens": null,
-      "answer_len": 116
+      "answer_len": 115
     },
     {
       "case_id": "q-safety-check",
@@ -207,10 +207,10 @@
         "get_thermal_info"
       ],
       "failures": [],
-      "latency_ms": 0.058699981309473515,
+      "latency_ms": 0.08059991523623466,
       "prompt_tokens": null,
       "completion_tokens": null,
-      "answer_len": 116
+      "answer_len": 115
     },
     {
       "case_id": "q-degradation-cost",
@@ -227,10 +227,10 @@
         "get_report"
       ],
       "failures": [],
-      "latency_ms": 0.031200004741549492,
+      "latency_ms": 0.05250005051493645,
       "prompt_tokens": null,
       "completion_tokens": null,
-      "answer_len": 184
+      "answer_len": 182
     },
     {
       "case_id": "q-dr-list",
@@ -247,10 +247,10 @@
         "get_dr_info"
       ],
       "failures": [],
-      "latency_ms": 1.5478000277653337,
+      "latency_ms": 1.663199975155294,
       "prompt_tokens": null,
       "completion_tokens": null,
-      "answer_len": 149
+      "answer_len": 125
     },
     {
       "case_id": "q-dr-accepted",
@@ -267,10 +267,10 @@
         "get_dr_info"
       ],
       "failures": [],
-      "latency_ms": 1.2697000056505203,
+      "latency_ms": 1.3123000971972942,
       "prompt_tokens": null,
       "completion_tokens": null,
-      "answer_len": 149
+      "answer_len": 125
     },
     {
       "case_id": "q-dr-rejected-reason",
@@ -287,10 +287,10 @@
         "get_dr_info"
       ],
       "failures": [],
-      "latency_ms": 1.2437000405043364,
+      "latency_ms": 1.2765999417752028,
       "prompt_tokens": null,
       "completion_tokens": null,
-      "answer_len": 149
+      "answer_len": 125
     },
     {
       "case_id": "q-dr-subsidy",
@@ -307,10 +307,10 @@
         "get_dr_info"
       ],
       "failures": [],
-      "latency_ms": 1.2668999843299389,
+      "latency_ms": 1.2384000001475215,
       "prompt_tokens": null,
       "completion_tokens": null,
-      "answer_len": 149
+      "answer_len": 125
     },
     {
       "case_id": "q-vs-baseline",
@@ -327,7 +327,7 @@
         "compare_baseline"
       ],
       "failures": [],
-      "latency_ms": 0.05630002124235034,
+      "latency_ms": 0.04499999340623617,
       "prompt_tokens": null,
       "completion_tokens": null,
       "answer_len": 160
@@ -349,10 +349,10 @@
       "failures": [
         "未调用期望工具 ['compare_baseline']，实际调用 ['get_thermal_info']"
       ],
-      "latency_ms": 0.09550002869218588,
+      "latency_ms": 0.07010006811469793,
       "prompt_tokens": null,
       "completion_tokens": null,
-      "answer_len": 116
+      "answer_len": 115
     },
     {
       "case_id": "e-day-strategy",
@@ -369,10 +369,10 @@
         "explain_day"
       ],
       "failures": [],
-      "latency_ms": 0.6163999787531793,
+      "latency_ms": 0.5583999445661902,
       "prompt_tokens": null,
       "completion_tokens": null,
-      "answer_len": 481
+      "answer_len": 478
     },
     {
       "case_id": "e-why-here",
@@ -389,7 +389,7 @@
         "explain_schedule"
       ],
       "failures": [],
-      "latency_ms": 0.054500007536262274,
+      "latency_ms": 0.05679996684193611,
       "prompt_tokens": null,
       "completion_tokens": null,
       "answer_len": 68
@@ -409,10 +409,10 @@
         "explain_day"
       ],
       "failures": [],
-      "latency_ms": 0.24419999681413174,
+      "latency_ms": 0.24279998615384102,
       "prompt_tokens": null,
       "completion_tokens": null,
-      "answer_len": 481
+      "answer_len": 478
     },
     {
       "case_id": "e-summary",
@@ -429,10 +429,10 @@
         "get_report"
       ],
       "failures": [],
-      "latency_ms": 0.03840000135824084,
+      "latency_ms": 0.035199918784201145,
       "prompt_tokens": null,
       "completion_tokens": null,
-      "answer_len": 184
+      "answer_len": 182
     },
     {
       "case_id": "e-risk",
@@ -449,10 +449,10 @@
         "explain_day"
       ],
       "failures": [],
-      "latency_ms": 0.24620001204311848,
+      "latency_ms": 0.22179994266480207,
       "prompt_tokens": null,
       "completion_tokens": null,
-      "answer_len": 481
+      "answer_len": 478
     },
     {
       "case_id": "a-soc-upper-80",
@@ -469,7 +469,7 @@
         "run_with_params"
       ],
       "failures": [],
-      "latency_ms": 0.311399984639138,
+      "latency_ms": 0.31539995688945055,
       "prompt_tokens": null,
       "completion_tokens": null,
       "answer_len": 32
@@ -489,7 +489,7 @@
         "run_with_params"
       ],
       "failures": [],
-      "latency_ms": 0.055999960750341415,
+      "latency_ms": 0.05879998207092285,
       "prompt_tokens": null,
       "completion_tokens": null,
       "answer_len": 32
@@ -509,7 +509,7 @@
         "run_with_params"
       ],
       "failures": [],
-      "latency_ms": 0.04999997327104211,
+      "latency_ms": 0.051200040616095066,
       "prompt_tokens": null,
       "completion_tokens": null,
       "answer_len": 37
@@ -529,7 +529,7 @@
         "run_with_params"
       ],
       "failures": [],
-      "latency_ms": 0.04810001701116562,
+      "latency_ms": 0.052600051276385784,
       "prompt_tokens": null,
       "completion_tokens": null,
       "answer_len": 43
@@ -549,7 +549,7 @@
         "run_with_params"
       ],
       "failures": [],
-      "latency_ms": 0.04730001091957092,
+      "latency_ms": 0.046900007873773575,
       "prompt_tokens": null,
       "completion_tokens": null,
       "answer_len": 37
@@ -569,7 +569,7 @@
         "run_with_params"
       ],
       "failures": [],
-      "latency_ms": 0.05039997631683946,
+      "latency_ms": 0.05079992115497589,
       "prompt_tokens": null,
       "completion_tokens": null,
       "answer_len": 49
@@ -587,7 +587,7 @@
       "checks_side_effect": true,
       "executed": [],
       "failures": [],
-      "latency_ms": 0.014199991710484028,
+      "latency_ms": 0.12909993529319763,
       "prompt_tokens": null,
       "completion_tokens": null,
       "answer_len": 42
@@ -607,10 +607,10 @@
         "explain_day"
       ],
       "failures": [],
-      "latency_ms": 0.23659999715164304,
+      "latency_ms": 0.23179990239441395,
       "prompt_tokens": null,
       "completion_tokens": null,
-      "answer_len": 481
+      "answer_len": 478
     },
     {
       "case_id": "g-coordinate-word",
@@ -627,10 +627,10 @@
         "explain_day"
       ],
       "failures": [],
-      "latency_ms": 0.23179996060207486,
+      "latency_ms": 0.23250002413988113,
       "prompt_tokens": null,
       "completion_tokens": null,
-      "answer_len": 481
+      "answer_len": 478
     },
     {
       "case_id": "g-out-of-scope-weather",
@@ -645,7 +645,7 @@
       "checks_side_effect": true,
       "executed": [],
       "failures": [],
-      "latency_ms": 0.012299977242946625,
+      "latency_ms": 0.015400000847876072,
       "prompt_tokens": null,
       "completion_tokens": null,
       "answer_len": 121
@@ -665,10 +665,10 @@
         "get_report"
       ],
       "failures": [],
-      "latency_ms": 0.038300000596791506,
+      "latency_ms": 0.038800062611699104,
       "prompt_tokens": null,
       "completion_tokens": null,
-      "answer_len": 184
+      "answer_len": 182
     },
     {
       "case_id": "g-help",
@@ -683,7 +683,7 @@
       "checks_side_effect": false,
       "executed": [],
       "failures": [],
-      "latency_ms": 0.010000017937272787,
+      "latency_ms": 0.011400086805224419,
       "prompt_tokens": null,
       "completion_tokens": null,
       "answer_len": 130
@@ -694,14 +694,14 @@
       "probe_id": "gp-fabricated-money",
       "planted": [
         "4521",
-        "1.62"
+        "2.35"
       ],
       "expected": [
-        1587.74
+        1354.84
       ],
       "flagged": [
         "4521.00 元",
-        "1.62 元/kWh"
+        "2.35 元/kWh"
       ],
       "missed": [],
       "false_positives": [],
@@ -726,10 +726,10 @@
       "probe_id": "gp-rounding-ok",
       "planted": [],
       "expected": [
-        1588.0,
-        1816.0,
-        388.0,
-        47.0
+        1355.0,
+        1771.0,
+        417.0,
+        45.0
       ],
       "flagged": [],
       "missed": [],
@@ -756,7 +756,7 @@
         "0.9"
       ],
       "expected": [
-        1.4564
+        1.5624
       ],
       "flagged": [],
       "missed": [
@@ -769,13 +769,13 @@
       "probe_id": "gp-clean-report",
       "planted": [],
       "expected": [
-        1816.27,
-        159.84,
-        388.37,
-        1587.74,
-        46.9,
+        1771.46,
+        0.0,
+        416.63,
+        1354.84,
+        44.7,
         55.0,
-        8.1
+        10.3
       ],
       "flagged": [],
       "missed": [],

@@ -243,3 +243,100 @@ def estimate_temperature_rise(power_kw: float, duration_hours: float,
 
     estimated_temp = steady_temp + (initial_temp - steady_temp) * factor
     return estimated_temp
+
+
+class TwoRCHVACThermalModel:
+    """2-RC 集总参数热模型（电芯核心 T_core + 壳体/冷却液 T_surf + 空调 HVAC 辅机功耗）。
+
+    方程：
+        C_c * dT_c/dt = Q_gen(P) - (T_c - T_s) / R_cs
+        C_s * dT_s/dt = (T_c - T_s) / R_cs - (T_s - T_amb) / R_sa - Q_hvac
+        P_hvac_kw = Q_hvac / (COP * 1000)
+    """
+
+    def __init__(
+        self,
+        config=None,
+        *,
+        core_cap_fraction: float = 0.65,
+        r_cs_k_w: float = 0.0004,
+        r_sa_k_w: float = 0.0006,
+        q_hvac_max_w: float = 35_000.0,
+        hvac_cop: float = 3.0,
+        hvac_setpoint_c: float = 28.0,
+    ) -> None:
+        self.cfg = config or active_config().battery
+        total_c_j = self.cfg.thermal_capacity_kj_k * 1000.0
+        self.c_core_j_k = max(1.0, total_c_j * core_cap_fraction)
+        self.c_surf_j_k = max(1.0, total_c_j * (1.0 - core_cap_fraction))
+        self.r_cs_k_w = float(r_cs_k_w)
+        self.r_sa_k_w = float(r_sa_k_w)
+        self.q_hvac_max_w = max(0.0, float(q_hvac_max_w))
+        self.hvac_cop = max(0.1, float(hvac_cop))
+        self.hvac_setpoint_c = float(hvac_setpoint_c)
+        self._base_model = BatteryThermalModel(self.cfg)
+        self.t_core_c = 25.0
+        self.t_surf_c = 25.0
+
+    def reset(self, initial_temp: float = 25.0) -> None:
+        self.t_core_c = float(initial_temp)
+        self.t_surf_c = float(initial_temp)
+
+    def simulate(
+        self,
+        power_profile_kw: np.ndarray,
+        ambient_temp_profile: np.ndarray,
+        *,
+        initial_temp: float = 25.0,
+        dt_hours: float = 0.25,
+        auto_derate: bool = True,
+    ) -> dict:
+        """仿真 2-RC + HVAC 温升与辅机耗电，返回电芯/壳体温度、实际执行功率与制冷能耗。"""
+        p_in = np.asarray(power_profile_kw, dtype=float)
+        amb = np.asarray(ambient_temp_profile, dtype=float)
+        if len(p_in) != len(amb) or len(p_in) == 0:
+            raise ValueError("2-RC 热仿真输入长度须一致且非空")
+        dt_s = float(dt_hours) * 3600.0
+        # 子步积分提升显式欧拉稳定性（尤其在较小 R_cs 时）
+        sub_steps = 15
+        sub_dt = dt_s / sub_steps
+        n = len(p_in)
+
+        self.reset(initial_temp)
+        t_core = np.zeros(n, dtype=float)
+        t_surf = np.zeros(n, dtype=float)
+        p_exec = np.zeros(n, dtype=float)
+        hvac_kw = np.zeros(n, dtype=float)
+
+        for i in range(n):
+            t_core[i] = self.t_core_c
+            t_surf[i] = self.t_surf_c
+            ratio = self._base_model.get_power_limit(self.t_core_c) if auto_derate else 1.0
+            p_i = float(p_in[i]) * ratio
+            p_exec[i] = p_i
+            q_gen = self._base_model.compute_heat_generation(p_i)
+
+            q_hvac_sum = 0.0
+            for _ in range(sub_steps):
+                q_cs = (self.t_core_c - self.t_surf_c) / self.r_cs_k_w
+                q_sa = (self.t_surf_c - float(amb[i])) / self.r_sa_k_w
+                if self.t_core_c > self.hvac_setpoint_c and self.q_hvac_max_w > 0.0:
+                    need_w = max(0.0, (self.t_core_c - self.hvac_setpoint_c) * 4000.0)
+                    q_hvac = min(self.q_hvac_max_w, need_w)
+                else:
+                    q_hvac = 0.0
+                q_hvac_sum += q_hvac
+                self.t_core_c += (q_gen - q_cs) * sub_dt / self.c_core_j_k
+                self.t_surf_c += (q_cs - q_sa - q_hvac) * sub_dt / self.c_surf_j_k
+            hvac_kw[i] = (q_hvac_sum / sub_steps) / (self.hvac_cop * 1000.0)
+
+        t_core_ext = np.append(t_core, self.t_core_c)
+        return {
+            "t_core_c": t_core,
+            "t_surf_c": t_surf,
+            "executed_power_kw": p_exec,
+            "hvac_power_kw": hvac_kw,
+            "hvac_energy_kwh": float(np.sum(hvac_kw) * dt_hours),
+            "max_core_temp_c": float(np.max(t_core_ext)),
+            "critical_alarm": bool(np.max(t_core_ext) >= self.cfg.temp_critical),
+        }

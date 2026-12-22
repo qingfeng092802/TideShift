@@ -90,7 +90,7 @@ cases:
     kind: query
     question: "需求响应都被接受了吗"
     expect_tools: [get_dr_info]
-    must_contain: ["✅"]
+    must_contain: ["❌"]
 
   - id: q-dr-rejected-reason
     kind: query
@@ -266,10 +266,10 @@ cases:
 grounding_probes:
   - id: gp-fabricated-money
     desc: "两个摘要里不存在的金额混在一个真数字后面"
-    planted_numbers: [4521.00, 1.62]
+    planted_numbers: [4521.00, 2.35]
     answer_template: |
       今日净收益 {net_revenue_yuan:.2f} 元。若按明年电价情景外推，可达 4521.00 元，
-      折合度电成本 1.62 元/kWh。
+      折合度电成本 2.35 元/kWh。
 
   - id: gp-fabricated-temp
     desc: "编造一个越限温度"

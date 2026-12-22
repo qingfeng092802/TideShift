@@ -1,0 +1,409 @@
+# -*- coding: utf-8 -*-
+"""15 分钟滚动 MPC 引擎与影子模式（Shadow Mode）偏差归因回测。
+
+依托单次 96 点 ~150 ms 求解速度，每 15 分钟读取最新 SOC、电芯温度、实时负荷、
+本月已发生最大需量与临时 DR 邀约，重新求解未来 H 步视界，仅执行当前第 1 步。
+
+安全设计：
+- 默认 mode="shadow"（仅记录规划与模拟执行，不下发外部设备）；
+- 求解超时或不可行时按优先级兜底：① 移位后的上一步计划经安全钳制；② 0 kW 待机；
+- 输出严格闭合的收益归因报告：total_delta == forecast + bms_clamp + dr_penalty + residual。
+"""
+from __future__ import annotations
+
+import json
+import math
+import time
+from dataclasses import asdict, dataclass, replace
+from typing import Callable, List, Literal, Optional, Sequence
+
+import numpy as np
+import pandas as pd
+
+from src.agents.demand_response_agent import DRSignal
+from src.agents.storage_optimization_agent import StorageOptimizationAgent
+from src.models.battery_degradation_model import BatteryDegradationModel
+from src.models.battery_thermal_model import BatteryThermalModel
+from src.utils.config import CONFIG, SystemConfig
+from src.utils.demand_charge import incremental_demand_charge
+from src.utils.logger import get_logger
+
+log = get_logger("mpc_runner")
+
+
+@dataclass(frozen=True)
+class TelemetrySnapshot:
+    """单拍实时遥测快照（电表 + BMS + 环境 + 临时 DR）。"""
+    timestamp: pd.Timestamp
+    soc: float
+    battery_temp_c: float
+    ambient_temp_c: float
+    measured_load_kw: float
+    month_to_date_peak_kw: float
+    active_dr: Optional[DRSignal] = None
+
+
+@dataclass(frozen=True)
+class MPCConfig:
+    """滚动 MPC 运行参数。"""
+    horizon_steps: int = 96
+    terminal_soc_mode: Literal["cyclic", "target", "free"] = "target"
+    target_soc: float = 0.50
+    max_solve_s: float = 5.0
+    mip_gap: float = 0.01
+    include_thermal: bool = True
+    include_degradation: bool = True
+    optimize_demand: bool = False
+    mode: Literal["shadow", "advisory", "closed_loop"] = "shadow"
+
+
+@dataclass(frozen=True)
+class ShadowRecord:
+    """单步影子运行留痕记录。"""
+    step: int
+    timestamp: str
+    planned_p_kw: float
+    executed_p_kw: float
+    soc_before: float
+    soc_after: float
+    temp_before_c: float
+    temp_after_c: float
+    actual_load_kw: float
+    forecast_load_kw: float
+    actual_grid_kw: float
+    price_yuan_per_kwh: float
+    solve_ms: float
+    fallback_used: bool
+    bms_clamped_kw: float
+
+
+@dataclass
+class ShadowSummary:
+    """滚动回测/影子运行汇总与收益偏差归因。"""
+    steps: int
+    actual_net_yuan: float
+    actual_arb_yuan: float
+    actual_deg_yuan: float
+    actual_demand_delta_yuan: float
+    actual_dr_penalty_yuan: float
+    max_temp_c: float
+    new_month_peak_kw: float
+    fallback_steps: int
+    avg_solve_ms: float
+    max_solve_ms: float
+    perfect_foresight_net_yuan: float = 0.0
+    delta_total_yuan: float = 0.0
+    delta_forecast_yuan: float = 0.0
+    delta_bms_clamp_yuan: float = 0.0
+    delta_dr_penalty_yuan: float = 0.0
+    delta_residual_yuan: float = 0.0
+    records: List[ShadowRecord] = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        if self.records is None:
+            self.records = []
+
+    def to_jsonl(self, path: str) -> None:
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
+            for r in self.records:
+                fh.write(json.dumps(asdict(r), ensure_ascii=False) + "\n")
+
+
+class MPCRunner:
+    """15 分钟滚动 MPC 调度控制器（兼容在线单拍 step() 与离线回测 run_backtest()）。"""
+
+    def __init__(
+        self,
+        cfg: SystemConfig = CONFIG,
+        mpc_cfg: Optional[MPCConfig] = None,
+        *,
+        optimizer_factory: Optional[Callable[[SystemConfig], StorageOptimizationAgent]] = None,
+    ) -> None:
+        self.cfg = cfg
+        self.mpc_cfg = mpc_cfg or MPCConfig()
+        self._optimizer_factory = optimizer_factory or (lambda c: StorageOptimizationAgent(c))
+        self.prev_plan_kw: Optional[np.ndarray] = None
+        self.thermal_model = BatteryThermalModel(cfg.battery)
+        self.deg_model = BatteryDegradationModel(cfg.battery)
+
+    def reset(self) -> None:
+        self.prev_plan_kw = None
+
+    def _clamp_by_safety(
+        self,
+        power_kw: float,
+        soc: float,
+        temp_c: float,
+    ) -> float:
+        """BMS / SOC / 温度线性降额硬联锁（正为放电，负为充电）。"""
+        bat = self.cfg.battery
+        dt = bat.time_step_hours
+        cap = bat.rated_capacity_kwh
+        ratio = self.thermal_model.get_power_limit(temp_c)
+        p_lim = bat.rated_power_kw * ratio
+        p = float(np.clip(power_kw, -p_lim, p_lim))
+        if p > 0.0:
+            max_dis = max(0.0, (soc - bat.soc_min) * cap * bat.discharge_efficiency / dt)
+            p = min(p, max_dis)
+        elif p < 0.0:
+            max_chg = max(0.0, (bat.soc_max - soc) * cap / (dt * bat.charge_efficiency))
+            p = max(p, -max_chg)
+        return p
+
+    def _term_soc(self, current_soc: float) -> Optional[float] | str:
+        mode = self.mpc_cfg.terminal_soc_mode
+        if mode == "cyclic":
+            return "cyclic"
+        if mode == "free":
+            return None
+        bat = self.cfg.battery
+        return float(np.clip(self.mpc_cfg.target_soc, bat.soc_min, bat.soc_max))
+
+    def step(
+        self,
+        snapshot: TelemetrySnapshot,
+        price_horizon: np.ndarray,
+        ambient_horizon: np.ndarray,
+        load_horizon: np.ndarray,
+        *,
+        dr_signal_dict: Optional[dict] = None,
+        enable_bms_clamp: bool = True,
+    ) -> tuple[float, float, float, bool]:
+        """执行单拍滚动求解，返回 (planned_kw, executed_kw, solve_ms, fallback_used)。"""
+        h = len(price_horizon)
+        if h <= 0 or len(ambient_horizon) != h or len(load_horizon) != h:
+            raise ValueError("MPC 视界长度须一致且为正")
+
+        bat_h = replace(self.cfg.battery, num_steps=h)
+        cfg_h = replace(self.cfg, battery=bat_h)
+        init_soc = float(np.clip(snapshot.soc, bat_h.soc_min, bat_h.soc_max))
+        # 若当前电池温度已越过 normal_max，先触发安全降额而不是让求解器硬失败丢计划
+        init_temp = float(snapshot.battery_temp_c)
+        fallback_used = False
+
+        t0 = time.perf_counter()
+        try:
+            opt = self._optimizer_factory(cfg_h)
+            res = opt.optimize(
+                price_profile=np.asarray(price_horizon, dtype=float),
+                ambient_temp_profile=np.asarray(ambient_horizon, dtype=float),
+                initial_soc=init_soc,
+                initial_temp_c=min(init_temp, bat_h.temp_normal_max) if self.mpc_cfg.include_thermal else None,
+                include_thermal_constraint=self.mpc_cfg.include_thermal,
+                include_degradation_cost=self.mpc_cfg.include_degradation,
+                dr_signal=dr_signal_dict,
+                terminal_soc=self._term_soc(init_soc),
+                time_limit_s=max(1, int(math.ceil(self.mpc_cfg.max_solve_s))),
+                mip_gap=self.mpc_cfg.mip_gap,
+                load_profile_kw=np.asarray(load_horizon, dtype=float) if self.mpc_cfg.optimize_demand else None,
+                month_to_date_peak_kw=snapshot.month_to_date_peak_kw if self.mpc_cfg.optimize_demand else None,
+                optimize_demand=self.mpc_cfg.optimize_demand,
+            )
+            plan = res.net_power_kw.copy()
+            planned_kw = float(plan[0])
+            self.prev_plan_kw = plan
+        except Exception as exc:
+            fallback_used = True
+            log.warning("MPC 第 %s 拍求解失败（%s），启用兜底", snapshot.timestamp, exc)
+            if self.prev_plan_kw is not None and len(self.prev_plan_kw) > 1:
+                self.prev_plan_kw = np.concatenate([self.prev_plan_kw[1:], [0.0]])
+                planned_kw = float(self.prev_plan_kw[0])
+            else:
+                planned_kw = 0.0
+                self.prev_plan_kw = None
+        solve_ms = (time.perf_counter() - t0) * 1000.0
+
+        executed_kw = (
+            self._clamp_by_safety(planned_kw, snapshot.soc, init_temp)
+            if enable_bms_clamp
+            else planned_kw
+        )
+        return planned_kw, executed_kw, solve_ms, fallback_used
+
+    def _simulate_sequence(
+        self,
+        *,
+        timestamps: Sequence[pd.Timestamp],
+        prices: np.ndarray,
+        ambients: np.ndarray,
+        actual_loads: np.ndarray,
+        forecast_loads: np.ndarray,
+        initial_soc: float,
+        initial_temp_c: float,
+        initial_mtd_peak_kw: float,
+        dr_events: Optional[Sequence[dict]] = None,
+        enable_bms_clamp: bool = True,
+    ) -> ShadowSummary:
+        self.reset()
+        bat = self.cfg.battery
+        dt = bat.time_step_hours
+        cap = bat.rated_capacity_kwh
+        n = len(actual_loads)
+        h_cfg = self.mpc_cfg.horizon_steps
+
+        soc = float(initial_soc)
+        temp_c = float(initial_temp_c)
+        mtd_peak = float(initial_mtd_peak_kw)
+        exec_powers = np.zeros(n, dtype=float)
+        soc_traj = np.zeros(n + 1, dtype=float)
+        soc_traj[0] = soc
+        records: List[ShadowRecord] = []
+        fallback_steps = 0
+        solve_times: List[float] = []
+
+        for t in range(n):
+            end = min(n, t + h_cfg)
+            p_win = prices[t:end]
+            a_win = ambients[t:end]
+            # 当前步已实测，未来步使用预测负荷视界
+            l_win = forecast_loads[t:end].copy()
+            l_win[0] = actual_loads[t]
+
+            dr_dict = None
+            if dr_events:
+                for ev in dr_events:
+                    s_idx, e_idx = int(ev["start_idx"]), int(ev["end_idx"])
+                    if e_idx > t and s_idx < end:
+                        rel_s = max(0, s_idx - t)
+                        rel_e = min(end - t, e_idx - t)
+                        if rel_s < rel_e:
+                            dr_dict = {
+                                **ev,
+                                "start_idx": rel_s,
+                                "end_idx": rel_e,
+                            }
+                            break
+
+            snap = TelemetrySnapshot(
+                timestamp=pd.Timestamp(timestamps[t]),
+                soc=soc,
+                battery_temp_c=temp_c,
+                ambient_temp_c=float(ambients[t]),
+                measured_load_kw=float(actual_loads[t]),
+                month_to_date_peak_kw=mtd_peak,
+            )
+            planned_kw, executed_kw, solve_ms, fb = self.step(
+                snap, p_win, a_win, l_win, dr_signal_dict=dr_dict, enable_bms_clamp=enable_bms_clamp
+            )
+            if fb:
+                fallback_steps += 1
+            solve_times.append(solve_ms)
+
+            # 植物模型推进（真实物理状态）
+            self.thermal_model.reset(temp_c)
+            temp_after = self.thermal_model.step(executed_kw, float(ambients[t]), dt, soc)
+            if executed_kw < 0.0:
+                soc_after = soc + (-executed_kw) * dt * bat.charge_efficiency / cap
+            else:
+                soc_after = soc - executed_kw * dt / (bat.discharge_efficiency * cap)
+            soc_after = float(np.clip(soc_after, bat.soc_min, bat.soc_max))
+
+            grid_kw = float(actual_loads[t]) - executed_kw
+            mtd_peak = max(mtd_peak, grid_kw)
+            exec_powers[t] = executed_kw
+            soc_traj[t + 1] = soc_after
+
+            records.append(ShadowRecord(
+                step=t,
+                timestamp=pd.Timestamp(timestamps[t]).isoformat(),
+                planned_p_kw=round(planned_kw, 3),
+                executed_p_kw=round(executed_kw, 3),
+                soc_before=round(soc, 4),
+                soc_after=round(soc_after, 4),
+                temp_before_c=round(temp_c, 2),
+                temp_after_c=round(temp_after, 2),
+                actual_load_kw=round(float(actual_loads[t]), 2),
+                forecast_load_kw=round(float(forecast_loads[t]), 2),
+                actual_grid_kw=round(grid_kw, 2),
+                price_yuan_per_kwh=round(float(prices[t]), 5),
+                solve_ms=round(solve_ms, 2),
+                fallback_used=fb,
+                bms_clamped_kw=round(abs(planned_kw - executed_kw), 3),
+            ))
+            soc, temp_c = soc_after, temp_after
+
+        arb = float(np.sum(exec_powers * prices * dt))
+        deg = float(
+            self.deg_model.compute_degradation_from_power(
+                exec_powers, initial_soc=initial_soc, time_step_hours=dt
+            ).degradation_cost_yuan
+        )
+        dem_delta = (
+            incremental_demand_charge(initial_mtd_peak_kw, mtd_peak, cfg=self.cfg.demand)
+            if self.mpc_cfg.optimize_demand
+            else 0.0
+        )
+        net = arb - deg - dem_delta
+        return ShadowSummary(
+            steps=n,
+            actual_net_yuan=round(net, 2),
+            actual_arb_yuan=round(arb, 2),
+            actual_deg_yuan=round(deg, 2),
+            actual_demand_delta_yuan=round(dem_delta, 2),
+            actual_dr_penalty_yuan=0.0,
+            max_temp_c=round(max((r.temp_after_c for r in records), default=initial_temp_c), 2),
+            new_month_peak_kw=round(mtd_peak, 2),
+            fallback_steps=fallback_steps,
+            avg_solve_ms=round(float(np.mean(solve_times)) if solve_times else 0.0, 2),
+            max_solve_ms=round(float(np.max(solve_times)) if solve_times else 0.0, 2),
+            records=records,
+        )
+
+    def run_backtest(
+        self,
+        *,
+        timestamps: Sequence[pd.Timestamp],
+        prices: np.ndarray,
+        ambients: np.ndarray,
+        actual_loads: np.ndarray,
+        forecast_loads: Optional[np.ndarray] = None,
+        initial_soc: float = 0.50,
+        initial_temp_c: Optional[float] = None,
+        initial_mtd_peak_kw: float = 0.0,
+        dr_events: Optional[Sequence[dict]] = None,
+        compute_attribution: bool = True,
+    ) -> ShadowSummary:
+        """离线回测/影子运行，并可选分解预测误差与 BMS 钳制收益偏差。"""
+        p_arr = np.asarray(prices, dtype=float)
+        a_arr = np.asarray(ambients, dtype=float)
+        l_act = np.asarray(actual_loads, dtype=float)
+        l_fc = l_act.copy() if forecast_loads is None else np.asarray(forecast_loads, dtype=float)
+        t0 = float(a_arr[0]) if initial_temp_c is None else float(initial_temp_c)
+
+        actual_res = self._simulate_sequence(
+            timestamps=timestamps, prices=p_arr, ambients=a_arr,
+            actual_loads=l_act, forecast_loads=l_fc,
+            initial_soc=initial_soc, initial_temp_c=t0,
+            initial_mtd_peak_kw=initial_mtd_peak_kw, dr_events=dr_events,
+            enable_bms_clamp=True,
+        )
+        if not compute_attribution:
+            return actual_res
+
+        perfect_res = self._simulate_sequence(
+            timestamps=timestamps, prices=p_arr, ambients=a_arr,
+            actual_loads=l_act, forecast_loads=l_act,
+            initial_soc=initial_soc, initial_temp_c=t0,
+            initial_mtd_peak_kw=initial_mtd_peak_kw, dr_events=dr_events,
+            enable_bms_clamp=False,
+        )
+        unclamped_res = self._simulate_sequence(
+            timestamps=timestamps, prices=p_arr, ambients=a_arr,
+            actual_loads=l_act, forecast_loads=l_fc,
+            initial_soc=initial_soc, initial_temp_c=t0,
+            initial_mtd_peak_kw=initial_mtd_peak_kw, dr_events=dr_events,
+            enable_bms_clamp=False,
+        )
+        delta_total = actual_res.actual_net_yuan - perfect_res.actual_net_yuan
+        delta_forecast = unclamped_res.actual_net_yuan - perfect_res.actual_net_yuan
+        delta_bms = actual_res.actual_net_yuan - unclamped_res.actual_net_yuan
+        delta_dr_pen = -actual_res.actual_dr_penalty_yuan
+        residual = delta_total - (delta_forecast + delta_bms + delta_dr_pen)
+
+        actual_res.perfect_foresight_net_yuan = perfect_res.actual_net_yuan
+        actual_res.delta_total_yuan = round(delta_total, 2)
+        actual_res.delta_forecast_yuan = round(delta_forecast, 2)
+        actual_res.delta_bms_clamp_yuan = round(delta_bms, 2)
+        actual_res.delta_dr_penalty_yuan = round(delta_dr_pen, 2)
+        actual_res.delta_residual_yuan = round(residual, 2)
+        return actual_res

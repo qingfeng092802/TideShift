@@ -65,38 +65,38 @@ def report() -> DailyReport:
 
 
 def test_arbitrage_revenue_matches_readme(report):
-    assert report.arbitrage_revenue_yuan == pytest.approx(1816.27, abs=0.5), (
-        f"套利 {report.arbitrage_revenue_yuan:.2f} 元 ≠ README 量化成果表的 1816.27（容差 ±0.5）。"
-        f"先查三处：电价日历（331 号文口径）、求解器版本（pulp/highspy）、"
+    assert report.arbitrage_revenue_yuan == pytest.approx(1771.46, abs=0.5), (
+        f"套利 {report.arbitrage_revenue_yuan:.2f} 元 ≠ README 量化成果表的 1771.46（容差 ±0.5）。"
+        f"先查三处：电价日历（331 号文口径）、求解器版本（highspy/pulp）、"
         f"目标函数口径。复算入口：docs/experiments.md §复现脚本")
 
 
 def test_degradation_cost_matches_readme(report):
-    assert report.degradation_cost_yuan == pytest.approx(388.37, abs=0.5), (
-        f"后验衰减 {report.degradation_cost_yuan:.2f} 元 ≠ README 的 388.37（容差 ±0.5）。"
+    assert report.degradation_cost_yuan == pytest.approx(416.63, abs=0.5), (
+        f"精确分段积分衰减 {report.degradation_cost_yuan:.2f} 元 ≠ README 的 416.63（容差 ±0.5）。"
         f"这条对衰减系数表、SOC 区间划分与 unit_cost 三项最敏感；"
-        f"注意它与模型内那套账本来就不同源（见 README 已知局限）")
+        f"当前与 MILP 目标函数内衰减账本严格同源（误差 ≈ 0）")
 
 
 def test_max_battery_temp_matches_readme(report):
-    assert report.max_battery_temp_c == pytest.approx(46.92, abs=0.2), (
-        f"后验最高温 {report.max_battery_temp_c:.2f} ℃ ≠ README 的 46.92（容差 ±0.2）。"
-        f"46.92 是「MILP 内逐步硬约束 + 后验 RC 仿真全天峰值」两段的合成结果，"
+    assert report.max_battery_temp_c == pytest.approx(44.74, abs=0.2), (
+        f"后验最高温 {report.max_battery_temp_c:.2f} ℃ ≠ README 的 44.74（容差 ±0.2）。"
+        f"44.74 是「MILP 内逐步弦上 epigraph 热硬约束 + 后验 RC 仿真 + DR 物理校验」的合成结果，"
         f"热容/热阻/产热系数/步长任一处变化都会动它")
 
 
 def test_equivalent_cycles_match_readme(report):
-    assert report.equivalent_cycles == pytest.approx(1.4564, abs=0.01), (
-        f"等效循环 {report.equivalent_cycles:.4f} 次 ≠ README 的 1.4564（容差 ±0.01）。"
+    assert report.equivalent_cycles == pytest.approx(1.5624, abs=0.01), (
+        f"等效循环 {report.equivalent_cycles:.4f} 次 ≠ README 的 1.5624（容差 ±0.01）。"
         f"这条最接近「吞吐」本身：SOC 窗口、功率上限或互斥约束变化都会反映在这里")
 
 
 def test_net_revenue_is_derived_not_pinned(report):
-    """净收益 1587.74 是**派生量**，不钉绝对值。
+    """净收益 1354.84 是**派生量**，不钉绝对值。
 
     钉了就是把同一个数断两遍：它不会指出任何新问题，却会在求解器换版时和上面
     四条一起红（同一根因、四倍噪音）。这里只要求它按恒等式闭合——上面三项守住，
-    它自然落在 README 那一格（1587.74 = 1816.27 − 388.37 + 159.84）。
+    它自然落在 README 那一格（1354.84 = 1771.46 − 416.63 + 0.00）。
     """
     assert report.net_revenue_yuan == pytest.approx(
         report.arbitrage_revenue_yuan + report.dr_subsidy_yuan - report.degradation_cost_yuan,

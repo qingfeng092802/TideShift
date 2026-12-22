@@ -485,3 +485,42 @@ def test_real_milp_search_runs_and_respects_safety():
             assert not cand.safe, "越温限的解被当成可选，护栏失效"
     # 24 点看不见热峰值：这正是"安全策略项不进寻优"的量化理由
     assert report.candidates[0].max_temp_c < CONFIG.battery.temp_normal_max
+
+
+def test_clamp_params_rejects_bool_and_non_integer_float():
+    p_bool, err_bool = clamp_params({"soc_max_pct": True}, CONFIG)
+    assert p_bool is None and err_bool
+    p_float, err_float = clamp_params({"soc_max_pct": 79.9}, CONFIG)
+    assert p_float is None and err_float
+
+
+def test_used_steps_excludes_skipped_proposals():
+    class MixedProposer:
+        def __init__(self):
+            self.seq = [
+                {"soc_max_pct": 999},  # 越界跳过
+                {"soc_max_pct": 80},   # 有效第 1 步
+                {"soc_max_pct": 80},   # 重复跳过
+                None,
+            ]
+            self.i = 0
+
+        def reset(self):
+            self.i = 0
+
+        def propose(self, history, cfg):
+            if self.i >= len(self.seq):
+                return None
+            out = self.seq[self.i]
+            self.i += 1
+            return out
+
+    agent = ParameterSearchAgent(
+        proposer=MixedProposer(),
+        max_steps=3,
+        search_steps=96,
+        verify_steps=96,
+        evaluate=make_eval(lambda p: 1000.0 + (50.0 if p.get("soc_max_pct") == 80 else 0.0)),
+    )
+    report = agent.run(DATE, _day_history())
+    assert report.used_steps == 1, f"跳过步不应计入 used_steps，实际 {report.used_steps}"

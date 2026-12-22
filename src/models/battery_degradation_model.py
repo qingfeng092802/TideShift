@@ -41,11 +41,45 @@
 """
 import math
 from dataclasses import dataclass
-from typing import Tuple
+from typing import List, Tuple
 
 import numpy as np
 
-from src.utils.config import active_config
+from src.utils.config import BatteryConfig, active_config
+
+# SOC 分段衰减的默认边界（与 BatteryConfig.degradation_coeff 键一一对应）
+_SOC_BAND_KEYS: Tuple[Tuple[float, float, str], ...] = (
+    (0.0, 0.2, "0.0-0.2"),
+    (0.2, 0.5, "0.2-0.5"),
+    (0.5, 0.8, "0.5-0.8"),
+    (0.8, 1.0, "0.8-1.0"),
+)
+
+
+def soc_degradation_segments(
+    cfg: BatteryConfig,
+    clip_to_window: bool = False,
+) -> List[Tuple[float, float, float]]:
+    """返回 SOC 衰减区间列表 ``[(lo, hi, coeff), ...]``（MILP 与后验唯一事实来源）。
+
+    ``clip_to_window=True`` 时按 ``[cfg.soc_min, cfg.soc_max]`` 裁剪并丢弃空段。
+    衰减系数必须非负，否则会破坏分段积分线性化与吞吐分解的物理/数学正确性。
+    """
+    coeffs = cfg.degradation_coeff
+    segments: List[Tuple[float, float, float]] = []
+    lo_lim = float(cfg.soc_min) if clip_to_window else 0.0
+    hi_lim = float(cfg.soc_max) if clip_to_window else 1.0
+    for lo, hi, key in _SOC_BAND_KEYS:
+        coeff = float(coeffs[key])
+        if not math.isfinite(coeff) or coeff < 0.0:
+            raise ValueError(f"SOC 区间 {key} 的衰减系数须为非负有限数，收到 {coeff!r}")
+        seg_lo = max(lo, lo_lim)
+        seg_hi = min(hi, hi_lim)
+        if seg_hi - seg_lo > 1e-9:
+            segments.append((seg_lo, seg_hi, coeff))
+    if not segments:
+        raise ValueError(f"SOC 运行区间 [{lo_lim}, {hi_lim}] 无法匹配任何有效衰减区间")
+    return segments
 
 
 @dataclass
@@ -88,67 +122,55 @@ class BatteryDegradationModel:
         self, soc_trajectory: np.ndarray, time_step_hours: float = 0.25
     ) -> DegradationResult:
         """
-        基于SOC轨迹计算寿命衰减
+        基于 SOC 轨迹做**精确分段积分**计算寿命衰减。
 
-        方法：
-        1. 计算每个时间步的SOC变化量（ΔSOC）
-        2. 对每个ΔSOC，按该区间的衰减系数加权
-        3. 加权总吞吐量 / 额定容量 = 等效循环次数
-        4. 等效循环次数 / 标称循环寿命 = 衰减比例
-        5. 衰减比例 × 电池总成本 = 衰减成本
-
-        参数：
-            soc_trajectory: SOC轨迹数组（包含初始和最终状态）
-            time_step_hours: 时间步长
-
-        返回：
-            DegradationResult
+        对每一步 SOC 变化区间 ``[min(s_t, s_{t+1}), max(s_t, s_{t+1})]``，按各 SOC
+        区间的重叠长度乘以对应衰减系数积分求和：
+            weighted_delta[t] = Σ_k max(0, min(b_t, hi_k) - max(a_t, lo_k)) * coeff_k
+        相比中点阶跃近似，此口径消除了区间边界跳变，并与 MILP 目标函数严格同源。
         """
-        if len(soc_trajectory) < 2:
-            return DegradationResult(0, 0, 0, soc_trajectory, 0)
+        soc_arr = np.asarray(soc_trajectory, dtype=float)
+        if soc_arr.ndim != 1 or len(soc_arr) < 2:
+            return DegradationResult(0.0, 0.0, 0.0, soc_arr, 0.0)
 
-        # SOC 轨迹含 NaN 时行为未定义（比较恒 False → 衰减系数错取区间）。
-        # 显式校验，坏数据早暴露。
-        if not np.isfinite(soc_trajectory).all():
+        # SOC 轨迹含 NaN/Inf 时行为未定义，显式校验早暴露
+        if not np.isfinite(soc_arr).all():
             raise ValueError("SOC 轨迹含 NaN/Inf，无法计算寿命衰减——请检查上游充放电功率曲线")
+        if time_step_hours <= 0 or not math.isfinite(time_step_hours):
+            raise ValueError(f"time_step_hours 须为正有限数，收到 {time_step_hours!r}")
 
-        # 计算每个时间步的SOC变化
-        delta_soc = np.diff(soc_trajectory)
-        abs_delta_soc = np.abs(delta_soc)
+        segments = soc_degradation_segments(self.cfg, clip_to_window=False)
+        a = np.minimum(soc_arr[:-1], soc_arr[1:])
+        b = np.maximum(soc_arr[:-1], soc_arr[1:])
+        abs_delta_soc = b - a
 
-        # 计算每个时间步中点的SOC，用于确定衰减系数
-        soc_midpoints = (soc_trajectory[:-1] + soc_trajectory[1:]) / 2
+        weighted_delta = np.zeros_like(abs_delta_soc, dtype=float)
+        for lo, hi, coeff in segments:
+            overlap = np.maximum(0.0, np.minimum(b, hi) - np.maximum(a, lo))
+            weighted_delta += overlap * coeff
 
-        # 按SOC区间加权
-        weighted_delta = np.zeros_like(abs_delta_soc)
-        for i in range(len(abs_delta_soc)):
-            coeff = self.get_soc_degradation_coeff(soc_midpoints[i])
-            weighted_delta[i] = abs_delta_soc[i] * coeff
+        # 若存在超出 [0, 1] 的非法 SOC 变化（防御性兜底），按最近边界区间系数补计
+        low_ov = np.maximum(0.0, np.minimum(b, 0.0) - a)
+        high_ov = np.maximum(0.0, b - np.maximum(a, 1.0))
+        if np.any(low_ov > 0) or np.any(high_ov > 0):
+            weighted_delta += low_ov * segments[0][2] + high_ov * segments[-1][2]
 
-        # 等效循环次数 = 加权总ΔSOC / 2（一次完整循环=充+放）
-        # 标称循环寿命基于80% DoD，这里归一化到100% DoD等效
-        total_weighted_soc = np.sum(weighted_delta)
+        # 等效循环次数 = 加权总 |ΔSOC| / 2（一次完整循环 = 充 + 放）
+        total_weighted_soc = float(np.sum(weighted_delta))
         equivalent_cycles = total_weighted_soc / 2.0
 
         # 实际吞吐量（kWh）
-        throughput_kwh = np.sum(abs_delta_soc) * self.cfg.rated_capacity_kwh
+        throughput_kwh = float(np.sum(abs_delta_soc) * self.cfg.rated_capacity_kwh)
 
-        # 衰减比例 = 等效循环次数 / 标称循环寿命
-        # 分子已按 SOC 区间加权（上面 weighted_delta），分母是 80%DoD 标称寿命。
-        # 两者口径不同源，但实测结论是**偏保守**——实际窗口 DoD=0.70 下本模型
-        # 253.87 元/循环 vs 物理口径 209.22 元/循环（1.21 倍）。
-        # 不要按"100%DoD 应该是 4000 次"把分母改小：那会把保守度推到 1.82 倍，
-        # 反而更容易把赚钱的需求响应判成不划算。完整推导见模块 docstring。
+        # 衰减比例 = 等效循环次数 / 标称循环寿命（80%DoD 标称寿命，实测全 DoD 保守）
         degradation_ratio = equivalent_cycles / self.cfg.cycle_life
-
-        # 衰减成本
         degradation_cost = degradation_ratio * self.cfg.total_battery_cost
 
         return DegradationResult(
             equivalent_cycles=equivalent_cycles,
             degradation_ratio=degradation_ratio,
             degradation_cost_yuan=degradation_cost,
-            soc_trajectory=soc_trajectory,
+            soc_trajectory=soc_arr,
             throughput_kwh=throughput_kwh,
         )
 
@@ -156,34 +178,48 @@ class BatteryDegradationModel:
         self, power_profile_kw: np.ndarray,
         initial_soc: float = 0.5,
         time_step_hours: float = 0.25,
+        *,
+        clip_soc: bool = True,
     ) -> DegradationResult:
         """
-        基于充放电功率曲线计算衰减
+        基于充放电功率曲线计算衰减。
 
         参数：
             power_profile_kw: 充放电功率 kW（正放电，负充电）
-            initial_soc: 初始SOC
-            time_step_hours: 时间步长
-
-        返回：
-            DegradationResult
+            initial_soc: 初始 SOC
+            time_step_hours: 时间步长（小时）
+            clip_soc: True 时按配置的 [soc_min, soc_max] 裁剪（兼容既有边界测试）
         """
-        n = len(power_profile_kw)
-        soc = np.zeros(n + 1)
-        soc[0] = initial_soc
+        p_arr = np.asarray(power_profile_kw, dtype=float)
+        if not np.isfinite(p_arr).all():
+            raise ValueError("power_profile_kw 含 NaN/Inf，无法计算寿命衰减")
+        if time_step_hours <= 0 or not math.isfinite(time_step_hours):
+            raise ValueError(f"time_step_hours 须为正有限数，收到 {time_step_hours!r}")
+        if self.cfg.rated_capacity_kwh <= 0:
+            raise ValueError(f"rated_capacity_kwh 须为正数，收到 {self.cfg.rated_capacity_kwh!r}")
+        if not (0.0 < self.cfg.charge_efficiency <= 1.0 and 0.0 < self.cfg.discharge_efficiency <= 1.0):
+            raise ValueError("充放电效率须位于 (0, 1] 区间")
+
+        n = len(p_arr)
+        soc = np.zeros(n + 1, dtype=float)
+        soc[0] = float(initial_soc)
+        cap = self.cfg.rated_capacity_kwh
+        eta_c = self.cfg.charge_efficiency
+        eta_d = self.cfg.discharge_efficiency
+        s_lo, s_hi = self.cfg.soc_min, self.cfg.soc_max
 
         for i in range(n):
-            power = power_profile_kw[i]
-            if power < 0:  # 充电
-                energy_in = abs(power) * time_step_hours * self.cfg.charge_efficiency
-                soc[i + 1] = soc[i] + energy_in / self.cfg.rated_capacity_kwh
+            power = float(p_arr[i])
+            if power < 0.0:  # 充电
+                nxt = soc[i] + (-power) * time_step_hours * eta_c / cap
             else:  # 放电
-                energy_out = power * time_step_hours / self.cfg.discharge_efficiency
-                soc[i + 1] = soc[i] - energy_out / self.cfg.rated_capacity_kwh
-
-            # 限制在物理范围内（按配置的 soc_min/soc_max 裁剪而非 0~1，
-            # 0~1 口径会把 soc_min=0.2 以下的越界也当"正常"，掩盖真实越界）
-            soc[i + 1] = np.clip(soc[i + 1], self.cfg.soc_min, self.cfg.soc_max)
+                nxt = soc[i] - power * time_step_hours / (eta_d * cap)
+            if clip_soc:
+                if nxt < s_lo:
+                    nxt = s_lo
+                elif nxt > s_hi:
+                    nxt = s_hi
+            soc[i + 1] = nxt
 
         return self.compute_degradation_from_soc_trajectory(soc, time_step_hours)
 
@@ -269,4 +305,94 @@ def calculate_lifetime_extension(
         "optimized_lifetime_years": round(optimized_years, 2),
         "extension_ratio": round(extension_ratio, 4),
         "extension_percent": round(extension_ratio * 100, 1),
+    }
+
+
+def arrhenius_factor(
+    temp_c: float | np.ndarray,
+    *,
+    ref_temp_c: float = 25.0,
+    ea_over_r: float = 3000.0,
+) -> np.ndarray:
+    """Arrhenius 温度加速因子（25℃ 为 1.0，温度每升高显著加速老化）。"""
+    t_k = np.asarray(temp_c, dtype=float) + 273.15
+    ref_k = float(ref_temp_c) + 273.15
+    return np.exp(float(ea_over_r) * (1.0 / ref_k - 1.0 / np.maximum(t_k, 200.0)))
+
+
+def calendar_aging_cost_yuan(
+    soc_trajectory: np.ndarray,
+    temp_trajectory_c: np.ndarray,
+    *,
+    dt_hours: float,
+    cfg: BatteryConfig,
+    calendar_life_years: float = 15.0,
+) -> float:
+    """日历老化成本估算（高温、高 SOC 静置加速折寿）。"""
+    soc_arr = np.asarray(soc_trajectory, dtype=float)
+    t_arr = np.asarray(temp_trajectory_c, dtype=float)
+    n = min(len(soc_arr), len(t_arr))
+    if n == 0 or dt_hours <= 0:
+        return 0.0
+    s = soc_arr[:n]
+    soc_stress = 0.6 + 0.8 * np.clip(s, 0.0, 1.0) ** 1.5
+    temp_stress = arrhenius_factor(t_arr[:n])
+    base_yuan_per_hour = cfg.total_battery_cost / (calendar_life_years * 8760.0)
+    return float(np.sum(base_yuan_per_hour * dt_hours * soc_stress * temp_stress))
+
+
+def compute_degradation_extended(
+    model: BatteryDegradationModel,
+    power_profile_kw: np.ndarray,
+    temp_profile_c: np.ndarray,
+    *,
+    initial_soc: float = 0.5,
+    time_step_hours: float = 0.25,
+    enable_temp_aging: bool = False,
+    enable_calendar_aging: bool = False,
+    enable_self_discharge: bool = False,
+) -> dict:
+    """扩展寿命核算（默认全部开关关闭，开启后叠加 Arrhenius / 日历老化 / 自放电）。"""
+    cfg = model.cfg
+    p = np.asarray(power_profile_kw, dtype=float)
+    t_arr = np.asarray(temp_profile_c, dtype=float)
+    n = len(p)
+    if len(t_arr) != n:
+        raise ValueError("power_profile_kw 与 temp_profile_c 长度须一致")
+
+    soc = np.zeros(n + 1, dtype=float)
+    soc[0] = float(initial_soc)
+    sd = cfg.self_discharge_rate if enable_self_discharge else 0.0
+    cap = cfg.rated_capacity_kwh
+    for i in range(n):
+        s_prev = soc[i] * (1.0 - sd)
+        if p[i] < 0.0:
+            soc[i + 1] = s_prev + (-p[i]) * time_step_hours * cfg.charge_efficiency / cap
+        else:
+            soc[i + 1] = s_prev - p[i] * time_step_hours / (cfg.discharge_efficiency * cap)
+        soc[i + 1] = float(np.clip(soc[i + 1], 0.0, 1.0))
+
+    base = model.compute_degradation_from_soc_trajectory(soc, time_step_hours=time_step_hours)
+    cyc_cost = float(base.degradation_cost_yuan)
+    if enable_temp_aging and n > 0:
+        segments = soc_degradation_segments(cfg, clip_to_window=False)
+        a = np.minimum(soc[:-1], soc[1:])
+        b = np.maximum(soc[:-1], soc[1:])
+        t_fac = arrhenius_factor(t_arr)
+        weighted = np.zeros(n, dtype=float)
+        for lo, hi, coeff in segments:
+            weighted += np.maximum(0.0, np.minimum(b, hi) - np.maximum(a, lo)) * coeff
+        cyc_cost = float(np.sum(weighted * t_fac) / 2.0 / cfg.cycle_life * cfg.total_battery_cost)
+
+    cal_cost = (
+        calendar_aging_cost_yuan(soc[:-1], t_arr, dt_hours=time_step_hours, cfg=cfg)
+        if enable_calendar_aging
+        else 0.0
+    )
+    return {
+        "cycle_degradation_yuan": round(cyc_cost, 2),
+        "calendar_degradation_yuan": round(cal_cost, 2),
+        "total_degradation_yuan": round(cyc_cost + cal_cost, 2),
+        "soc_trajectory": soc,
+        "equivalent_cycles": base.equivalent_cycles,
     }

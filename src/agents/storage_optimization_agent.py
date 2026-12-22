@@ -4,36 +4,52 @@
 基于混合整数线性规划（MILP）的充放电优化调度
 目标：最大化净收益 = 峰谷套利收益 + 需求响应补贴 - 电池衰减成本
 
-三层约束：
-1. 电气约束：SOC上下限、充放电功率、效率、不能同时充放
-2. 经济约束：峰谷电价时段
-3. 热与寿命约束（能动专业核心壁垒）：
-   - 电池温升约束（一阶RC热模型 + 产热二次项分段线性化）
-   - SOC区间加权寿命衰减成本纳入目标函数
-
-模型口径（演进史见 CHANGELOG.md，代码里不重复记）：
-  - 热模型三个参数量级按 2MWh 集装箱取值，内阻由效率反推；
-  - 产热 I²R 是功率的二次项，用 SOS2 分段线性做**弦上**逼近：弦在函数上方 →
-    产热被高估 → 温度约束偏保守，且 MILP 内的热约束与后验温度仿真口径一致；
-  - 终值 SOC 约束默认循环稳态（SOC_end = SOC_start），避免"吃初始 SOC 老本"；
-  - 基准策略严格能量守恒，不用 np.clip 掩盖越界；
-  - 寿命衰减按 SOC 区间加权（非常数），优化器会主动避开深充深放。
+核心优化与工程设计：
+1. 热约束（0 二进制，与原 SOS2 弦上逼近 100% 数学等价）：
+   产热 Q(P) = k·P² 为凸函数，分段弦折线 chord(P) = max_j L_j(P)。
+   Q_t 仅以正系数进入温度上界递推约束、不在目标中出现，因此用连续上镜图
+   Q_t >= L_j(P_ch + P_dis) 替代 96×6 个 SOS2 二进制，约束保守性完全不变。
+2. 寿命衰减（精确分段积分，无 big-M，目标与后验严格同源）：
+   将 SOC 拆解为有序区间分量 x[t,k]（嵌套二进制 b[t,j] <= b[t,j-1]），
+   对 |x[t+1,k] - x[t,k]| 按区间系数加权计费，消除中点阶跃与边界作弊。
+3. 按需互斥约束：
+   仅在 DR 窗口、负电价或关闭衰减成本时启用单步二进制 u[t] 禁止同时充放，
+   彻底封死“DR 高补贴同时充放骗补贴”漏洞。
+4. 求解引擎：
+   优先直连 highspy + scipy.sparse CSC 批量建模（threads=1，将物理核并发
+   交给上层线程池，单次 96 点实测 ~180ms）；highspy 缺失时回退 PuLP/CBC，
+   回退路径复用同一套数学模型。
 """
+from __future__ import annotations
+
+import math
 from dataclasses import dataclass
-from typing import Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pulp
+from scipy import sparse
 
-from src.models.battery_degradation_model import BatteryDegradationModel
+from src.models.battery_degradation_model import (
+    BatteryDegradationModel,
+    soc_degradation_segments,
+)
 from src.models.battery_thermal_model import BatteryThermalModel
 from src.utils.config import active_config, heat_pwl_breakpoints
+from src.utils.demand_charge import effective_contract_kw, incremental_demand_charge
 from src.utils.logger import get_logger
 
 _log = get_logger("storage_optimization")
 
 # 产热曲线分段线性化的段数
 HEAT_PWL_SEGMENTS = 6
+
+highspy: Any = None
+try:
+    import highspy as _highspy  # type: ignore[import-untyped]
+    highspy = _highspy
+except ImportError:  # pragma: no cover
+    pass
 
 
 @dataclass
@@ -42,10 +58,10 @@ class ScheduleResult:
     charge_power_kw: np.ndarray       # 充电功率 kW（电网侧）
     discharge_power_kw: np.ndarray    # 放电功率 kW（电网侧）
     net_power_kw: np.ndarray          # 净功率（放电为正）kW
-    soc: np.ndarray                   # SOC轨迹（含初始值，长度97）
+    soc: np.ndarray                   # SOC轨迹（含初始值，长度 n+1）
     battery_temp_c: np.ndarray        # 电池温度曲线（后验仿真）
     arbitrage_revenue_yuan: float     # 套利收益 元
-    degradation_cost_yuan: float      # 衰减成本 元（后验 SOC 区间加权）
+    degradation_cost_yuan: float      # 衰减成本 元（后验精确分段积分）
     net_revenue_yuan: float           # 净收益 元
     charge_energy_kwh: float          # 总充电量 kWh（电网侧）
     discharge_energy_kwh: float       # 总放电量 kWh（电网侧）
@@ -64,34 +80,63 @@ class ScheduleResult:
     # 需量侧口径（未启用需量上限时 grid_peak_kw = 0.0，表示"没算过"而不是"峰值为 0"）
     grid_peak_kw: float = 0.0              # 电网侧取电峰值 kW（负荷 + 充电 − 放电）
     demand_cap_kw: float = 0.0             # 本次求解施加的需量上限 kW（未启用为 0.0）
+    # Phase 2.0：月度最大需量联合优化输出
+    demand_charge_delta_yuan: float = 0.0  # 因今日峰值推高本月峰值而新增的基本电费（元）
+    new_month_peak_kw: float = 0.0         # 执行今日调度后的本月新最大需量（kW）
 
 
 @dataclass
-class _MilpModel:
-    """一次求解的 MILP 模型句柄（内部使用，P2.6 拆分时引入）。
+class _ProblemInputs:
+    """校验并归一化后的求解输入。"""
+    price: np.ndarray
+    ambient: np.ndarray
+    initial_soc: float
+    terminal_soc: Optional[float]
+    load_arr: Optional[np.ndarray]
+    demand_cap_kw: Optional[float]
+    dr_start: int
+    dr_end: int
+    dr_req_kw: float
+    dr_subsidy: float
+    dr_type: str  # "peak_shaving" | "valley_filling" | ""
+    has_dr: bool
+    mutex_steps: List[int]
+    segments: List[Tuple[float, float, float]]
+    optimize_demand: bool = False
+    month_to_date_peak_kw: float = 0.0
+    demand_mode: str = "none"
+    demand_price: float = 0.0
+    demand_band_kw: float = 0.0
+    demand_over_mult: float = 1.0
+    demand_weight: float = 1.0
+    initial_temp_c: Optional[float] = None
 
-    存在的理由：`optimize()` 拆成"准备 → 建模 → 求解 → 取结果"四段之后，
-    建模阶段产出的十几个量（问题对象、三类变量、热流、衰减表达式、以及
-    n/dt/cap/pmax/ηc/ηd 这些建模期导出的标量）都要传给后面的阶段。
-    若逐个当参数传，`_extract_result()` 的签名会膨胀到二十多个参数，
-    且每加一个变量就要改三处签名。打包成一个句柄后，阶段之间只传一个对象。
 
-    注意 `thr` / `degradation_expr` 只在 `include_degradation_cost=True` 时
-    才有非平凡取值（否则 `degradation_expr` 是整数 0，`thr` 仍是完整列表），
-    与拆分前的局部变量语义完全一致——这里不做任何规整，保持"纯搬移"。
-    """
-    prob: pulp.LpProblem            # 问题对象（求解器从这里取）
-    P_charge: list                  # 充电功率变量（96 个，电网侧 kW）
-    P_discharge: list               # 放电功率变量（96 个，电网侧 kW）
-    SOC: list                       # SOC 变量（97 个，含终值）
-    thr: list                       # 电池侧吞吐表达式（96 个，kWh）
-    degradation_expr: object        # 目标函数里实际计入的衰减成本表达式（可能为 0）
-    n: int                          # 时段数 96
-    dt: float                       # 步长 0.25h
-    cap: float                      # 额定容量 kWh
-    pmax: float                     # 额定功率 kW
-    eta_c: float                    # 充电效率
-    eta_d: float                    # 放电效率
+def _fixed_soc_decomp(
+    soc_val: float,
+    segments: List[Tuple[float, float, float]],
+) -> Tuple[List[float], List[int]]:
+    """把已知 SOC 值分解为分段分量 x_k 与嵌套二进制 b_j（用于常量折叠）。"""
+    rem = soc_val - segments[0][0]
+    xs: List[float] = []
+    for lo, hi, _ in segments:
+        width = hi - lo
+        fill = min(max(rem, 0.0), width)
+        xs.append(fill)
+        rem -= fill
+    bs: List[int] = []
+    for j in range(len(segments) - 1):
+        # 只要后续段有正填充（或本段已满且后续需激活），b_j=1；固定 SOC 处仅需保证约束自洽
+        bs.append(1 if xs[j + 1] > 1e-12 else 0)
+    return xs, bs
+
+
+def _heat_chord_lines(cfg, num_segments: int = HEAT_PWL_SEGMENTS) -> Tuple[np.ndarray, np.ndarray]:
+    """返回产热曲线各段弦线 ``Q >= slope_j * P + intercept_j`` 的 (slopes, intercepts)。"""
+    p_pts, q_pts = heat_pwl_breakpoints(cfg, num_segments)
+    slopes = np.diff(q_pts) / np.diff(p_pts)
+    intercepts = q_pts[:-1] - slopes * p_pts[:-1]
+    return slopes, intercepts
 
 
 class StorageOptimizationAgent:
@@ -114,8 +159,6 @@ class StorageOptimizationAgent:
         include_thermal_constraint: bool = True,
         include_degradation_cost: bool = True,
         dr_signal: Optional[Dict] = None,
-        # 字符串哨兵 "cyclic" 是刻意的（见函数体 `if terminal_soc == "cyclic"`）：
-        # 传 None 表示"不约束终值 SOC"，传 "cyclic" 表示"回到初值"，两者语义不同。
         terminal_soc: Optional[float] | str = "cyclic",
         soc_weighted_degradation: bool = True,
         time_limit_s: int = 120,
@@ -123,544 +166,811 @@ class StorageOptimizationAgent:
         *,
         load_profile_kw: Optional[np.ndarray] = None,
         demand_cap_kw: Optional[float] = None,
+        month_to_date_peak_kw: Optional[float] = None,
+        optimize_demand: Optional[bool] = None,
+        initial_temp_c: Optional[float] = None,
     ) -> ScheduleResult:
-        """
-        执行优化调度
-
-        参数：
-            price_profile: 96点电价曲线 元/kWh
-            （除了下面两个显式开启需量管理的参数外，本模型不接受负荷输入：调度是
-              价格驱动的，负荷只通过需求响应目标与预测链路进入。以前这里挂过一个
-              从未被读取的 `load_profile`，于是所有 `optimize(PRICE, AMB)` 形式的调用
-              都把气温曲线绑到了它上面——气温被静默丢弃、退化成常量 30 ℃，热约束随之放松。
-              现在第 2 个位置参数就是气温，负荷只能走关键字，且只与需量上限配对出现。）
-            ambient_temp_profile: 96点环境温度曲线 ℃
-            initial_soc: 初始SOC
-            include_thermal_constraint: 是否包含热约束
-            include_degradation_cost: 是否包含衰减成本
-            dr_signal: 需求响应信号 {start_idx, end_idx, target_reduction_kw, subsidy_per_kwh}
-            terminal_soc: 终值SOC。"cyclic"（默认）= 等于 initial_soc，代表可持续的日循环；
-                          传 None 表示不加约束（单日口径，会吃掉初始SOC，不可持续）
-            soc_weighted_degradation: True=按SOC区间加权（深充深放惩罚更高，优化器会主动规避）
-                                      False=退化为常数系数近似（求解更快）
-            time_limit_s: 求解时限
-            load_profile_kw: 96点用户负荷 kW。只在启用需量上限时提供。
-            demand_cap_kw: 电网侧取电功率上限 kW（基本电费按最大需量计收时的申报/控制目标）。
-                给了它就加 96 条 `load + P_charge − P_discharge ≤ cap`，不新增变量。
-                动机是实测出来的：只看电价的目标函数会在谷段尾部满功率充电，与早爬坡负荷
-                叠加，把日峰顶高 300~500 kW（内置 7 月：月峰 2399 → 2782 kW），
-                在 1583 号合同需量制下反而多交基本电费。见 `src/utils/demand_charge.py`。
-
-                口径限制（不是实现缺陷）：需量按**整月**最大计收，这里施加的是**每日**上限，
-                比月约束更紧，所以是最优解的下界（可能少赚）。单日模型不知道"月峰"这个概念。
-
-        返回：
-            ScheduleResult
-        """
-        # 四个阶段各是一个私有方法（拆分理由见它们上方的小节注释）。
-        # 这里只做串联，让"入参校验 → 建模 → 求解 → 取结果"的流程一眼可读。
-        load_arr, terminal_soc, ambient_temp_profile = self._prepare_inputs(
-            ambient_temp_profile, terminal_soc, load_profile_kw, demand_cap_kw, initial_soc)
-
-        model = self._build_milp_model(
+        """执行储能日优化调度，返回 ScheduleResult。"""
+        inp = self._prepare_inputs(
             price_profile=price_profile,
             ambient_temp_profile=ambient_temp_profile,
             initial_soc=initial_soc,
             terminal_soc=terminal_soc,
-            include_thermal_constraint=include_thermal_constraint,
             include_degradation_cost=include_degradation_cost,
             dr_signal=dr_signal,
-            soc_weighted_degradation=soc_weighted_degradation,
-            load_arr=load_arr,
+            load_profile_kw=load_profile_kw,
             demand_cap_kw=demand_cap_kw,
-        )
-
-        # ========== 5. 求解 ==========
-        # 优先 HiGHS（比 CBC 快一个量级），不可用时回退 CBC（回退必打 WARNING）
-        # 第一个返回值是 pulp 的数字状态码，判定一律用第二个（字符串），故丢弃。
-        _, solver_status, time_limit_hit = self._solve(
-            model.prob, time_limit_s, mip_gap)
-        solver_status, time_limit_hit = self._check_solver_status(
-            model, solver_status, time_limit_hit, time_limit_s, mip_gap)
-
-        # ========== 6. 提取结果 ==========
-        return self._extract_result(
-            model=model,
-            price_profile=price_profile,
-            ambient_temp_profile=ambient_temp_profile,
-            initial_soc=initial_soc,
-            dr_signal=dr_signal,
-            load_arr=load_arr,
-            demand_cap_kw=demand_cap_kw,
-            solver_status=solver_status,
-            time_limit_hit=time_limit_hit,
+            month_to_date_peak_kw=month_to_date_peak_kw,
+            optimize_demand=optimize_demand,
+            initial_temp_c=initial_temp_c,
+            time_limit_s=time_limit_s,
             mip_gap=mip_gap,
         )
 
-    # ------------------------------------------------------------------ #
-    #  阶段 1：入参准备与校验
-    # ------------------------------------------------------------------ #
-    def _prepare_inputs(
-        self,
-        ambient_temp_profile: Optional[np.ndarray],
-        terminal_soc: Optional[float] | str,
-        load_profile_kw: Optional[np.ndarray],
-        demand_cap_kw: Optional[float],
-        initial_soc: float,
-    ) -> tuple[Optional[np.ndarray], Optional[float], np.ndarray]:
-        """校验成对参数、补默认气温、把终值 SOC 哨兵解成数值。
-
-        返回 `(load_arr, terminal_soc, ambient_temp_profile)`。
-        原先这些散在 optimize() 的前 30 行里，与建模代码交错，看不出"哪些是
-        前置校验、哪些是建模"；拆出来之后 optimize() 只剩流程串联。
-        """
-        if (demand_cap_kw is None) != (load_profile_kw is None):
-            raise ValueError(
-                "demand_cap_kw 与 load_profile_kw 必须成对给出："
-                "没有负荷曲线就无从定义电网取电，只给上限会静默退化成"
-                "对电池净功率的约束（与需量计费无关），只给负荷则上限形同未启用")
-        if demand_cap_kw is not None:
-            load_arr = np.asarray(load_profile_kw, dtype=float)
-            if load_arr.size != self.battery_cfg.num_steps:
-                raise ValueError(
-                    f"load_profile_kw 长度须为 {self.battery_cfg.num_steps}，收到 {load_arr.size}")
-        else:
-            load_arr = None
-
-        n = self.battery_cfg.num_steps  # 96
-        if ambient_temp_profile is None:
-            ambient_temp_profile = np.ones(n) * self.cfg.ambient_temp_c
-
-        # 终值SOC：默认与初值一致，保证日循环可持续。
-        # 这里写成三分支而不是原来的 `if terminal_soc == "cyclic": terminal_soc = initial_soc`：
-        # mypy 无法从 `!= "cyclic"` 推出"剩下的不是 str"，会把 str 一路带进
-        # _build_milp_model（arg-type 报错）；顺便把非法字符串挡在建模之前，
-        # 报错信息比 pulp 内部的类型错误直白得多。
-        resolved_terminal_soc: Optional[float]
-        if terminal_soc == "cyclic":
-            resolved_terminal_soc = initial_soc
-        elif terminal_soc is None:
-            resolved_terminal_soc = None
-        else:
-            try:
-                resolved_terminal_soc = float(terminal_soc)
-            except (TypeError, ValueError) as exc:
-                raise ValueError(
-                    "terminal_soc 只能是 None（不约束终值）、'cyclic'（回到初值）"
-                    f"或一个数值，收到 {terminal_soc!r}") from exc
-
-        return load_arr, resolved_terminal_soc, ambient_temp_profile
-
-    # ------------------------------------------------------------------ #
-    #  阶段 2：建模（变量 / 目标函数 / 约束）
-    # ------------------------------------------------------------------ #
-    def _build_milp_model(
-        self,
-        *,
-        price_profile: np.ndarray,
-        ambient_temp_profile: np.ndarray,
-        initial_soc: float,
-        terminal_soc: Optional[float],
-        include_thermal_constraint: bool,
-        include_degradation_cost: bool,
-        dr_signal: Optional[Dict],
-        soc_weighted_degradation: bool,
-        load_arr: Optional[np.ndarray],
-        demand_cap_kw: Optional[float],
-    ) -> "_MilpModel":
-        """建出完整的 MILP 并返回模型句柄。
-
-        原先这一段（变量、目标函数、六组约束）与求解、取结果同在一个 273 行的
-        `optimize()` 里，改一条约束要在两百多行里定位。拆成方法后，
-        `optimize()` 读起来就是"准备 → 建模 → 求解 → 取结果"四步。
-        """
-        n = self.battery_cfg.num_steps  # 96
-        dt = self.battery_cfg.time_step_hours  # 0.25h
-        cap = self.battery_cfg.rated_capacity_kwh
-        pmax = self.battery_cfg.rated_power_kw
-        eta_c = self.battery_cfg.charge_efficiency
-        eta_d = self.battery_cfg.discharge_efficiency
-
-        # ========== 1. 创建问题 ==========
-        prob = pulp.LpProblem("EnergyStorageScheduling", pulp.LpMaximize)
-
-        # ========== 2. 决策变量 ==========
-        P_charge = [pulp.LpVariable(f"P_charge_{t}", lowBound=0, upBound=pmax) for t in range(n)]
-        P_discharge = [pulp.LpVariable(f"P_discharge_{t}", lowBound=0, upBound=pmax) for t in range(n)]
-        SOC = [pulp.LpVariable(f"SOC_{t}", lowBound=self.battery_cfg.soc_min,
-                               upBound=self.battery_cfg.soc_max) for t in range(n + 1)]
-
-        # ========== 3. 目标函数 ==========
-        arbitrage_revenue = pulp.lpSum([
-            (P_discharge[t] * price_profile[t] - P_charge[t] * price_profile[t]) * dt
-            for t in range(n)
-        ])
-
-        dr_revenue = 0
-        if dr_signal is not None:
-            start_idx, end_idx = dr_signal["start_idx"], dr_signal["end_idx"]
-            subsidy = dr_signal["subsidy_per_kwh"]
-            dr_revenue = pulp.lpSum([
-                P_discharge[t] * subsidy * dt for t in range(start_idx, end_idx)
-            ])
-
-        # ---- 寿命衰减成本 ----
-        # 电池侧吞吐（kWh）：充电存入 P·dt·ηc，放电取出 P·dt/ηd
-        thr = [P_charge[t] * dt * eta_c + P_discharge[t] * dt / eta_d for t in range(n)]
-        # 单位加权吞吐的衰减成本：total_cost / (2 × Cap × cycle_life)
-        # 与 BatteryDegradationModel 中 equivalent_cycles = Σcoeff·|Δsoc| / 2 完全一致
-        unit_cost = self.battery_cfg.total_battery_cost / (2.0 * cap * self.battery_cfg.cycle_life)
-
-        degradation_expr = 0
-        if include_degradation_cost:
-            if soc_weighted_degradation:
-                degradation_expr = self._build_soc_weighted_degradation(
-                    prob, SOC, thr, n, unit_cost)
-            else:
-                coeffs = self.battery_cfg.degradation_coeff
-                avg_coeff = float(np.mean(list(coeffs.values())))
-                degradation_expr = pulp.lpSum([thr[t] * avg_coeff * unit_cost for t in range(n)])
-
-        prob += arbitrage_revenue + dr_revenue - degradation_expr
-
-        # ========== 4. 约束条件 ==========
-        # 4.1 初始 / 终值 SOC
-        prob += SOC[0] == initial_soc
-        if terminal_soc is not None:
-            prob += SOC[n] == terminal_soc
-
-        # 4.2 SOC动态方程
-        for t in range(n):
-            prob += SOC[t + 1] == (
-                SOC[t]
-                + P_charge[t] * dt * eta_c / cap
-                - P_discharge[t] * dt / (eta_d * cap)
+        if highspy is not None:
+            charge_p, discharge_p, soc_val, deg_obj, solver_status, time_limit_hit = (
+                self._solve_highspy(
+                    inp=inp,
+                    include_thermal_constraint=include_thermal_constraint,
+                    include_degradation_cost=include_degradation_cost,
+                    soc_weighted_degradation=soc_weighted_degradation,
+                    time_limit_s=float(time_limit_s),
+                    mip_gap=float(mip_gap),
+                )
+            )
+        else:  # pragma: no cover
+            _log.warning("highspy 不可用，回退 PuLP/CBC（数学模型同源，但求解明显更慢）")
+            charge_p, discharge_p, soc_val, deg_obj, solver_status, time_limit_hit = (
+                self._solve_pulp(
+                    inp=inp,
+                    include_thermal_constraint=include_thermal_constraint,
+                    include_degradation_cost=include_degradation_cost,
+                    soc_weighted_degradation=soc_weighted_degradation,
+                    time_limit_s=int(time_limit_s),
+                    mip_gap=float(mip_gap),
+                )
             )
 
-        # 4.3 功率上限 & 防止同时充放电
-        # 不再用 96 个二进制变量 u 互斥，改为一条线性约束。依据：
-        # 若某时段同时 P_ch>0 且 P_dis>0，把二者同减 min(P_ch, P_dis)：
-        #   - 收益项 (P_dis - P_ch)·price 不变
-        #   - 衰减项 (P_ch·ηc + P_dis/ηd)·cost 严格变小（更好）
-        #   - SOC 轨迹完全不变
-        # 故"同时充放"严格劣于等效净功率，最优解不会取它。
-        # 省掉 96 个二进制后模型显著变小，求解更快。
-        for t in range(n):
-            prob += P_charge[t] + P_discharge[t] <= pmax
-
-        # 4.4 热约束（一阶RC + 产热二次项分段线性化）
-        if include_thermal_constraint:
-            self._add_thermal_constraints(
-                prob, P_charge, P_discharge, ambient_temp_profile, n, dt)
-
-        # 4.5 需求响应约束
-        if dr_signal is not None:
-            start_idx, end_idx = dr_signal["start_idx"], dr_signal["end_idx"]
-            # DR 硬约束加可行性兜底——目标削减超过额定功率时整个 MILP 会
-            # Infeasible 且上层从不检查。此处把要求钳到 pmax（留 0.1% 余量防数值边界），
-            # 并记录告警，让"目标物理上做不到"显性化而不是把求解器逼死。
-            dr_req_kw = float(dr_signal["target_reduction_kw"]) * 0.8
-            if dr_req_kw > pmax * 0.999:
-                _log.warning("DR目标%.0fkW×0.8超过额定功率%.0fkW，已钳制到额定值（原目标不可行）",
-                             dr_signal["target_reduction_kw"], pmax)
-                dr_req_kw = pmax * 0.999
-            for t in range(start_idx, end_idx):
-                prob += P_discharge[t] >= dr_req_kw
-
-        # 4.6 需量上限（基本电费按最大需量计收时才启用）
-        # 电网侧取电 = 负荷 + 充电 − 放电，逐时段钉在上限以内：
-        #   load[t] + P_charge[t] − P_discharge[t] ≤ cap
-        # 96 条线性不等式、不新增变量，所以模型规模几乎不变（实测求解时间与开环同级）。
-        # 为什么必须有这一条：只看电价的目标函数对"月最大需量"完全无感，实测它会在
-        # 谷段尾部满功率充电、与早爬坡负荷叠加，把内置 7 月的月峰从 2399 kW 顶到 2782 kW，
-        # 在 1583 号合同需量制下每月多交 1.9 万元基本电费——详见 src/utils/demand_charge.py。
-        # 显式判 load_arr is not None（上面已保证两者成对出现，语义不变）：
-        # mypy 无法从 `demand_cap_kw is not None` 推出 load_arr 也非空，
-        # 不写这一句它会把 load_arr[t] 判成"对 Optional 取下标"。
-        if demand_cap_kw is not None and load_arr is not None:
-            for t in range(n):
-                prob += (load_arr[t] + P_charge[t] - P_discharge[t] <= demand_cap_kw,
-                         f"demand_cap_{t}")
-
-        return _MilpModel(
-            prob=prob, P_charge=P_charge, P_discharge=P_discharge, SOC=SOC,
-            thr=thr, degradation_expr=degradation_expr, n=n, dt=dt, cap=cap, pmax=pmax,
-            eta_c=eta_c, eta_d=eta_d,
+        return self._build_result(
+            inp=inp,
+            charge_power=charge_p,
+            discharge_power=discharge_p,
+            soc_values=soc_val,
+            deg_obj=deg_obj,
+            solver_status=solver_status,
+            time_limit_hit=time_limit_hit,
+            mip_gap=float(mip_gap),
         )
 
     # ------------------------------------------------------------------ #
-    #  阶段 3：求解状态校验
+    #  阶段 1：严格入参准备与校验
     # ------------------------------------------------------------------ #
-    @staticmethod
-    def _check_solver_status(
-        model: "_MilpModel", solver_status: str, time_limit_hit: bool,
-        time_limit_s: int, mip_gap: float,
-    ):
-        """把求解器状态分成"可用 / 次优但可用 / 必须报错"三类。
+    def _prepare_inputs(
+        self,
+        *,
+        price_profile: np.ndarray,
+        ambient_temp_profile: Optional[np.ndarray],
+        initial_soc: float,
+        terminal_soc: Optional[float] | str,
+        include_degradation_cost: bool,
+        dr_signal: Optional[Dict],
+        load_profile_kw: Optional[np.ndarray],
+        demand_cap_kw: Optional[float],
+        month_to_date_peak_kw: Optional[float],
+        optimize_demand: Optional[bool],
+        initial_temp_c: Optional[float],
+        time_limit_s: int,
+        mip_gap: float,
+    ) -> _ProblemInputs:
+        cfg = self.battery_cfg
+        n = cfg.num_steps
+        pmax = cfg.rated_power_kw
+        soc_min, soc_max = cfg.soc_min, cfg.soc_max
 
-        返回可能被修正过的 `(solver_status, time_limit_hit)`。
-        这一段原先紧跟在 `_solve()` 之后、占 25 行，且引用了建模期的 `P_charge`
-        与 `n` —— 拆出来后它的输入只有模型句柄与状态串，判定逻辑可以单独读。
-        """
-        n = model.n
-        if solver_status == "Infeasible":
-            # Infeasible 时解不存在——此前 pulp.value() 返回 None 直接构造 object 数组，
-            # np.clip 抛错或静默失真。现在显式抛错并携带可读信息。
+        if n <= 0 or cfg.time_step_hours <= 0 or cfg.rated_capacity_kwh <= 0 or pmax <= 0:
+            raise ValueError("电池基本参数（num_steps/time_step_hours/rated_capacity_kwh/rated_power_kw）须为正")
+        if not (0.0 < cfg.charge_efficiency <= 1.0 and 0.0 < cfg.discharge_efficiency <= 1.0):
+            raise ValueError("充放电效率须位于 (0, 1] 区间")
+        if not (0.0 <= soc_min < soc_max <= 1.0):
+            raise ValueError(f"SOC 区间非法：[{soc_min}, {soc_max}]")
+        if time_limit_s <= 0:
+            raise ValueError(f"time_limit_s 须为正数，收到 {time_limit_s!r}")
+        if not (0.0 <= mip_gap < 1.0):
+            raise ValueError(f"mip_gap 须位于 [0, 1) 区间，收到 {mip_gap!r}")
+
+        price = np.asarray(price_profile, dtype=float)
+        if price.ndim != 1 or price.size != n:
+            raise ValueError(f"price_profile 须为长度 {n} 的一维数组，收到 shape={price.shape}")
+        if not np.isfinite(price).all():
+            raise ValueError("price_profile 含 NaN/Inf")
+
+        if ambient_temp_profile is None:
+            ambient = np.full(n, float(self.cfg.ambient_temp_c), dtype=float)
+        else:
+            ambient = np.asarray(ambient_temp_profile, dtype=float)
+            if ambient.ndim != 1 or ambient.size != n:
+                raise ValueError(f"ambient_temp_profile 须为长度 {n} 的一维数组，收到 shape={ambient.shape}")
+            if not np.isfinite(ambient).all():
+                raise ValueError("ambient_temp_profile 含 NaN/Inf")
+
+        dem_cfg = self.cfg.demand
+        opt_demand = bool(dem_cfg.optimize_demand_charge if optimize_demand is None else optimize_demand)
+        if opt_demand and load_profile_kw is None:
+            raise ValueError("启用 optimize_demand 时必须提供 load_profile_kw")
+        if not opt_demand and (demand_cap_kw is None) != (load_profile_kw is None):
+            raise ValueError(
+                "demand_cap_kw 与 load_profile_kw 必须成对给出："
+                "没有负荷曲线就无从定义电网取电，只给上限会静默退化成"
+                "对电池净功率的约束（与需量计费无关），只给负荷则上限形同未启用"
+            )
+        cap_val: Optional[float] = None
+        load_arr: Optional[np.ndarray] = None
+        if load_profile_kw is not None:
+            arr = np.asarray(load_profile_kw, dtype=float)
+            if arr.ndim != 1 or arr.size != n:
+                raise ValueError(f"load_profile_kw 长度须为 {n}，收到 {arr.size}")
+            if not np.isfinite(arr).all():
+                raise ValueError("load_profile_kw 含 NaN/Inf")
+            load_arr = arr
+        if demand_cap_kw is not None:
+            raw_cap = float(demand_cap_kw)
+            if not math.isfinite(raw_cap) or raw_cap <= 0.0:
+                raise ValueError(f"demand_cap_kw 须为正有限数，收到 {demand_cap_kw!r}")
+            cap_val = raw_cap
+        mtd_peak = 0.0 if month_to_date_peak_kw is None else float(month_to_date_peak_kw)
+        if not math.isfinite(mtd_peak) or mtd_peak < 0.0:
+            raise ValueError(f"month_to_date_peak_kw 须为非负有限数，收到 {month_to_date_peak_kw!r}")
+        if opt_demand and dem_cfg.demand_penalty_weight < 0.0:
+            raise ValueError(f"demand_penalty_weight 须为非负，收到 {dem_cfg.demand_penalty_weight!r}")
+        band_kw = (
+            dem_cfg.over_contract_band * effective_contract_kw(dem_cfg)
+            if dem_cfg.mode == "contract"
+            else 0.0
+        )
+
+        init_soc = float(initial_soc)
+        if not math.isfinite(init_soc) or not (soc_min - 1e-9 <= init_soc <= soc_max + 1e-9):
+            raise ValueError(f"initial_soc={initial_soc!r} 超出允许区间 [{soc_min}, {soc_max}]")
+        init_soc = min(max(init_soc, soc_min), soc_max)
+
+        resolved_term: Optional[float]
+        if terminal_soc == "cyclic":
+            resolved_term = init_soc
+        elif terminal_soc is None:
+            resolved_term = None
+        elif isinstance(terminal_soc, bool):
+            raise ValueError(f"terminal_soc 不能是布尔值，收到 {terminal_soc!r}")
+        else:
+            try:
+                resolved_term = float(terminal_soc)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    "terminal_soc 只能是 None（不约束终值）、'cyclic'（回到初值）"
+                    f"或一个数值，收到 {terminal_soc!r}"
+                ) from exc
+            if not math.isfinite(resolved_term) or not (soc_min - 1e-9 <= resolved_term <= soc_max + 1e-9):
+                raise ValueError(f"terminal_soc={resolved_term!r} 超出允许区间 [{soc_min}, {soc_max}]")
+            resolved_term = min(max(resolved_term, soc_min), soc_max)
+
+        has_dr = dr_signal is not None
+        dr_start = dr_end = 0
+        dr_req_kw = 0.0
+        dr_subsidy = 0.0
+        dr_type = ""
+        if dr_signal is not None:
+            raw_s, raw_e = dr_signal["start_idx"], dr_signal["end_idx"]
+            if isinstance(raw_s, bool) or isinstance(raw_e, bool):
+                raise ValueError("dr_signal start_idx/end_idx 须为整数")
+            dr_start, dr_end = int(raw_s), int(raw_e)
+            if not (0 <= dr_start < dr_end <= n):
+                raise ValueError(f"dr_signal 索引越界：[{dr_start}, {dr_end})，有效范围 [0, {n}]")
+            dr_subsidy = float(dr_signal["subsidy_per_kwh"])
+            if not math.isfinite(dr_subsidy) or dr_subsidy < 0.0:
+                raise ValueError(f"dr_signal subsidy_per_kwh 须为非负有限数，收到 {dr_subsidy!r}")
+            target_kw = float(dr_signal["target_reduction_kw"])
+            if not math.isfinite(target_kw) or target_kw < 0.0:
+                raise ValueError(f"dr_signal target_reduction_kw 须为非负有限数，收到 {target_kw!r}")
+            raw_type = str(dr_signal.get("dr_type") or "peak_shaving")
+            if raw_type not in ("peak_shaving", "valley_filling", "reserve"):
+                raise ValueError(f"未知 dr_type={raw_type!r}")
+            dr_type = "valley_filling" if raw_type == "valley_filling" else "peak_shaving"
+            dr_req_kw = target_kw * 0.8
+            if dr_req_kw > pmax * 0.999:
+                _log.warning(
+                    "DR目标%.0fkW×0.8超过额定功率%.0fkW，已钳制到额定值（原目标不可行）",
+                    target_kw,
+                    pmax,
+                )
+                dr_req_kw = pmax * 0.999
+
+        # 按需互斥二进制：仅 DR 窗口、负电价或关闭衰减成本时需要
+        if not include_degradation_cost:
+            mutex_steps = list(range(n))
+        else:
+            mset = {t for t in range(n) if price[t] < 0.0}
+            if has_dr:
+                mset.update(range(dr_start, dr_end))
+            mutex_steps = sorted(mset)
+
+        segments = soc_degradation_segments(cfg, clip_to_window=True)
+        init_temp: Optional[float] = None
+        if initial_temp_c is not None:
+            init_temp = float(initial_temp_c)
+            if not math.isfinite(init_temp):
+                raise ValueError(f"initial_temp_c 须为有限数，收到 {initial_temp_c!r}")
+        return _ProblemInputs(
+            price=price,
+            ambient=ambient,
+            initial_soc=init_soc,
+            terminal_soc=resolved_term,
+            load_arr=load_arr,
+            demand_cap_kw=cap_val,
+            dr_start=dr_start,
+            dr_end=dr_end,
+            dr_req_kw=dr_req_kw,
+            dr_subsidy=dr_subsidy,
+            dr_type=dr_type,
+            has_dr=has_dr,
+            mutex_steps=mutex_steps,
+            segments=segments,
+            optimize_demand=opt_demand,
+            month_to_date_peak_kw=mtd_peak,
+            demand_mode=dem_cfg.mode,
+            demand_price=float(dem_cfg.demand_price_yuan_per_kw_month),
+            demand_band_kw=float(band_kw),
+            demand_over_mult=float(dem_cfg.over_band_price_multiplier),
+            demand_weight=float(dem_cfg.demand_penalty_weight),
+            initial_temp_c=init_temp,
+        )
+
+    # ------------------------------------------------------------------ #
+    #  阶段 2A：直连 HiGHS + CSC 批量建模（主力路径）
+    # ------------------------------------------------------------------ #
+    def _solve_highspy(
+        self,
+        *,
+        inp: _ProblemInputs,
+        include_thermal_constraint: bool,
+        include_degradation_cost: bool,
+        soc_weighted_degradation: bool,
+        time_limit_s: float,
+        mip_gap: float,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float, str, bool]:
+        cfg = self.battery_cfg
+        n = cfg.num_steps
+        dt = cfg.time_step_hours
+        cap = cfg.rated_capacity_kwh
+        pmax = cfg.rated_power_kw
+        eta_c = cfg.charge_efficiency
+        eta_d = cfg.discharge_efficiency
+        unit_cost = cfg.total_battery_cost / (2.0 * cap * cfg.cycle_life)
+        inf = highspy.kHighsInf
+
+        # -------- 变量索引分配 --------
+        off = 0
+        idx_pc = list(range(off, off + n))
+        off += n
+        idx_pd = list(range(off, off + n))
+        off += n
+        idx_soc = list(range(off, off + n + 1))
+        off += n + 1
+
+        idx_t_batt: List[int] = []
+        idx_q: List[int] = []
+        if include_thermal_constraint:
+            idx_t_batt = list(range(off, off + n + 1))
+            off += n + 1
+            idx_q = list(range(off, off + n))
+            off += n
+
+        use_seg_deg = include_degradation_cost and soc_weighted_degradation
+        segs = inp.segments
+        k_cnt = len(segs)
+        widths = [hi - lo for lo, hi, _ in segs]
+        coeffs = [c for _, _, c in segs]
+
+        idx_x: List[List[int]] = []
+        idx_b: List[List[int]] = []
+        idx_dxp: List[List[int]] = []
+        idx_dxm: List[List[int]] = []
+        if use_seg_deg:
+            idx_x = [[off + k_cnt * t + k for k in range(k_cnt)] for t in range(n + 1)]
+            off += k_cnt * (n + 1)
+            # 常量折叠：t=0 固定，若 terminal_soc 非空则 t=n 也固定
+            if k_cnt >= 2:
+                idx_b = []
+                for t in range(n + 1):
+                    if t == 0 or (t == n and inp.terminal_soc is not None):
+                        idx_b.append([])
+                    else:
+                        idx_b.append(list(range(off, off + (k_cnt - 1))))
+                        off += k_cnt - 1
+            idx_dxp = [[off + k_cnt * t + k for k in range(k_cnt)] for t in range(n)]
+            off += k_cnt * n
+            idx_dxm = [[off + k_cnt * t + k for k in range(k_cnt)] for t in range(n)]
+            off += k_cnt * n
+
+        idx_u: Dict[int, int] = {}
+        for t in inp.mutex_steps:
+            idx_u[t] = off
+            off += 1
+
+        use_dem_epigraph = (
+            inp.optimize_demand
+            and inp.load_arr is not None
+            and inp.demand_mode in ("actual", "contract")
+        )
+        idx_d_new: Optional[int] = None
+        idx_o_new: Optional[int] = None
+        if use_dem_epigraph:
+            idx_d_new = off
+            off += 1
+            if inp.demand_mode == "contract":
+                idx_o_new = off
+                off += 1
+
+        nvar = off
+        col_lb = np.zeros(nvar, dtype=float)
+        col_ub = np.full(nvar, inf, dtype=float)
+        col_cost = np.zeros(nvar, dtype=float)
+        integrality = [highspy.HighsVarType.kContinuous] * nvar
+
+        # -------- 变量边界与目标系数 --------
+        col_ub[idx_pc] = pmax
+        col_ub[idx_pd] = pmax
+        col_cost[idx_pc] = -inp.price * dt
+        col_cost[idx_pd] = inp.price * dt
+
+        if inp.has_dr:
+            for t in range(inp.dr_start, inp.dr_end):
+                if inp.dr_type == "valley_filling":
+                    col_cost[idx_pc[t]] += inp.dr_subsidy * dt
+                    col_lb[idx_pc[t]] = inp.dr_req_kw
+                else:
+                    col_cost[idx_pd[t]] += inp.dr_subsidy * dt
+                    col_lb[idx_pd[t]] = inp.dr_req_kw
+
+        if include_degradation_cost and not soc_weighted_degradation:
+            avg_coeff = float(np.mean(list(cfg.degradation_coeff.values())))
+            col_cost[idx_pc] -= dt * eta_c * avg_coeff * unit_cost
+            col_cost[idx_pd] -= (dt / eta_d) * avg_coeff * unit_cost
+
+        col_lb[idx_soc] = cfg.soc_min
+        col_ub[idx_soc] = cfg.soc_max
+        col_lb[idx_soc[0]] = col_ub[idx_soc[0]] = inp.initial_soc
+        if inp.terminal_soc is not None:
+            col_lb[idx_soc[n]] = col_ub[idx_soc[n]] = inp.terminal_soc
+
+        if include_thermal_constraint:
+            t_lb = min(-60.0, float(np.min(inp.ambient)) - 10.0)
+            col_lb[idx_t_batt] = t_lb
+            col_ub[idx_t_batt] = cfg.temp_normal_max
+            # 起始温度若已超正常上限，交由求解器统一判 Infeasible（此处若强改边界会被 clamp）
+            t_start = float(inp.ambient[0] if inp.initial_temp_c is None else inp.initial_temp_c)
+            if t_start > cfg.temp_normal_max + 1e-9:
+                raise ValueError(
+                    f"MILP 求解结果不可行（Infeasible）：初始电池温度 {t_start:.2f}℃ "
+                    f"已超过正常上限 {cfg.temp_normal_max:.2f}℃"
+                )
+            col_lb[idx_t_batt[0]] = col_ub[idx_t_batt[0]] = t_start
+
+        if use_seg_deg:
+            x0, _ = _fixed_soc_decomp(inp.initial_soc, segs)
+            xn = _fixed_soc_decomp(inp.terminal_soc, segs)[0] if inp.terminal_soc is not None else None
+            for t in range(n + 1):
+                for k in range(k_cnt):
+                    col_ub[idx_x[t][k]] = widths[k]
+                if t == 0:
+                    for k in range(k_cnt):
+                        col_lb[idx_x[0][k]] = col_ub[idx_x[0][k]] = x0[k]
+                elif t == n and xn is not None:
+                    for k in range(k_cnt):
+                        col_lb[idx_x[n][k]] = col_ub[idx_x[n][k]] = xn[k]
+                elif k_cnt >= 2:
+                    for j in range(k_cnt - 1):
+                        col_ub[idx_b[t][j]] = 1.0
+                        integrality[idx_b[t][j]] = highspy.HighsVarType.kInteger
+            for t in range(n):
+                for k in range(k_cnt):
+                    col_ub[idx_dxp[t][k]] = widths[k]
+                    col_ub[idx_dxm[t][k]] = widths[k]
+                    c_deg = -float(cap * coeffs[k] * unit_cost)
+                    col_cost[idx_dxp[t][k]] = c_deg
+                    col_cost[idx_dxm[t][k]] = c_deg
+
+        for u_col in idx_u.values():
+            col_ub[u_col] = 1.0
+            integrality[u_col] = highspy.HighsVarType.kInteger
+
+        if use_dem_epigraph and idx_d_new is not None:
+            col_lb[idx_d_new] = inp.month_to_date_peak_kw
+            if inp.demand_mode == "actual":
+                col_cost[idx_d_new] = -inp.demand_weight * inp.demand_price
+            elif idx_o_new is not None:
+                col_lb[idx_o_new] = 0.0
+                col_cost[idx_o_new] = -inp.demand_weight * inp.demand_over_mult * inp.demand_price
+
+        # -------- 稀疏约束矩阵装配 --------
+        rows: List[int] = []
+        cols: List[int] = []
+        vals: List[float] = []
+        row_lb: List[float] = []
+        row_ub: List[float] = []
+        r = 0
+
+        def add_row(lb: float, ub: float, c_list: List[int], v_list: List[float]) -> None:
+            nonlocal r
+            rows.extend([r] * len(c_list))
+            cols.extend(c_list)
+            vals.extend(v_list)
+            row_lb.append(lb)
+            row_ub.append(ub)
+            r += 1
+
+        c_chg = -dt * eta_c / cap
+        c_dis = dt / (eta_d * cap)
+
+        if include_thermal_constraint:
+            slopes, intercepts = _heat_chord_lines(cfg, HEAT_PWL_SEGMENTS)
+            c_j = cfg.thermal_capacity_kj_k * 1000.0
+            heat_coeff = dt * 3600.0 / c_j
+            diss_coeff = dt * 3600.0 / (cfg.thermal_resistance_k_w * c_j)
+        else:
+            slopes = intercepts = np.empty(0)
+            heat_coeff = diss_coeff = 0.0
+
+        for t in range(n):
+            # SOC 动态方程
+            add_row(0.0, 0.0, [idx_soc[t + 1], idx_soc[t], idx_pc[t], idx_pd[t]], [1.0, -1.0, c_chg, c_dis])
+            # 功率上限
+            add_row(-inf, pmax, [idx_pc[t], idx_pd[t]], [1.0, 1.0])
+            # 按需互斥二进制（DR / 负电价 / 无衰减）
+            if t in idx_u:
+                u_col = idx_u[t]
+                add_row(-inf, pmax, [idx_pc[t], u_col], [1.0, pmax])
+                add_row(-inf, 0.0, [idx_pd[t], u_col], [1.0, -pmax])
+            # 热约束（弦上连续上镜图）
+            if include_thermal_constraint:
+                for j in range(len(slopes)):
+                    s_j = float(slopes[j])
+                    add_row(float(intercepts[j]), inf, [idx_q[t], idx_pc[t], idx_pd[t]], [1.0, -s_j, -s_j])
+                add_row(
+                    float(diss_coeff * inp.ambient[t]),
+                    float(diss_coeff * inp.ambient[t]),
+                    [idx_t_batt[t + 1], idx_t_batt[t], idx_q[t]],
+                    [1.0, -(1.0 - diss_coeff), -heat_coeff],
+                )
+            # 分段积分吞吐方程
+            if use_seg_deg:
+                for k in range(k_cnt):
+                    add_row(
+                        0.0,
+                        0.0,
+                        [idx_x[t + 1][k], idx_x[t][k], idx_dxp[t][k], idx_dxm[t][k]],
+                        [1.0, -1.0, -1.0, 1.0],
+                    )
+            # 需量上限
+            if inp.demand_cap_kw is not None and inp.load_arr is not None:
+                add_row(-inf, float(inp.demand_cap_kw - inp.load_arr[t]), [idx_pc[t], idx_pd[t]], [1.0, -1.0])
+            # 月度最大需量联合优化 epigraph：d_new - pc[t] + pd[t] >= load[t]
+            if use_dem_epigraph and idx_d_new is not None and inp.load_arr is not None:
+                add_row(float(inp.load_arr[t]), inf, [idx_d_new, idx_pc[t], idx_pd[t]], [1.0, -1.0, 1.0])
+
+        if use_dem_epigraph and idx_d_new is not None and idx_o_new is not None:
+            # 合同制超额部分：o_new - d_new >= -band_kw
+            add_row(-inp.demand_band_kw, inf, [idx_o_new, idx_d_new], [1.0, -1.0])
+
+        if use_seg_deg:
+            soc_base = segs[0][0]
+            for t in range(n + 1):
+                if t == 0 or (t == n and inp.terminal_soc is not None):
+                    continue
+                add_row(soc_base, soc_base, [idx_soc[t]] + idx_x[t], [1.0] + [-1.0] * k_cnt)
+                for j in range(k_cnt - 1):
+                    bj = idx_b[t][j]
+                    add_row(0.0, inf, [idx_x[t][j], bj], [1.0, -widths[j]])
+                    add_row(-inf, 0.0, [idx_x[t][j + 1], bj], [1.0, -widths[j + 1]])
+                    if j >= 1:
+                        add_row(-inf, 0.0, [bj, idx_b[t][j - 1]], [1.0, -1.0])
+
+        mat = sparse.csc_matrix((np.asarray(vals, dtype=float), (rows, cols)), shape=(r, nvar))
+        lp = highspy.HighsLp()
+        lp.num_col_ = nvar
+        lp.num_row_ = r
+        lp.sense_ = highspy.ObjSense.kMaximize
+        lp.col_cost_ = col_cost
+        lp.col_lower_ = col_lb
+        lp.col_upper_ = col_ub
+        lp.row_lower_ = np.asarray(row_lb, dtype=float)
+        lp.row_upper_ = np.asarray(row_ub, dtype=float)
+        lp.integrality_ = integrality
+        lp.a_matrix_.format_ = highspy.MatrixFormat.kColwise
+        lp.a_matrix_.start_ = mat.indptr
+        lp.a_matrix_.index_ = mat.indices
+        lp.a_matrix_.value_ = mat.data
+
+        h = highspy.Highs()
+        h.setOptionValue("output_flag", False)
+        h.setOptionValue("mip_rel_gap", mip_gap)
+        h.setOptionValue("time_limit", time_limit_s)
+        # threads=1：由上层 ThreadPoolExecutor 精确控制物理核并发，避免线程过度订阅
+        h.setOptionValue("threads", 1)
+        h.setOptionValue("random_seed", 42)
+        h.passModel(lp)
+        h.run()
+
+        ms = h.getModelStatus()
+        info = h.getInfo()
+        primal_ok = info.primal_solution_status == highspy.SolutionStatus.kSolutionStatusFeasible
+        time_limit_hit = False
+
+        if ms == highspy.HighsModelStatus.kOptimal:
+            status_str = "Optimal"
+        elif ms == highspy.HighsModelStatus.kInfeasible:
             raise ValueError(
                 "MILP 求解结果不可行（Infeasible）：请检查 DR 目标功率是否超过额定功率、"
                 "SOC 区间/终值约束是否自洽、热约束是否过严、"
-                "需量上限是否低于负荷峰值减去可放电能力（cap − max(load) 为负时靠放电也顶不住）")
-        if solver_status in ("Undefined", "Not Solved"):
-            # 有可行 incumbent（CBC/HiGHS 超时但已找到可行解）→ 降级为次优解继续；
-            # 完全无解 → 显式报错，绝不静默用垃圾解
-            _has_incumbent = any(pulp.value(model.P_charge[t]) is not None for t in range(n))
-            if _has_incumbent:
-                _log.warning("MILP 未证明最优（status=%s, 时限=%ss），使用可行次优解并显著标注",
-                             solver_status, time_limit_s)
-                return "Stopped (time limit, feasible incumbent)", True
-            raise ValueError(
-                f"MILP 未能求出任何可行解（状态: {solver_status}）：时限 {time_limit_s}s 内"
-                "模型未找到可行解，请放宽求解时限（time_limit_s）或减小约束强度")
-        if solver_status != "Optimal":
-            # Stopped 等状态（时限/ gap 提前停止但拿到可行解）：可用但必须显著标注为次优
-            _log.warning("MILP 非最优解：status=%s（时限=%ss, gap=%s%%），结果为次优解",
-                         solver_status, time_limit_s, mip_gap * 100)
-            return solver_status, True
-        return solver_status, time_limit_hit
+                "需量上限是否低于负荷峰值减去可放电能力"
+            )
+        elif ms == highspy.HighsModelStatus.kTimeLimit:
+            if not primal_ok:
+                raise ValueError(
+                    f"MILP 未能求出任何可行解（状态: TimeLimit）：时限 {time_limit_s}s 内未找到可行解"
+                )
+            _log.warning("MILP 命中时限（%.1fs），使用可行次优解并标注", time_limit_s)
+            status_str = "Stopped (time limit, feasible incumbent)"
+            time_limit_hit = True
+        else:
+            if not primal_ok:
+                raise ValueError(f"MILP 未能求出任何可行解（状态: {ms.name}）")
+            _log.warning("MILP 非最优解：status=%s，使用可行次优解并标注", ms.name)
+            status_str = ms.name
+            time_limit_hit = True
+
+        sol = np.asarray(h.getSolution().col_value, dtype=float)
+        charge_p = np.maximum(sol[idx_pc], 0.0)
+        discharge_p = np.maximum(sol[idx_pd], 0.0)
+        soc_val = np.clip(sol[idx_soc], 0.0, 1.0)
+
+        deg_obj = 0.0
+        if use_seg_deg:
+            for t in range(n):
+                for k in range(k_cnt):
+                    deg_obj += (sol[idx_dxp[t][k]] + sol[idx_dxm[t][k]]) * cap * coeffs[k] * unit_cost
+        elif include_degradation_cost:
+            avg_coeff = float(np.mean(list(cfg.degradation_coeff.values())))
+            deg_obj = float(np.sum(charge_p * dt * eta_c + discharge_p * dt / eta_d) * avg_coeff * unit_cost)
+
+        return charge_p, discharge_p, soc_val, float(deg_obj), status_str, time_limit_hit
 
     # ------------------------------------------------------------------ #
-    #  阶段 4：结果提取与后验核算
+    #  阶段 2B：PuLP 回退路径（与 highspy 路径数学模型完全同源）
     # ------------------------------------------------------------------ #
-    def _extract_result(
+    def _solve_pulp(
         self,
         *,
-        model: "_MilpModel",
-        price_profile: np.ndarray,
-        ambient_temp_profile: np.ndarray,
-        initial_soc: float,
-        dr_signal: Optional[Dict],
-        load_arr: Optional[np.ndarray],
-        demand_cap_kw: Optional[float],
+        inp: _ProblemInputs,
+        include_thermal_constraint: bool,
+        include_degradation_cost: bool,
+        soc_weighted_degradation: bool,
+        time_limit_s: int,
+        mip_gap: float,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float, str, bool]:  # pragma: no cover
+        cfg = self.battery_cfg
+        n = cfg.num_steps
+        dt = cfg.time_step_hours
+        cap = cfg.rated_capacity_kwh
+        pmax = cfg.rated_power_kw
+        eta_c = cfg.charge_efficiency
+        eta_d = cfg.discharge_efficiency
+        unit_cost = cfg.total_battery_cost / (2.0 * cap * cfg.cycle_life)
+
+        prob = pulp.LpProblem("EnergyStorageScheduling", pulp.LpMaximize)
+        P_charge = [pulp.LpVariable(f"P_charge_{t}", lowBound=0, upBound=pmax) for t in range(n)]
+        P_discharge = [pulp.LpVariable(f"P_discharge_{t}", lowBound=0, upBound=pmax) for t in range(n)]
+        SOC = [pulp.LpVariable(f"SOC_{t}", lowBound=cfg.soc_min, upBound=cfg.soc_max) for t in range(n + 1)]
+
+        arb_expr = pulp.lpSum([(P_discharge[t] - P_charge[t]) * float(inp.price[t]) * dt for t in range(n)])
+        dr_expr: object = 0
+        if inp.has_dr:
+            if inp.dr_type == "valley_filling":
+                dr_expr = pulp.lpSum([P_charge[t] * inp.dr_subsidy * dt for t in range(inp.dr_start, inp.dr_end)])
+                for t in range(inp.dr_start, inp.dr_end):
+                    prob += P_charge[t] >= inp.dr_req_kw
+            else:
+                dr_expr = pulp.lpSum([P_discharge[t] * inp.dr_subsidy * dt for t in range(inp.dr_start, inp.dr_end)])
+                for t in range(inp.dr_start, inp.dr_end):
+                    prob += P_discharge[t] >= inp.dr_req_kw
+
+        deg_expr: object = 0
+        if include_degradation_cost and soc_weighted_degradation:
+            segs = inp.segments
+            k_cnt = len(segs)
+            widths = [hi - lo for lo, hi, _ in segs]
+            coeffs = [c for _, _, c in segs]
+            x = [[pulp.LpVariable(f"x_{t}_{k}", lowBound=0, upBound=widths[k]) for k in range(k_cnt)]
+                 for t in range(n + 1)]
+            dxp = [[pulp.LpVariable(f"dxp_{t}_{k}", lowBound=0, upBound=widths[k]) for k in range(k_cnt)]
+                   for t in range(n)]
+            dxm = [[pulp.LpVariable(f"dxm_{t}_{k}", lowBound=0, upBound=widths[k]) for k in range(k_cnt)]
+                   for t in range(n)]
+            x0, _ = _fixed_soc_decomp(inp.initial_soc, segs)
+            xn = _fixed_soc_decomp(inp.terminal_soc, segs)[0] if inp.terminal_soc is not None else None
+            for k in range(k_cnt):
+                prob += x[0][k] == x0[k]
+                if xn is not None:
+                    prob += x[n][k] == xn[k]
+            for t in range(n + 1):
+                if t == 0 or (t == n and xn is not None):
+                    continue
+                prob += SOC[t] == segs[0][0] + pulp.lpSum(x[t])
+                prev_b = None
+                for j in range(k_cnt - 1):
+                    bj = pulp.LpVariable(f"b_{t}_{j}", cat="Binary")
+                    prob += x[t][j] >= widths[j] * bj
+                    prob += x[t][j + 1] <= widths[j + 1] * bj
+                    if prev_b is not None:
+                        prob += bj <= prev_b
+                    prev_b = bj
+            terms = []
+            for t in range(n):
+                for k in range(k_cnt):
+                    prob += x[t + 1][k] - x[t][k] == dxp[t][k] - dxm[t][k]
+                    terms.append((dxp[t][k] + dxm[t][k]) * (cap * coeffs[k] * unit_cost))
+            deg_expr = pulp.lpSum(terms)
+        elif include_degradation_cost:
+            avg_coeff = float(np.mean(list(cfg.degradation_coeff.values())))
+            deg_expr = pulp.lpSum([
+                (P_charge[t] * dt * eta_c + P_discharge[t] * dt / eta_d) * avg_coeff * unit_cost
+                for t in range(n)
+            ])
+
+        dem_expr: object = 0
+        use_dem_epigraph = (
+            inp.optimize_demand
+            and inp.load_arr is not None
+            and inp.demand_mode in ("actual", "contract")
+        )
+        d_new_var = None
+        if use_dem_epigraph:
+            d_new_var = pulp.LpVariable("D_new", lowBound=inp.month_to_date_peak_kw)
+            if inp.demand_mode == "actual":
+                dem_expr = inp.demand_weight * inp.demand_price * (d_new_var - inp.month_to_date_peak_kw)
+            else:
+                o_new_var = pulp.LpVariable("O_new", lowBound=0.0)
+                prob += o_new_var >= d_new_var - inp.demand_band_kw
+                o_mtd = max(0.0, inp.month_to_date_peak_kw - inp.demand_band_kw)
+                dem_expr = inp.demand_weight * inp.demand_over_mult * inp.demand_price * (o_new_var - o_mtd)
+
+        prob += arb_expr + dr_expr - deg_expr - dem_expr
+        prob += SOC[0] == inp.initial_soc
+        if inp.terminal_soc is not None:
+            prob += SOC[n] == inp.terminal_soc
+
+        mutex_set = set(inp.mutex_steps)
+        if include_thermal_constraint:
+            t_start = float(inp.ambient[0] if inp.initial_temp_c is None else inp.initial_temp_c)
+            if t_start > cfg.temp_normal_max + 1e-9:
+                raise ValueError(
+                    f"MILP 求解结果不可行（Infeasible）：初始电池温度 {t_start:.2f}℃ "
+                    f"已超过正常上限 {cfg.temp_normal_max:.2f}℃"
+                )
+            slopes, intercepts = _heat_chord_lines(cfg, HEAT_PWL_SEGMENTS)
+            t_lb = min(-60.0, float(np.min(inp.ambient)) - 10.0)
+            T_batt = [pulp.LpVariable(f"T_batt_{t}", lowBound=t_lb, upBound=cfg.temp_normal_max) for t in range(n + 1)]
+            Q_var = [pulp.LpVariable(f"Q_{t}", lowBound=0) for t in range(n)]
+            prob += T_batt[0] == t_start
+            c_j = cfg.thermal_capacity_kj_k * 1000.0
+            heat_coeff = dt * 3600.0 / c_j
+            diss_coeff = dt * 3600.0 / (cfg.thermal_resistance_k_w * c_j)
+        else:
+            slopes = intercepts = np.empty(0)
+            T_batt = Q_var = []
+            heat_coeff = diss_coeff = 0.0
+
+        for t in range(n):
+            prob += SOC[t + 1] == SOC[t] + P_charge[t] * dt * eta_c / cap - P_discharge[t] * dt / (eta_d * cap)
+            prob += P_charge[t] + P_discharge[t] <= pmax
+            if t in mutex_set:
+                u = pulp.LpVariable(f"u_{t}", cat="Binary")
+                prob += P_charge[t] <= pmax * (1 - u)
+                prob += P_discharge[t] <= pmax * u
+            if include_thermal_constraint:
+                for j in range(len(slopes)):
+                    prob += Q_var[t] >= float(slopes[j]) * (P_charge[t] + P_discharge[t]) + float(intercepts[j])
+                prob += T_batt[t + 1] == T_batt[t] + heat_coeff * Q_var[t] - diss_coeff * (
+                    T_batt[t] - float(inp.ambient[t])
+                )
+            if inp.demand_cap_kw is not None and inp.load_arr is not None:
+                prob += float(inp.load_arr[t]) + P_charge[t] - P_discharge[t] <= inp.demand_cap_kw
+            if d_new_var is not None and inp.load_arr is not None:
+                prob += d_new_var >= float(inp.load_arr[t]) + P_charge[t] - P_discharge[t]
+
+        time_limit_hit = False
+        try:
+            status = prob.solve(pulp.PULP_CBC_CMD(msg=0, timeLimit=time_limit_s, gapRel=mip_gap))
+        except TypeError:
+            status = prob.solve(pulp.PULP_CBC_CMD(msg=0, timeLimit=time_limit_s))
+        status_str = pulp.LpStatus[status]
+        if status_str == "Infeasible":
+            raise ValueError("MILP 求解结果不可行（Infeasible）")
+        if status_str in ("Undefined", "Not Solved"):
+            if any(pulp.value(P_charge[t]) is not None for t in range(n)):
+                status_str = "Stopped (time limit, feasible incumbent)"
+                time_limit_hit = True
+            else:
+                raise ValueError(f"MILP 未能求出任何可行解（状态: {status_str}）")
+        elif status_str != "Optimal":
+            time_limit_hit = True
+
+        charge_p = np.maximum(np.array([pulp.value(P_charge[t]) or 0.0 for t in range(n)]), 0.0)
+        discharge_p = np.maximum(np.array([pulp.value(P_discharge[t]) or 0.0 for t in range(n)]), 0.0)
+        soc_val = np.clip(np.array([pulp.value(SOC[t]) or 0.0 for t in range(n + 1)]), 0.0, 1.0)
+        deg_obj = float(pulp.value(deg_expr) or 0.0) if not isinstance(deg_expr, (int, float)) else float(deg_expr)
+        return charge_p, discharge_p, soc_val, deg_obj, status_str, time_limit_hit
+
+    # ------------------------------------------------------------------ #
+    #  阶段 3：结果装配与后验自检
+    # ------------------------------------------------------------------ #
+    def _build_result(
+        self,
+        *,
+        inp: _ProblemInputs,
+        charge_power: np.ndarray,
+        discharge_power: np.ndarray,
+        soc_values: np.ndarray,
+        deg_obj: float,
         solver_status: str,
         time_limit_hit: bool,
         mip_gap: float,
     ) -> ScheduleResult:
-        """从求解结果取出功率/SOC，做后验热仿真与衰减核算，组装 ScheduleResult。"""
-        n, dt, cap = model.n, model.dt, model.cap
-        P_charge, P_discharge, SOC = model.P_charge, model.P_discharge, model.SOC
-
-        charge_power = np.array([pulp.value(P_charge[t]) or 0.0 for t in range(n)])
-        discharge_power = np.array([pulp.value(P_discharge[t]) or 0.0 for t in range(n)])
-        # 此行原本是全函数唯一没写 `or 0.0` 的提取——求解异常时 value() 返回
-        # None，np.array 得到 object 数组，后续 np.clip 抛错或静默失真
-        soc_values = np.array([pulp.value(SOC[t]) or 0.0 for t in range(n + 1)])
-
-        charge_power = np.maximum(charge_power, 0)
-        discharge_power = np.maximum(discharge_power, 0)
-        soc_values = np.clip(soc_values, 0, 1)
-
+        dt = self.battery_cfg.time_step_hours
+        cap = self.battery_cfg.rated_capacity_kwh
         net_power = discharge_power - charge_power
 
         charge_energy = float(np.sum(charge_power) * dt)
         discharge_energy = float(np.sum(discharge_power) * dt)
-        arbitrage_rev = float(np.sum((discharge_power * price_profile - charge_power * price_profile) * dt))
+        arbitrage_rev = float(np.sum(net_power * inp.price * dt))
 
-        # 后验仿真电池温度（与 MILP 内同一套一阶RC模型）
         thermal_result = self.thermal_model.simulate_full_day(
-            net_power, ambient_temp_profile,
-            initial_temp=ambient_temp_profile[0],
-            initial_soc=initial_soc,
+            net_power,
+            inp.ambient,
+            initial_temp=float(inp.ambient[0] if inp.initial_temp_c is None else inp.initial_temp_c),
+            initial_soc=inp.initial_soc,
         )
-        battery_temp = thermal_result["temperature_c"]
-        max_temp = thermal_result["max_temperature_c"]
-
-        # 后验衰减（SOC区间加权，与优化目标同源）
         deg_result = self.degradation_model.compute_degradation_from_power(
-            net_power, initial_soc=initial_soc, time_step_hours=dt)
-        degradation_cost_actual = deg_result.degradation_cost_yuan
-        equivalent_cycles = deg_result.equivalent_cycles
+            net_power, initial_soc=inp.initial_soc, time_step_hours=dt
+        )
+        degradation_cost_actual = float(deg_result.degradation_cost_yuan)
+        equivalent_cycles = float(deg_result.equivalent_cycles)
 
         dr_rev = 0.0
-        if dr_signal is not None:
-            dr_rev = float(np.sum(discharge_power[dr_signal["start_idx"]:dr_signal["end_idx"]])
-                           * dt * dr_signal["subsidy_per_kwh"])
+        if inp.has_dr:
+            seg = (
+                charge_power[inp.dr_start:inp.dr_end]
+                if inp.dr_type == "valley_filling"
+                else discharge_power[inp.dr_start:inp.dr_end]
+            )
+            dr_rev = float(np.sum(seg) * dt * inp.dr_subsidy)
 
-        net_rev = arbitrage_rev + dr_rev - degradation_cost_actual
+        grid_peak = 0.0 if inp.load_arr is None else float(np.max(inp.load_arr - net_power))
+        new_month_peak = max(inp.month_to_date_peak_kw, grid_peak) if inp.load_arr is not None else 0.0
+        demand_delta = (
+            incremental_demand_charge(inp.month_to_date_peak_kw, new_month_peak, cfg=self.cfg.demand)
+            if inp.optimize_demand and inp.load_arr is not None
+            else 0.0
+        )
+        net_rev = arbitrage_rev + dr_rev - degradation_cost_actual - demand_delta
 
-        # ---- 能量守恒自检：SOC轨迹 vs 充放电吞吐 ----
-        soc_recomputed, violations = self._replay_soc(charge_power, discharge_power, initial_soc)
-        balance_err = float(np.max(np.abs(soc_recomputed - soc_values[:n + 1])) * cap)
+        soc_recomputed, violations = self._replay_soc(charge_power, discharge_power, inp.initial_soc)
+        balance_err = float(np.max(np.abs(soc_recomputed - soc_values)) * cap)
 
         return ScheduleResult(
             charge_power_kw=charge_power,
             discharge_power_kw=discharge_power,
             net_power_kw=net_power,
             soc=soc_values,
-            battery_temp_c=battery_temp,
+            battery_temp_c=thermal_result["temperature_c"],
             arbitrage_revenue_yuan=round(arbitrage_rev, 2),
             degradation_cost_yuan=round(degradation_cost_actual, 2),
             net_revenue_yuan=round(net_rev, 2),
             charge_energy_kwh=round(charge_energy, 2),
             discharge_energy_kwh=round(discharge_energy, 2),
-            max_battery_temp_c=round(max_temp, 2),
+            max_battery_temp_c=round(thermal_result["max_temperature_c"], 2),
             equivalent_cycles=round(equivalent_cycles, 4),
             solver_status=solver_status,
             terminal_soc=round(float(soc_values[-1]), 4),
             energy_balance_error_kwh=round(balance_err, 4),
             dr_revenue_yuan=round(dr_rev, 2),
             soc_violation_steps=int(violations),
-            degradation_in_objective_yuan=round(float(pulp.value(model.degradation_expr) or 0.0), 2),
+            degradation_in_objective_yuan=round(deg_obj, 2),
             time_limit_hit=bool(time_limit_hit),
             mip_gap_pct=round(mip_gap * 100, 3),
-            grid_peak_kw=(0.0 if load_arr is None else
-                          float(np.max(load_arr + charge_power - discharge_power))),
-            demand_cap_kw=float(demand_cap_kw or 0.0),
+            grid_peak_kw=grid_peak,
+            demand_cap_kw=float(inp.demand_cap_kw or 0.0),
+            demand_charge_delta_yuan=round(demand_delta, 2),
+            new_month_peak_kw=round(new_month_peak, 2),
         )
-
-    # ------------------------------------------------------------------ #
-    #  求解器选择
-    # ------------------------------------------------------------------ #
-    @staticmethod
-    def _solve(prob, time_limit_s: int, mip_gap: float = 0.005):
-        """
-        优先用 HiGHS（对这类带大量二进制的 MILP 通常比 CBC 快一个量级），
-        不可用时回退 CBC。返回 (status_code, status_str, time_limit_hit)。
-
-        mip_gap：相对最优间隙容差。日调度场景 0.5% 的收益误差完全可接受，
-        但能把求解时间从分钟级压到秒级。
-
-        HiGHS 依赖（highspy）此前未声明，抛异常被 except 静默吞掉，
-        每次都回退 CBC 而"快一个量级"从未生效。现在回退必打 WARNING 日志。
-        """
-        time_limit_hit = False
-        try:
-            status = prob.solve(pulp.HiGHS(msg=0, timeLimit=float(time_limit_s),
-                                            gapRel=mip_gap))
-            status_str = pulp.LpStatus[status]
-            if status_str not in ("Undefined", "Not Solved"):
-                if status_str != "Optimal":
-                    time_limit_hit = True  # 命中时限拿到可行解（非最优证明）
-                return status, status_str, time_limit_hit
-        except Exception:
-            # 回退必须可见——依赖未装/求解器崩溃不能无痕吞掉
-            _log.warning("HiGHS 求解不可用，回退 CBC（pip install highspy 可启用高速求解器）",
-                         exc_info=True)
-        try:
-            status = prob.solve(pulp.PULP_CBC_CMD(msg=0, timeLimit=time_limit_s,
-                                                   gapRel=mip_gap))
-        except TypeError:
-            status = prob.solve(pulp.PULP_CBC_CMD(msg=0, timeLimit=time_limit_s))
-        status_str = pulp.LpStatus[status]
-        if status_str != "Optimal" and status_str not in ("Undefined", "Not Solved"):
-            time_limit_hit = True
-        return status, status_str, time_limit_hit
-
-    # ------------------------------------------------------------------ #
-    #  热约束：一阶RC + 产热二次项 SOS2 分段线性化
-    # ------------------------------------------------------------------ #
-    def _add_thermal_constraints(self, prob, P_charge, P_discharge,
-                                 ambient_temp_profile, n, dt):
-        """
-        加入温度递推与温度上限约束。
-
-        物理：C·dT/dt = Q_gen(P) - (T - T_amb)/R_th，其中 Q_gen = I²R(1+k) ∝ P²
-
-        关键修复：产热是功率的**二次**函数，MILP 里必须用分段线性处理。
-        这里采用 SOS2 + 弦（chord）逼近：
-          P² 是凸函数，弦位于曲线上方 → 用弦算出的产热偏高 → 推算温度偏高
-          → 约束 T_chord <= T_max 蕴含 T_true <= T_max，即**保守安全**。
-        """
-        cfg = self.battery_cfg
-        C_J = cfg.thermal_capacity_kj_k * 1000.0      # J/K
-        R_th = cfg.thermal_resistance_k_w
-        T_max = cfg.temp_normal_max
-
-        p_pts, q_pts = heat_pwl_breakpoints(cfg, HEAT_PWL_SEGMENTS)
-        n_seg = len(p_pts) - 1
-
-        T_batt = [pulp.LpVariable(f"T_batt_{t}", lowBound=0, upBound=90) for t in range(n + 1)]
-        prob += T_batt[0] == ambient_temp_profile[0]
-
-        heat_coeff = dt * 3600.0 / C_J              # K per J
-        diss_coeff = dt * 3600.0 / (R_th * C_J)     # 每步散热比例
-
-        for t in range(n):
-            # 该时段实际功率（充放互斥，故 P_ch + P_dis 即实际功率）
-            P_t = P_charge[t] + P_discharge[t]
-
-            # SOS2 权重
-            lam = [pulp.LpVariable(f"lam_{t}_{i}", lowBound=0, upBound=1) for i in range(n_seg + 1)]
-            y = [pulp.LpVariable(f"y_{t}_{j}", cat="Binary") for j in range(n_seg)]
-
-            prob += pulp.lpSum(lam) == 1
-            prob += pulp.lpSum([lam[i] * p_pts[i] for i in range(n_seg + 1)]) == P_t
-            prob += pulp.lpSum(y) == 1
-            # SOS2 邻接约束：只有相邻两个 lambda 可以非零
-            prob += lam[0] <= y[0]
-            for i in range(1, n_seg):
-                prob += lam[i] <= y[i - 1] + y[i]
-            prob += lam[n_seg] <= y[n_seg - 1]
-
-            Q_t = pulp.lpSum([lam[i] * q_pts[i] for i in range(n_seg + 1)])  # W，产热（弦，偏高）
-
-            prob += T_batt[t + 1] == (
-                T_batt[t]
-                + heat_coeff * Q_t
-                - diss_coeff * (T_batt[t] - ambient_temp_profile[t])
-            )
-            prob += T_batt[t] <= T_max
-
-        prob += T_batt[n] <= T_max
-
-    # ------------------------------------------------------------------ #
-    #  SOC 区间加权衰减（真正把深充深放惩罚写进优化目标）
-    # ------------------------------------------------------------------ #
-    def _build_soc_weighted_degradation(self, prob, SOC, thr, n, unit_cost):
-        """
-        把 SOC 区间加权衰减写成 MILP 可处理的形式。
-
-        4 个 SOC 区间（与 BatteryDegradationModel.get_soc_degradation_coeff 一致），
-        每时段用二进制 z_k[t] 标记该时段中点 SOC 落在哪个区间，
-        再把该时段吞吐 thr[t] 拆分到 4 个变量 thr_k[t]，按区间系数加权计费。
-
-        这样优化器能"看见"：在 0.8~1.0 区间吞吐的成本是 0.5~0.8 区间的 2 倍，
-        于是会主动避开高 SOC 深充与低 SOC 深放 —— 这才是 README 声称的那个卖点。
-        """
-        coeffs = self.battery_cfg.degradation_coeff
-        all_bounds = [(0.0, 0.2, coeffs["0.0-0.2"]),
-                      (0.2, 0.5, coeffs["0.2-0.5"]),
-                      (0.5, 0.8, coeffs["0.5-0.8"]),
-                      (0.8, 1.0, coeffs["0.8-1.0"])]
-        # 只保留 SOC 实际可能落入的区间（SOC 被限制在 [soc_min, soc_max]），
-        # SOC=0.2~0.9 只跨 3 段，比固定用 4 段少 96 个二进制
-        lo_lim, hi_lim = self.battery_cfg.soc_min, self.battery_cfg.soc_max
-        bounds = [b for b in all_bounds if b[1] > lo_lim + 1e-9 and b[0] < hi_lim - 1e-9]
-        if not bounds:
-            bounds = all_bounds
-        K = len(bounds)
-        # big-M 原来取 rated_capacity_kwh=2000，但这两组约束的值域远小于此：
-        #   - mid ∈ [soc_min, soc_max]，mid>=lo-M(1-z) 只需 M ≥ lo-soc_min（≤ 区间宽度）
-        #   - thr_k ≤ M·z 只需 M ≥ 单步最大吞吐（pmax·dt·(ηc+1/ηd) ≈ 500）
-        # M=2000 使 LP 松弛极弱 → 界差大、分支多，是 864 个二进制逼近 120s 时限的
-        # 直接原因之一。按值域收紧后 LP 界显著变紧，分支定界节点更少。
-        M_mid = self.battery_cfg.soc_max - self.battery_cfg.soc_min  # mid 的值域宽度
-        M_thr = (self.battery_cfg.rated_power_kw
-                 * self.battery_cfg.time_step_hours
-                 * (self.battery_cfg.charge_efficiency + 1.0 / self.battery_cfg.discharge_efficiency)) * 1.05
-
-        expr = 0
-        for t in range(n):
-            mid = (SOC[t] + SOC[t + 1]) / 2.0
-            z = [pulp.LpVariable(f"z_{t}_{k}", cat="Binary") for k in range(K)]
-            thr_k = [pulp.LpVariable(f"thr_{t}_{k}", lowBound=0) for k in range(K)]
-            prob += pulp.lpSum(z) == 1
-            prob += pulp.lpSum(thr_k) == thr[t]
-            for k, (lo, hi, coeff) in enumerate(bounds):
-                prob += mid >= lo - M_mid * (1 - z[k])
-                prob += mid <= hi + M_mid * (1 - z[k])
-                prob += thr_k[k] <= M_thr * z[k]
-                expr += thr_k[k] * coeff * unit_cost
-        return expr
 
     # ------------------------------------------------------------------ #
     #  能量守恒自检
@@ -672,99 +982,126 @@ class StorageOptimizationAgent:
         eta_c = self.battery_cfg.charge_efficiency
         eta_d = self.battery_cfg.discharge_efficiency
         n = len(charge_power)
-        soc = np.zeros(n + 1)
-        soc[0] = initial_soc
+        soc = np.zeros(n + 1, dtype=float)
+        soc[0] = float(initial_soc)
         violations = 0
         for t in range(n):
-            soc[t + 1] = (soc[t]
-                          + charge_power[t] * dt * eta_c / cap
-                          - discharge_power[t] * dt / (eta_d * cap))
+            soc[t + 1] = (
+                soc[t]
+                + float(charge_power[t]) * dt * eta_c / cap
+                - float(discharge_power[t]) * dt / (eta_d * cap)
+            )
             if soc[t + 1] > self.battery_cfg.soc_max + 1e-6 or soc[t + 1] < self.battery_cfg.soc_min - 1e-6:
                 violations += 1
         return soc, violations
 
     # ------------------------------------------------------------------ #
-    #  基准策略（重写：谷段充满 + 尖峰放完，严格能量守恒）
+    #  基准策略（谷充尖放，严格时间因果律 + 能量守恒）
     # ------------------------------------------------------------------ #
     def baseline_strategy(
         self,
         price_profile: np.ndarray,
         ambient_temp_profile: Optional[np.ndarray] = None,
         initial_soc: float = 0.5,
-        # 同 optimize()：None = 不约束，数字 = 指定终值，"cyclic" = 回到初值
         terminal_soc: Optional[float] | str = "cyclic",
     ) -> ScheduleResult:
-        """
-        基准策略：谷段充满、尖峰放完（运维现场最常见的手动策略）
+        """谷段充电、非谷段内按电价降序放电，严格遵循时间因果律与 SOC 边界。"""
+        cfg = self.battery_cfg
+        n = cfg.num_steps
+        dt = cfg.time_step_hours
+        cap = cfg.rated_capacity_kwh
+        pmax = cfg.rated_power_kw
+        eta_c = cfg.charge_efficiency
+        eta_d = cfg.discharge_efficiency
+        soc_min, soc_max = cfg.soc_min, cfg.soc_max
 
-        两条容易做错的地方：
-        - 用"电价 75 分位"选放电时段是个稻草人 —— 它只吃到高峰档价，把尖峰档
-          整个放过；这里显式取最低档充、最高档放。
-        - 充放电量先算多 10%~15% 再用 np.clip 截断，能量账不平；改为逐步计算可用
-          余量，SOC 天然不越界。
-        - 与优化策略同口径（含终值 SOC 约束），否则比较的是两套假设。
-        """
-        n = self.battery_cfg.num_steps
-        dt = self.battery_cfg.time_step_hours
-        cap = self.battery_cfg.rated_capacity_kwh
-        pmax = self.battery_cfg.rated_power_kw
-        eta_c = self.battery_cfg.charge_efficiency
-        eta_d = self.battery_cfg.discharge_efficiency
-        soc_min, soc_max = self.battery_cfg.soc_min, self.battery_cfg.soc_max
-
+        price = np.asarray(price_profile, dtype=float)
+        if price.ndim != 1 or price.size != n or not np.isfinite(price).all():
+            raise ValueError(f"price_profile 须为长度 {n} 且无 NaN/Inf 的一维数组")
         if ambient_temp_profile is None:
-            ambient_temp_profile = np.ones(n) * self.cfg.ambient_temp_c
+            ambient = np.full(n, float(self.cfg.ambient_temp_c), dtype=float)
+        else:
+            ambient = np.asarray(ambient_temp_profile, dtype=float)
+            if ambient.ndim != 1 or ambient.size != n or not np.isfinite(ambient).all():
+                raise ValueError(f"ambient_temp_profile 须为长度 {n} 且无 NaN/Inf 的一维数组")
+
+        init_soc = float(initial_soc)
+        if not math.isfinite(init_soc) or not (soc_min - 1e-9 <= init_soc <= soc_max + 1e-9):
+            raise ValueError(f"initial_soc={initial_soc!r} 超出允许区间 [{soc_min}, {soc_max}]")
+        init_soc = min(max(init_soc, soc_min), soc_max)
+
+        resolved_term: Optional[float]
         if terminal_soc == "cyclic":
-            terminal_soc = initial_soc
+            resolved_term = init_soc
+        elif terminal_soc is None:
+            resolved_term = None
+        elif isinstance(terminal_soc, bool):
+            raise ValueError(f"terminal_soc 不能是布尔值，收到 {terminal_soc!r}")
+        else:
+            resolved_term = float(terminal_soc)
+            if not math.isfinite(resolved_term) or not (soc_min - 1e-9 <= resolved_term <= soc_max + 1e-9):
+                raise ValueError(f"terminal_soc={resolved_term!r} 超出允许区间 [{soc_min}, {soc_max}]")
+            resolved_term = min(max(resolved_term, soc_min), soc_max)
 
-        charge_power = np.zeros(n)
-        discharge_power = np.zeros(n)
+        charge_power = np.zeros(n, dtype=float)
+        discharge_power = np.zeros(n, dtype=float)
 
-        # 电价最低档充电；其余时段按电价从高到低放电
-        valley_price = float(np.min(price_profile))
-        valley_idx = np.where(price_profile <= valley_price + 1e-9)[0]
-        discharge_order = [int(i) for i in np.argsort(-price_profile)
-                           if price_profile[i] > valley_price + 1e-9]
+        valley_price = float(np.min(price))
+        is_valley = price <= valley_price + 1e-9
+        # 后缀谷段最大可充电量（SOC 口径），用于保证非谷段提前放电后未来仍可充回终值
+        max_chg_soc_per_step = pmax * dt * eta_c / cap
+        suffix_chg_soc = np.zeros(n + 1, dtype=float)
+        for t in range(n - 1, -1, -1):
+            suffix_chg_soc[t] = suffix_chg_soc[t + 1] + (max_chg_soc_per_step if is_valley[t] else 0.0)
 
-        soc = initial_soc
+        # 按连续谷段 / 非谷段因果推进：每个连续非谷段内部无充电，可按电价降序优先尖峰放电
+        soc = init_soc
+        i = 0
+        while i < n:
+            if is_valley[i]:
+                while i < n and is_valley[i]:
+                    room_kwh = (soc_max - soc) * cap
+                    if room_kwh > 1e-9:
+                        p = min(pmax, room_kwh / (dt * eta_c))
+                        if p > 1e-9:
+                            charge_power[i] = p
+                            soc += p * dt * eta_c / cap
+                    i += 1
+            else:
+                seg_start = i
+                while i < n and not is_valley[i]:
+                    i += 1
+                seg_end = i
+                floor_soc = (
+                    max(soc_min, resolved_term - suffix_chg_soc[seg_end])
+                    if resolved_term is not None
+                    else soc_min
+                )
+                order = sorted(range(seg_start, seg_end), key=lambda t: (-price[t], t))
+                for t in order:
+                    avail_kwh = (soc - floor_soc) * cap * eta_d
+                    if avail_kwh <= 1e-9:
+                        break
+                    p = min(pmax, avail_kwh / dt)
+                    if p <= 1e-9:
+                        break
+                    discharge_power[t] = p
+                    soc -= p * dt / (eta_d * cap)
 
-        # ---- 谷段充满 ----
-        for t in valley_idx:
-            room_kwh = (soc_max - soc) * cap
-            if room_kwh <= 1e-9:
-                break
-            p = min(pmax, room_kwh / (dt * eta_c))
-            if p <= 1e-9:
-                break
-            charge_power[t] = p
-            soc += p * dt * eta_c / cap
-
-        # ---- 高价时段放完，保留到终值SOC ----
-        floor_soc = max(soc_min, terminal_soc) if terminal_soc is not None else soc_min
-        for t in discharge_order:
-            avail_kwh = (soc - floor_soc) * cap * eta_d
-            if avail_kwh <= 1e-9:
-                break
-            p = min(pmax, avail_kwh / dt)
-            if p <= 1e-9:
-                break
-            discharge_power[t] = p
-            soc -= p * dt / (eta_d * cap)
-
-        soc_values, violations = self._replay_soc(charge_power, discharge_power, initial_soc)
-
+        soc_values, violations = self._replay_soc(charge_power, discharge_power, init_soc)
         net_power = discharge_power - charge_power
         charge_energy = float(np.sum(charge_power) * dt)
         discharge_energy = float(np.sum(discharge_power) * dt)
-        arbitrage_rev = float(np.sum((discharge_power * price_profile - charge_power * price_profile) * dt))
+        arbitrage_rev = float(np.sum(net_power * price * dt))
 
         thermal_result = self.thermal_model.simulate_full_day(
-            net_power, ambient_temp_profile,
-            initial_temp=ambient_temp_profile[0], initial_soc=initial_soc)
+            net_power, ambient, initial_temp=float(ambient[0]), initial_soc=init_soc
+        )
         deg_result = self.degradation_model.compute_degradation_from_power(
-            net_power, initial_soc=initial_soc, time_step_hours=dt)
-
-        net_rev = arbitrage_rev - deg_result.degradation_cost_yuan
+            net_power, initial_soc=init_soc, time_step_hours=dt
+        )
+        balance_err = float(np.max(np.abs(soc_values - deg_result.soc_trajectory)) * cap)
+        net_rev = arbitrage_rev - float(deg_result.degradation_cost_yuan)
 
         return ScheduleResult(
             charge_power_kw=charge_power,
@@ -773,14 +1110,14 @@ class StorageOptimizationAgent:
             soc=soc_values,
             battery_temp_c=thermal_result["temperature_c"],
             arbitrage_revenue_yuan=round(arbitrage_rev, 2),
-            degradation_cost_yuan=round(deg_result.degradation_cost_yuan, 2),
+            degradation_cost_yuan=round(float(deg_result.degradation_cost_yuan), 2),
             net_revenue_yuan=round(net_rev, 2),
             charge_energy_kwh=round(charge_energy, 2),
             discharge_energy_kwh=round(discharge_energy, 2),
             max_battery_temp_c=round(thermal_result["max_temperature_c"], 2),
-            equivalent_cycles=round(deg_result.equivalent_cycles, 4),
+            equivalent_cycles=round(float(deg_result.equivalent_cycles), 4),
             solver_status="Baseline",
             terminal_soc=round(float(soc_values[-1]), 4),
-            energy_balance_error_kwh=0.0,
+            energy_balance_error_kwh=round(balance_err, 4),
             soc_violation_steps=int(violations),
         )

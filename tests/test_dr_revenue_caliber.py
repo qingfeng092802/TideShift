@@ -26,7 +26,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.agents.demand_response_agent import DemandResponseAgent, DRSignal
+from src.agents.demand_response_agent import DemandResponseAgent, DRResponse, DRSignal
 from src.models.battery_degradation_model import BatteryDegradationModel
 from src.utils.config import CONFIG
 
@@ -245,3 +245,66 @@ def test_no_response_headroom_is_detected_by_target_power_alone(agent):
     assert check["profitable"] is False, (
         "把 target_reduction_kw 与 subsidy_per_kwh 放大后，零响应被判成了划算——"
         "判定依据里仍混有目标功率，而目标功率不是实际执行结果")
+
+
+def test_energy_floor_accounts_for_base_discharge(agent):
+    """base_power 已放电 800kW、负荷 1500kW、min_process_load=800kW 时拒绝额外削峰。"""
+    dr_indices = np.arange(60, 68)
+    base = np.zeros(96)
+    base[dr_indices] = 800.0
+    load = np.full(96, 1500.0)
+    res = agent._check_energy_floor(dr_indices, base, load, target_reduction=100.0, dr_type="peak_shaving")
+    assert res["feasible"] is False
+    assert res["max_feasible_reduction"] == pytest.approx(0.0, abs=1e-6)
+
+
+def test_multi_dr_chaining_reads_updated_state_and_clips_subsidy():
+    """多 DR 串联读取最新 SOC/温度；SOC 裁剪时补贴按实际存活增量核算。"""
+    from src.agents.scheduling_pipeline import finalize_schedule_and_report, process_single_dr_event
+    from src.agents.storage_optimization_agent import ScheduleResult
+
+    idx = _day_index()
+    amb = np.full(96, 25.0)
+    load = np.full(96, 3000.0)
+    price = np.full(96, 0.8)
+    p0 = np.zeros(96)
+    sig1 = DRSignal(start_time="2024-07-30 10:00", end_time="2024-07-30 11:00",
+                    target_reduction_kw=500.0, subsidy_per_kwh=2.0)
+    sig2 = DRSignal(start_time="2024-07-30 11:00", end_time="2024-07-30 12:00",
+                    target_reduction_kw=500.0, subsidy_per_kwh=2.0)
+    r1 = process_single_dr_event(
+        dr_signal=sig1, final_power=p0, ambient_temp_profile=amb,
+        load_profile=load, time_index=idx, cfg=CONFIG,
+    )
+    assert r1.accepted is True
+    r2 = process_single_dr_event(
+        dr_signal=sig2, final_power=r1.adjusted_power_kw, ambient_temp_profile=amb,
+        load_profile=load, time_index=idx, cfg=CONFIG,
+    )
+    # 第二个 DR 应看到第一个 DR 放完电后的更低 SOC（初始 0.5 放 500kWh 后约 0.24）
+    assert r2.feasibility_check["soc_constraint"]["current_soc"] < 0.30
+
+    # 强制构造越界最终功率，验证 SOC 裁剪联动扣减补贴
+    base_sched = ScheduleResult(
+        charge_power_kw=np.zeros(96), discharge_power_kw=np.zeros(96), net_power_kw=np.zeros(96),
+        soc=np.full(97, 0.5), battery_temp_c=np.full(97, 25.0),
+        arbitrage_revenue_yuan=0.0, degradation_cost_yuan=0.0, net_revenue_yuan=0.0,
+        charge_energy_kwh=0.0, discharge_energy_kwh=0.0, max_battery_temp_c=25.0,
+        equivalent_cycles=0.0, solver_status="Optimal", terminal_soc=0.5,
+    )
+    over_power = np.zeros(96)
+    over_power[40:44] = 1000.0  # 1000kWh > 可用 600kWh*eta_d
+    fake_resp = DRResponse(
+        accepted=True, reason="ok", adjusted_power_kw=over_power,
+        response_power_kw=1000.0, response_energy_kwh=1000.0,
+        subsidy_revenue_yuan=2000.0, degradation_cost_yuan=0.0,
+        net_dr_revenue_yuan=2000.0, max_temp_during_dr_c=30.0,
+        feasibility_check={},
+    )
+    _, rep = finalize_schedule_and_report(
+        date="2024-07-30", cfg=CONFIG, base_schedule=base_sched, final_power=over_power,
+        price_profile=price, ambient_temp_profile=amb, load_profile=load, time_index=idx,
+        dr_signals=[sig1], dr_responses=[fake_resp], forecast_mape=0.0, alerts=[],
+        solver_status_label="Final_DR_Adjusted",
+    )
+    assert rep.dr_subsidy_yuan < 2000.0, "SOC 裁剪后补贴未按实际放电量扣减"
