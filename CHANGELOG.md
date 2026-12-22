@@ -3,6 +3,20 @@
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本（SemVer）。
 唯一版本号来源：`src/__init__.py` 的 `__version__`。
 
+## [2.1.0] - 2026-12-22
+
+将 `v2.0.0` 核心实用化模块接线至后端 API 层（所有新开关默认关闭 / 只读，完全向后兼容）。
+
+### 新增（Added）
+
+- `backend/server.py` 参数与缓存键透传：`optimize_demand_charge`（默认 `False`）、`month_to_date_peak_kw`（默认 `0.0`）、`dr_settlement_mode`（默认 `"delta_power"`，可选 `"cbl"`），自动注入 `_solve_cfg` 与 `DRSignal` 并纳入缓存键哈希。
+- 新增存活/就绪探针（免鉴权，零敏感字段）：`GET /api/healthz`、`GET /api/readyz`（核查 SQLite 审计链与内置数据集）。
+- 新增受 JWT 保护的实用化接口：
+  - `POST /api/mpc/backtest`：单日滚动 MPC 影子回测（默认 `horizon_steps=24`，绝不触碰外部设备）并写入链式哈希审计；
+  - `POST /api/forecast/quantile`：返回 `DirectQuantileForecaster` 的 `P10 / P50 / P90` 区间、门禁选择原因及 `validate_load_dataset()` 数据质量体检；
+  - `GET /api/audit/verify`：核验 SQLite 链式哈希审计日志完整性。
+- `src/__init__.py` 与 `web/index.html` 缓存位同步升级至 `2.1.0`；新增端到端测试 `tests/test_v21_api.py`。
+
 ## [2.0.0] - 2026-12-22
 
 面向现场实用化的五阶段全量升级（默认开关全部保持关闭/只读，与 `v1.3.0` 基线 100% 兼容）。

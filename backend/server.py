@@ -85,6 +85,8 @@ def _default_params() -> dict:
         "price_flat": CONFIG.price.flat_price, "price_valley": CONFIG.price.valley_price,
         "xgb_max_depth": 6, "xgb_lr": 0.1, "xgb_n_est": 200,
         "xgb_temp_corr": True, "xgb_floor": True, "xgb_recursive": True,
+        "optimize_demand_charge": False, "month_to_date_peak_kw": 0.0,
+        "dr_settlement_mode": "delta_power",
     }
 
 
@@ -391,6 +393,9 @@ def _cache_key_payload(s: "AppState", *, include_degradation: Optional[bool] = N
         "1" if p.get("xgb_temp_corr", True) else "0",
         "1" if p.get("xgb_floor", True) else "0",
         "1" if p.get("xgb_recursive", True) else "0",
+        "1" if p.get("optimize_demand_charge", False) else "0",
+        f"{p.get('month_to_date_peak_kw', 0.0)}",
+        str(p.get("dr_settlement_mode", "delta_power")),
         s.data_fingerprint(),
     ])
 
@@ -471,9 +476,19 @@ def _do_solve(cache_key: str):
     _df = _sess().df.copy()
     _date = _sess().selected_date
     # CONFIG frozen 不可变——本线程内注入配置快照，不污染全局，用户间互不干扰
-    _solve_cfg = replace(CONFIG, battery=replace(
-        CONFIG.battery, soc_min=p["soc_min"] / 100, soc_max=p["soc_max"] / 100,
-        rated_power_kw=p["rated_power"]))
+    _solve_cfg = replace(
+        CONFIG,
+        battery=replace(
+            CONFIG.battery,
+            soc_min=p["soc_min"] / 100,
+            soc_max=p["soc_max"] / 100,
+            rated_power_kw=p["rated_power"],
+        ),
+        demand=replace(
+            CONFIG.demand,
+            optimize_demand_charge=bool(p.get("optimize_demand_charge", False)),
+        ),
+    )
 
     price_custom = {"peak": p["price_peak"], "high": p["price_high"],
                     "flat": p["price_flat"], "valley": p["price_valley"]}
@@ -501,17 +516,20 @@ def _do_solve(cache_key: str):
         dr_list.append((str(s.start_time), str(s.end_time), getattr(s, "target_reduction_kw", 0),
                         getattr(s, "subsidy_per_kwh", 0), getattr(s, "dr_type", "")))
     dr_signals = []
+    _dr_mode = str(p.get("dr_settlement_mode", "delta_power"))
     for d in dr_list:
         if d[0] == "default":
             dr_signals.append(DRSignal(start_time=f"{_date} 15:00", end_time=f"{_date} 17:00",
-                                       target_reduction_kw=400.0, subsidy_per_kwh=0.8, dr_type="peak_shaving"))
+                                       target_reduction_kw=400.0, subsidy_per_kwh=0.8,
+                                       dr_type="peak_shaving", settlement_mode=_dr_mode))
             # 第二个事件曾在 19:30-20:30：那是按旧日历的"尖峰 19-21"选的。
             # 331 号文下 19 点后是平段，削峰事件落在平段语义不成立，改到 11-12（尖峰/高峰重叠）。
             dr_signals.append(DRSignal(start_time=f"{_date} 11:00", end_time=f"{_date} 12:00",
-                                       target_reduction_kw=500.0, subsidy_per_kwh=1.0, dr_type="peak_shaving"))
+                                       target_reduction_kw=500.0, subsidy_per_kwh=1.0,
+                                       dr_type="peak_shaving", settlement_mode=_dr_mode))
         else:
             dr_signals.append(DRSignal(start_time=d[0], end_time=d[1], target_reduction_kw=d[2],
-                                       subsidy_per_kwh=d[3], dr_type=d[4]))
+                                       subsidy_per_kwh=d[3], dr_type=d[4], settlement_mode=_dr_mode))
     overlap_warning = ""
     if len(dr_signals) > 1:
         sorted_dr = sorted(dr_signals, key=lambda s: str(s.start_time))
@@ -813,8 +831,8 @@ except auth_mod.AuthConfigError as _auth_cfg_err:
     # 只有开发者才读得懂的调用栈（原因本身已经逐行打印在上面了）。
     raise SystemExit(2) from None
 
-# /api/* 统一 JWT 认证（静态资源与 /api/auth/login、/api/system-info 豁免）
-_AUTH_EXEMPT = {"/api/auth/login", "/api/system-info"}
+# /api/* 统一 JWT 认证（静态资源与登录、系统信息、存活/就绪探针豁免）
+_AUTH_EXEMPT = {"/api/auth/login", "/api/system-info", "/api/healthz", "/api/readyz"}
 # must_change=true 期间仅放行改密接口（此前只回传标志不做拦截，默认口令可直调全部 /api/*）
 _MUST_CHANGE_ALLOW = {"/api/auth/change-password"}
 # 自动文档路径——它们不在 /api/* 前缀下，必须显式纳入鉴权判定，否则未认证
@@ -1775,6 +1793,13 @@ class ParamsReq(BaseModel):
             raise ValueError("XGBoost 树数量应在 10-5000 之间")
         return v
 
+    @field_validator("month_to_date_peak_kw")
+    @classmethod
+    def _v_mtd_peak(cls, v):
+        if v is not None and (not math.isfinite(v) or v < 0):
+            raise ValueError("本月已发生最大需量须为非负有限数")
+        return v
+
     @model_validator(mode="after")
     def _v_soc_order(self):
         if self.soc_min is not None and self.soc_max is not None and self.soc_min >= self.soc_max:
@@ -1799,6 +1824,9 @@ class ParamsReq(BaseModel):
     xgb_temp_corr: Optional[bool] = None
     xgb_floor: Optional[bool] = None
     xgb_recursive: Optional[bool] = None
+    optimize_demand_charge: Optional[bool] = None
+    month_to_date_peak_kw: Optional[float] = None
+    dr_settlement_mode: Optional[Literal["delta_power", "cbl"]] = None
     clear_cache: bool = False
 
 
@@ -2346,6 +2374,165 @@ def system_info():
     except Exception:
         lg_ver = "N/A"
     return {"version": __version__, "py": f"{sys.version_info.major}.{sys.version_info.minor}", "langgraph": lg_ver}
+
+
+# ================= v2.1 实用化接口（探针 / MPC 影子 / 分位数门禁 / 审计链） =================
+_TS_STORE_LOCK = threading.Lock()
+_TS_STORE_INSTANCE = None
+
+
+def _get_ts_store():
+    global _TS_STORE_INSTANCE
+    from src.data.ts_store import TSStore
+
+    db_path = os.getenv(
+        "ENERGY_TS_DB_PATH",
+        os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config", "tideshift_ts.sqlite"),
+    )
+    with _TS_STORE_LOCK:
+        if _TS_STORE_INSTANCE is None or _TS_STORE_INSTANCE.db_path != db_path:
+            if _TS_STORE_INSTANCE is not None:
+                try:
+                    _TS_STORE_INSTANCE.close()
+                except Exception:
+                    pass
+            _TS_STORE_INSTANCE = TSStore(db_path)
+        return _TS_STORE_INSTANCE
+
+
+def _audit_safe(actor: str, action: str, detail: dict) -> None:
+    try:
+        _get_ts_store().append_audit(actor, action, detail)
+    except Exception as exc:
+        _log.warning("审计写入失败（不阻断主流程）: %s", exc)
+
+
+@app.get("/api/healthz")
+def healthz():
+    return {"ok": True, "version": __version__}
+
+
+@app.get("/api/readyz")
+def readyz():
+    try:
+        ok, audit_count = _get_ts_store().verify_audit_chain()
+        df, _ = _shared_base_data()
+        ready = bool(ok and len(df) > 0)
+        return {"ok": ready, "version": __version__, "audit_chain_ok": ok, "audit_count": audit_count}
+    except Exception as exc:
+        return JSONResponse({"ok": False, "version": __version__, "error": str(exc)}, status_code=503)
+
+
+class MPCBacktestReq(BaseModel):
+    date: Optional[str] = None
+    horizon_steps: int = Field(default=24, ge=4, le=96)
+    compute_attribution: bool = False
+    optimize_demand: bool = False
+
+
+@app.post("/api/mpc/backtest")
+def mpc_backtest(req: MPCBacktestReq):
+    from src.engine.mpc_runner import MPCConfig, MPCRunner
+
+    s = _sess()
+    with s.lock:
+        date = req.date or s.selected_date or s.default_date()
+        df = s.df.copy()
+        p = dict(s.params)
+    target_date = pd.to_datetime(date).date()
+    day = df[df["timestamp"].dt.date == target_date].sort_values("timestamp")
+    if len(day) < 4:
+        raise HTTPException(400, f"日期 {date} 数据不足（{len(day)} 点）")
+
+    cfg = replace(
+        CONFIG,
+        battery=replace(
+            CONFIG.battery,
+            soc_min=p["soc_min"] / 100.0,
+            soc_max=p["soc_max"] / 100.0,
+            rated_power_kw=p["rated_power"],
+        ),
+        demand=replace(CONFIG.demand, optimize_demand_charge=bool(req.optimize_demand)),
+    )
+    runner = MPCRunner(
+        cfg,
+        MPCConfig(
+            horizon_steps=int(req.horizon_steps),
+            optimize_demand=bool(req.optimize_demand),
+            mode="shadow",
+        ),
+    )
+    summary = runner.run_backtest(
+        timestamps=pd.DatetimeIndex(day["timestamp"]).to_pydatetime().tolist(),
+        prices=day["price_yuan_per_kwh"].to_numpy(dtype=float),
+        ambients=day["ambient_temp_c"].to_numpy(dtype=float),
+        actual_loads=day["load_kw"].to_numpy(dtype=float),
+        initial_soc=float(cfg.battery.soc_initial),
+        initial_mtd_peak_kw=float(p.get("month_to_date_peak_kw", 0.0)),
+        compute_attribution=bool(req.compute_attribution),
+    )
+    _audit_safe("session", "mpc_backtest", {"date": date, "steps": summary.steps, "net": summary.actual_net_yuan})
+    return {
+        "ok": True,
+        "date": date,
+        "mode": "shadow",
+        "steps": summary.steps,
+        "actual_net_yuan": summary.actual_net_yuan,
+        "actual_arb_yuan": summary.actual_arb_yuan,
+        "actual_deg_yuan": summary.actual_deg_yuan,
+        "actual_demand_delta_yuan": summary.actual_demand_delta_yuan,
+        "max_temp_c": summary.max_temp_c,
+        "new_month_peak_kw": summary.new_month_peak_kw,
+        "fallback_steps": summary.fallback_steps,
+        "avg_solve_ms": summary.avg_solve_ms,
+        "max_solve_ms": summary.max_solve_ms,
+        "delta_total_yuan": summary.delta_total_yuan,
+        "delta_forecast_yuan": summary.delta_forecast_yuan,
+        "delta_bms_clamp_yuan": summary.delta_bms_clamp_yuan,
+        "delta_residual_yuan": summary.delta_residual_yuan,
+    }
+
+
+class QuantileForecastReq(BaseModel):
+    date: Optional[str] = None
+    val_days: int = Field(default=3, ge=1, le=7)
+
+
+@app.post("/api/forecast/quantile")
+def forecast_quantile(req: QuantileForecastReq):
+    from src.models.quantile_forecaster import DirectQuantileForecaster
+
+    s = _sess()
+    with s.lock:
+        date = req.date or s.selected_date or s.default_date()
+        df = s.df.copy()
+    quality = _upload_adapter.validate_load_dataset(df)
+    forecaster = DirectQuantileForecaster(
+        val_days=int(req.val_days),
+        xgb_params={"n_estimators": 40, "max_depth": 4, "learning_rate": 0.08},
+    )
+    res = forecaster.predict(df, date)
+    return {
+        "ok": True,
+        "date": date,
+        "model_used": res.model_used,
+        "gate_reason": res.gate_reason,
+        "val_ml_mape": res.val_ml_mape,
+        "val_naive_mape": res.val_naive_mape,
+        "test_mape": res.test_mape,
+        "test_rmse": res.test_rmse,
+        "cv_folds": res.cv_folds,
+        "p10_load_kw": [round(float(x), 1) for x in res.p10_load_kw],
+        "p50_load_kw": [round(float(x), 1) for x in res.p50_load_kw],
+        "p90_load_kw": [round(float(x), 1) for x in res.p90_load_kw],
+        "dataset_quality": quality,
+    }
+
+
+@app.get("/api/audit/verify")
+def audit_verify():
+    ok, count = _get_ts_store().verify_audit_chain()
+    return {"ok": ok, "count": count}
 
 
 # 静态前端
