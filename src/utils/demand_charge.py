@@ -127,6 +127,20 @@ def demand_saving_yuan(no_storage_peak_kw: float, with_storage_peak_kw: float,
             - basic_charge(with_storage_peak_kw, cfg=cfg).charge_yuan)
 
 
+def incremental_demand_charge(
+    old_peak_kw: float,
+    new_peak_kw: float,
+    *,
+    cfg: DemandTariffConfig,
+) -> float:
+    """因今日调度把月峰值从 old_peak_kw 推高到 new_peak_kw 而新增的基本电费（元）。"""
+    effective_new = max(float(old_peak_kw), float(new_peak_kw))
+    return (
+        basic_charge(effective_new, cfg=cfg).charge_yuan
+        - basic_charge(float(old_peak_kw), cfg=cfg).charge_yuan
+    )
+
+
 def daily_provision_yuan(monthly_charge_yuan: float, days_in_billing_month: int) -> float:
     """月账单按日均摊，给日报表用一个"今天的电费里含多少基本电费"的口径。
 

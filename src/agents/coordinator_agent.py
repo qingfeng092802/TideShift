@@ -137,6 +137,7 @@ class CoordinatorAgent:
                 time_index=time_idx,
                 cfg=self.cfg,
                 dr_agent=self.dr_agent,
+                historical_data=historical_data,
             )
             self.state.dr_responses.append(resp)
             if resp.accepted:

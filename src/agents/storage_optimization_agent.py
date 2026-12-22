@@ -36,6 +36,7 @@ from src.models.battery_degradation_model import (
 )
 from src.models.battery_thermal_model import BatteryThermalModel
 from src.utils.config import active_config, heat_pwl_breakpoints
+from src.utils.demand_charge import effective_contract_kw, incremental_demand_charge
 from src.utils.logger import get_logger
 
 _log = get_logger("storage_optimization")
@@ -79,6 +80,9 @@ class ScheduleResult:
     # 需量侧口径（未启用需量上限时 grid_peak_kw = 0.0，表示"没算过"而不是"峰值为 0"）
     grid_peak_kw: float = 0.0              # 电网侧取电峰值 kW（负荷 + 充电 − 放电）
     demand_cap_kw: float = 0.0             # 本次求解施加的需量上限 kW（未启用为 0.0）
+    # Phase 2.0：月度最大需量联合优化输出
+    demand_charge_delta_yuan: float = 0.0  # 因今日峰值推高本月峰值而新增的基本电费（元）
+    new_month_peak_kw: float = 0.0         # 执行今日调度后的本月新最大需量（kW）
 
 
 @dataclass
@@ -98,6 +102,14 @@ class _ProblemInputs:
     has_dr: bool
     mutex_steps: List[int]
     segments: List[Tuple[float, float, float]]
+    optimize_demand: bool = False
+    month_to_date_peak_kw: float = 0.0
+    demand_mode: str = "none"
+    demand_price: float = 0.0
+    demand_band_kw: float = 0.0
+    demand_over_mult: float = 1.0
+    demand_weight: float = 1.0
+    initial_temp_c: Optional[float] = None
 
 
 def _fixed_soc_decomp(
@@ -154,6 +166,9 @@ class StorageOptimizationAgent:
         *,
         load_profile_kw: Optional[np.ndarray] = None,
         demand_cap_kw: Optional[float] = None,
+        month_to_date_peak_kw: Optional[float] = None,
+        optimize_demand: Optional[bool] = None,
+        initial_temp_c: Optional[float] = None,
     ) -> ScheduleResult:
         """执行储能日优化调度，返回 ScheduleResult。"""
         inp = self._prepare_inputs(
@@ -165,6 +180,9 @@ class StorageOptimizationAgent:
             dr_signal=dr_signal,
             load_profile_kw=load_profile_kw,
             demand_cap_kw=demand_cap_kw,
+            month_to_date_peak_kw=month_to_date_peak_kw,
+            optimize_demand=optimize_demand,
+            initial_temp_c=initial_temp_c,
             time_limit_s=time_limit_s,
             mip_gap=mip_gap,
         )
@@ -218,6 +236,9 @@ class StorageOptimizationAgent:
         dr_signal: Optional[Dict],
         load_profile_kw: Optional[np.ndarray],
         demand_cap_kw: Optional[float],
+        month_to_date_peak_kw: Optional[float],
+        optimize_demand: Optional[bool],
+        initial_temp_c: Optional[float],
         time_limit_s: int,
         mip_gap: float,
     ) -> _ProblemInputs:
@@ -252,7 +273,11 @@ class StorageOptimizationAgent:
             if not np.isfinite(ambient).all():
                 raise ValueError("ambient_temp_profile 含 NaN/Inf")
 
-        if (demand_cap_kw is None) != (load_profile_kw is None):
+        dem_cfg = self.cfg.demand
+        opt_demand = bool(dem_cfg.optimize_demand_charge if optimize_demand is None else optimize_demand)
+        if opt_demand and load_profile_kw is None:
+            raise ValueError("启用 optimize_demand 时必须提供 load_profile_kw")
+        if not opt_demand and (demand_cap_kw is None) != (load_profile_kw is None):
             raise ValueError(
                 "demand_cap_kw 与 load_profile_kw 必须成对给出："
                 "没有负荷曲线就无从定义电网取电，只给上限会静默退化成"
@@ -260,17 +285,28 @@ class StorageOptimizationAgent:
             )
         cap_val: Optional[float] = None
         load_arr: Optional[np.ndarray] = None
-        if demand_cap_kw is not None:
-            raw_cap = float(demand_cap_kw)
-            if not math.isfinite(raw_cap) or raw_cap <= 0.0:
-                raise ValueError(f"demand_cap_kw 须为正有限数，收到 {demand_cap_kw!r}")
+        if load_profile_kw is not None:
             arr = np.asarray(load_profile_kw, dtype=float)
             if arr.ndim != 1 or arr.size != n:
                 raise ValueError(f"load_profile_kw 长度须为 {n}，收到 {arr.size}")
             if not np.isfinite(arr).all():
                 raise ValueError("load_profile_kw 含 NaN/Inf")
-            cap_val = raw_cap
             load_arr = arr
+        if demand_cap_kw is not None:
+            raw_cap = float(demand_cap_kw)
+            if not math.isfinite(raw_cap) or raw_cap <= 0.0:
+                raise ValueError(f"demand_cap_kw 须为正有限数，收到 {demand_cap_kw!r}")
+            cap_val = raw_cap
+        mtd_peak = 0.0 if month_to_date_peak_kw is None else float(month_to_date_peak_kw)
+        if not math.isfinite(mtd_peak) or mtd_peak < 0.0:
+            raise ValueError(f"month_to_date_peak_kw 须为非负有限数，收到 {month_to_date_peak_kw!r}")
+        if opt_demand and dem_cfg.demand_penalty_weight < 0.0:
+            raise ValueError(f"demand_penalty_weight 须为非负，收到 {dem_cfg.demand_penalty_weight!r}")
+        band_kw = (
+            dem_cfg.over_contract_band * effective_contract_kw(dem_cfg)
+            if dem_cfg.mode == "contract"
+            else 0.0
+        )
 
         init_soc = float(initial_soc)
         if not math.isfinite(init_soc) or not (soc_min - 1e-9 <= init_soc <= soc_max + 1e-9):
@@ -337,6 +373,11 @@ class StorageOptimizationAgent:
             mutex_steps = sorted(mset)
 
         segments = soc_degradation_segments(cfg, clip_to_window=True)
+        init_temp: Optional[float] = None
+        if initial_temp_c is not None:
+            init_temp = float(initial_temp_c)
+            if not math.isfinite(init_temp):
+                raise ValueError(f"initial_temp_c 须为有限数，收到 {initial_temp_c!r}")
         return _ProblemInputs(
             price=price,
             ambient=ambient,
@@ -352,6 +393,14 @@ class StorageOptimizationAgent:
             has_dr=has_dr,
             mutex_steps=mutex_steps,
             segments=segments,
+            optimize_demand=opt_demand,
+            month_to_date_peak_kw=mtd_peak,
+            demand_mode=dem_cfg.mode,
+            demand_price=float(dem_cfg.demand_price_yuan_per_kw_month),
+            demand_band_kw=float(band_kw),
+            demand_over_mult=float(dem_cfg.over_band_price_multiplier),
+            demand_weight=float(dem_cfg.demand_penalty_weight),
+            initial_temp_c=init_temp,
         )
 
     # ------------------------------------------------------------------ #
@@ -426,6 +475,20 @@ class StorageOptimizationAgent:
             idx_u[t] = off
             off += 1
 
+        use_dem_epigraph = (
+            inp.optimize_demand
+            and inp.load_arr is not None
+            and inp.demand_mode in ("actual", "contract")
+        )
+        idx_d_new: Optional[int] = None
+        idx_o_new: Optional[int] = None
+        if use_dem_epigraph:
+            idx_d_new = off
+            off += 1
+            if inp.demand_mode == "contract":
+                idx_o_new = off
+                off += 1
+
         nvar = off
         col_lb = np.zeros(nvar, dtype=float)
         col_ub = np.full(nvar, inf, dtype=float)
@@ -463,12 +526,13 @@ class StorageOptimizationAgent:
             col_lb[idx_t_batt] = t_lb
             col_ub[idx_t_batt] = cfg.temp_normal_max
             # 起始温度若已超正常上限，交由求解器统一判 Infeasible（此处若强改边界会被 clamp）
-            if inp.ambient[0] > cfg.temp_normal_max + 1e-9:
+            t_start = float(inp.ambient[0] if inp.initial_temp_c is None else inp.initial_temp_c)
+            if t_start > cfg.temp_normal_max + 1e-9:
                 raise ValueError(
-                    f"MILP 求解结果不可行（Infeasible）：初始环境温度 {inp.ambient[0]:.2f}℃ "
+                    f"MILP 求解结果不可行（Infeasible）：初始电池温度 {t_start:.2f}℃ "
                     f"已超过正常上限 {cfg.temp_normal_max:.2f}℃"
                 )
-            col_lb[idx_t_batt[0]] = col_ub[idx_t_batt[0]] = float(inp.ambient[0])
+            col_lb[idx_t_batt[0]] = col_ub[idx_t_batt[0]] = t_start
 
         if use_seg_deg:
             x0, _ = _fixed_soc_decomp(inp.initial_soc, segs)
@@ -497,6 +561,14 @@ class StorageOptimizationAgent:
         for u_col in idx_u.values():
             col_ub[u_col] = 1.0
             integrality[u_col] = highspy.HighsVarType.kInteger
+
+        if use_dem_epigraph and idx_d_new is not None:
+            col_lb[idx_d_new] = inp.month_to_date_peak_kw
+            if inp.demand_mode == "actual":
+                col_cost[idx_d_new] = -inp.demand_weight * inp.demand_price
+            elif idx_o_new is not None:
+                col_lb[idx_o_new] = 0.0
+                col_cost[idx_o_new] = -inp.demand_weight * inp.demand_over_mult * inp.demand_price
 
         # -------- 稀疏约束矩阵装配 --------
         rows: List[int] = []
@@ -560,6 +632,13 @@ class StorageOptimizationAgent:
             # 需量上限
             if inp.demand_cap_kw is not None and inp.load_arr is not None:
                 add_row(-inf, float(inp.demand_cap_kw - inp.load_arr[t]), [idx_pc[t], idx_pd[t]], [1.0, -1.0])
+            # 月度最大需量联合优化 epigraph：d_new - pc[t] + pd[t] >= load[t]
+            if use_dem_epigraph and idx_d_new is not None and inp.load_arr is not None:
+                add_row(float(inp.load_arr[t]), inf, [idx_d_new, idx_pc[t], idx_pd[t]], [1.0, -1.0, 1.0])
+
+        if use_dem_epigraph and idx_d_new is not None and idx_o_new is not None:
+            # 合同制超额部分：o_new - d_new >= -band_kw
+            add_row(-inp.demand_band_kw, inf, [idx_o_new, idx_d_new], [1.0, -1.0])
 
         if use_seg_deg:
             soc_base = segs[0][0]
@@ -726,23 +805,41 @@ class StorageOptimizationAgent:
                 for t in range(n)
             ])
 
-        prob += arb_expr + dr_expr - deg_expr
+        dem_expr: object = 0
+        use_dem_epigraph = (
+            inp.optimize_demand
+            and inp.load_arr is not None
+            and inp.demand_mode in ("actual", "contract")
+        )
+        d_new_var = None
+        if use_dem_epigraph:
+            d_new_var = pulp.LpVariable("D_new", lowBound=inp.month_to_date_peak_kw)
+            if inp.demand_mode == "actual":
+                dem_expr = inp.demand_weight * inp.demand_price * (d_new_var - inp.month_to_date_peak_kw)
+            else:
+                o_new_var = pulp.LpVariable("O_new", lowBound=0.0)
+                prob += o_new_var >= d_new_var - inp.demand_band_kw
+                o_mtd = max(0.0, inp.month_to_date_peak_kw - inp.demand_band_kw)
+                dem_expr = inp.demand_weight * inp.demand_over_mult * inp.demand_price * (o_new_var - o_mtd)
+
+        prob += arb_expr + dr_expr - deg_expr - dem_expr
         prob += SOC[0] == inp.initial_soc
         if inp.terminal_soc is not None:
             prob += SOC[n] == inp.terminal_soc
 
         mutex_set = set(inp.mutex_steps)
         if include_thermal_constraint:
-            if inp.ambient[0] > cfg.temp_normal_max + 1e-9:
+            t_start = float(inp.ambient[0] if inp.initial_temp_c is None else inp.initial_temp_c)
+            if t_start > cfg.temp_normal_max + 1e-9:
                 raise ValueError(
-                    f"MILP 求解结果不可行（Infeasible）：初始环境温度 {inp.ambient[0]:.2f}℃ "
+                    f"MILP 求解结果不可行（Infeasible）：初始电池温度 {t_start:.2f}℃ "
                     f"已超过正常上限 {cfg.temp_normal_max:.2f}℃"
                 )
             slopes, intercepts = _heat_chord_lines(cfg, HEAT_PWL_SEGMENTS)
             t_lb = min(-60.0, float(np.min(inp.ambient)) - 10.0)
             T_batt = [pulp.LpVariable(f"T_batt_{t}", lowBound=t_lb, upBound=cfg.temp_normal_max) for t in range(n + 1)]
             Q_var = [pulp.LpVariable(f"Q_{t}", lowBound=0) for t in range(n)]
-            prob += T_batt[0] == float(inp.ambient[0])
+            prob += T_batt[0] == t_start
             c_j = cfg.thermal_capacity_kj_k * 1000.0
             heat_coeff = dt * 3600.0 / c_j
             diss_coeff = dt * 3600.0 / (cfg.thermal_resistance_k_w * c_j)
@@ -766,6 +863,8 @@ class StorageOptimizationAgent:
                 )
             if inp.demand_cap_kw is not None and inp.load_arr is not None:
                 prob += float(inp.load_arr[t]) + P_charge[t] - P_discharge[t] <= inp.demand_cap_kw
+            if d_new_var is not None and inp.load_arr is not None:
+                prob += d_new_var >= float(inp.load_arr[t]) + P_charge[t] - P_discharge[t]
 
         time_limit_hit = False
         try:
@@ -816,7 +915,7 @@ class StorageOptimizationAgent:
         thermal_result = self.thermal_model.simulate_full_day(
             net_power,
             inp.ambient,
-            initial_temp=float(inp.ambient[0]),
+            initial_temp=float(inp.ambient[0] if inp.initial_temp_c is None else inp.initial_temp_c),
             initial_soc=inp.initial_soc,
         )
         deg_result = self.degradation_model.compute_degradation_from_power(
@@ -834,7 +933,14 @@ class StorageOptimizationAgent:
             )
             dr_rev = float(np.sum(seg) * dt * inp.dr_subsidy)
 
-        net_rev = arbitrage_rev + dr_rev - degradation_cost_actual
+        grid_peak = 0.0 if inp.load_arr is None else float(np.max(inp.load_arr - net_power))
+        new_month_peak = max(inp.month_to_date_peak_kw, grid_peak) if inp.load_arr is not None else 0.0
+        demand_delta = (
+            incremental_demand_charge(inp.month_to_date_peak_kw, new_month_peak, cfg=self.cfg.demand)
+            if inp.optimize_demand and inp.load_arr is not None
+            else 0.0
+        )
+        net_rev = arbitrage_rev + dr_rev - degradation_cost_actual - demand_delta
 
         soc_recomputed, violations = self._replay_soc(charge_power, discharge_power, inp.initial_soc)
         balance_err = float(np.max(np.abs(soc_recomputed - soc_values)) * cap)
@@ -860,8 +966,10 @@ class StorageOptimizationAgent:
             degradation_in_objective_yuan=round(deg_obj, 2),
             time_limit_hit=bool(time_limit_hit),
             mip_gap_pct=round(mip_gap * 100, 3),
-            grid_peak_kw=(0.0 if inp.load_arr is None else float(np.max(inp.load_arr - net_power))),
+            grid_peak_kw=grid_peak,
             demand_cap_kw=float(inp.demand_cap_kw or 0.0),
+            demand_charge_delta_yuan=round(demand_delta, 2),
+            new_month_peak_kw=round(new_month_peak, 2),
         )
 
     # ------------------------------------------------------------------ #

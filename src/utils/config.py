@@ -91,6 +91,11 @@ class PriceConfig:
     # 最小有效响应功率。DR Agent 内以 MIN_MEANINGFUL_RESPONSE_KW=50 常量引用
     # （见 demand_response_agent.py）；此字段为配置化预留，后续可让 DR Agent 读取此值。
     dr_min_response_kw: float = 100.0     # 最小响应功率
+    # CBL 基线结算参数（仅 DRSignal.settlement_mode="cbl" 时生效，默认保留 delta_power 兼容）
+    cbl_top_k: int = 5
+    cbl_window_days: int = 10
+    cbl_adj_clip: float = 0.20
+    dr_min_delivery_ratio: float = 0.80
 
 
 @dataclass(frozen=True)
@@ -134,6 +139,9 @@ class DemandTariffConfig:
     min_contract_capacity_ratio: float = 0.40
     over_contract_band: float = 1.05        # 超过核定值 105% 起加价
     over_band_price_multiplier: float = 2.0  # 超出部分"加一倍收取"
+    # Phase 2.0：是否默认把月度最大需量增量成本写进 MILP 目标（默认关闭，兼容 v1.3.0 基线）
+    optimize_demand_charge: bool = False
+    demand_penalty_weight: float = 1.0
 
 
 @dataclass(frozen=True)

@@ -178,6 +178,7 @@ def dr_handler_node(state: SchedulingState) -> Dict:
         time_index=state["time_index"],
         cfg=cfg,
         dr_agent=DemandResponseAgent(cfg),
+        historical_data=state.get("historical_data"),
     )
 
     updates: Dict = {

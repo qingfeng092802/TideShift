@@ -12,13 +12,14 @@
 import copy
 import math
 from dataclasses import dataclass
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
 
 import numpy as np
 import pandas as pd
 
 from src.models.battery_degradation_model import BatteryDegradationModel
 from src.models.battery_thermal_model import BatteryThermalModel
+from src.models.dr_cbl import compute_cbl, settle_dr_cbl
 from src.utils.config import active_config
 from src.utils.logger import get_logger
 
@@ -36,6 +37,8 @@ class DRSignal:
     target_reduction_kw: float       # 目标削减/填谷功率 kW
     subsidy_per_kwh: float           # 补贴单价 元/kWh
     dr_type: str = "peak_shaving"    # 类型：peak_shaving削峰 / valley_filling填谷 / reserve备用
+    settlement_mode: str = "delta_power"  # "delta_power" | "cbl"
+    penalty_per_kwh: float = 0.0     # CBL 欠发考核罚金单价（元/kWh）
 
 
 @dataclass
@@ -51,6 +54,9 @@ class DRResponse:
     net_dr_revenue_yuan: float       # DR净收益 元
     max_temp_during_dr_c: float      # DR期间最高温度
     feasibility_check: Dict          # 可行性校验结果
+    penalty_yuan: float = 0.0        # CBL 欠发考核罚金 元
+    delivery_ratio: float = 0.0      # CBL 履约达标率
+    cbl_kw: Optional[np.ndarray] = None  # CBL 基线曲线（仅 cbl 模式）
 
 
 class DemandResponseAgent:
@@ -201,6 +207,7 @@ class DemandResponseAgent:
         ambient_temp_profile: np.ndarray,
         load_profile: np.ndarray,
         time_index: pd.DatetimeIndex,
+        historical_data: Optional[pd.DataFrame] = None,
     ) -> DRResponse:
         """评估并响应需求响应信号（三重校验：热安全 → 用能底线 → SOC/功率 → 收益）。"""
         dr_signal = copy.deepcopy(dr_signal)
@@ -343,10 +350,59 @@ class DemandResponseAgent:
         thermal_check["final_max_temp"] = round(post_max_temp, 1)
         thermal_check["window_max_temp"] = round(max_temp_dr, 1)
 
-        # 7. 收益校验（精确分段积分衰减轨迹差分，与 MILP/报表同源）
-        revenue_check = self._check_dr_revenue(
-            dr_indices, dr_signal, base_arr, adjusted_power, current_soc,
-        )
+        # 7. 收益校验（默认增量功率口径；settlement_mode="cbl" 时走严格因果 CBL 基线结算）
+        cbl_curve: Optional[np.ndarray] = None
+        revenue_check: Dict[str, Any]
+        if dr_signal.settlement_mode == "cbl" and historical_data is not None:
+            price_cfg = self.cfg.price
+            cbl_res = compute_cbl(
+                historical_data=historical_data,
+                dr_indices=dr_indices,
+                time_index=tidx,
+                day_load_kw=load_arr,
+                top_k=price_cfg.cbl_top_k,
+                window_days=price_cfg.cbl_window_days,
+                adj_clip=price_cfg.cbl_adj_clip,
+            )
+            cbl_curve = cbl_res.cbl_kw
+            cbl_settle = settle_dr_cbl(
+                cbl_kw=cbl_res.cbl_kw,
+                load_kw=load_arr,
+                adjusted_power_kw=adjusted_power,
+                dr_indices=dr_indices,
+                target_reduction_kw=max_response_power,
+                subsidy_per_kwh=dr_signal.subsidy_per_kwh,
+                dt_hours=self.battery_cfg.time_step_hours,
+                dr_type=dr_signal.dr_type,
+                min_delivery_ratio=price_cfg.dr_min_delivery_ratio,
+                penalty_per_kwh=dr_signal.penalty_per_kwh,
+            )
+            base_deg = self.degradation_model.compute_degradation_from_power(
+                base_arr, initial_soc=current_soc, time_step_hours=self.battery_cfg.time_step_hours
+            )
+            adj_deg = self.degradation_model.compute_degradation_from_power(
+                adjusted_power, initial_soc=current_soc, time_step_hours=self.battery_cfg.time_step_hours
+            )
+            deg_diff = float(adj_deg.degradation_cost_yuan - base_deg.degradation_cost_yuan)
+            net_rev = cbl_settle.net_dr_settlement_yuan - deg_diff
+            revenue_check = {
+                "profitable": bool(net_rev > 0.0 and cbl_settle.passed_delivery_floor),
+                "estimated_subsidy": round(cbl_settle.subsidy_yuan, 2),
+                "estimated_degradation": round(deg_diff, 2),
+                "penalty_yuan": round(cbl_settle.penalty_yuan, 2),
+                "delivery_ratio": round(cbl_settle.delivery_ratio, 4),
+                "net_revenue": round(net_rev, 2),
+                "response_power_kw": round(cbl_settle.response_power_kw, 1),
+                "response_energy_kwh": round(cbl_settle.response_energy_kwh, 1),
+                "settlement_mode": "cbl",
+                "cbl_method": cbl_res.method,
+                "cbl_adj_factor": cbl_res.adj_factor,
+                "cbl_selected_days": cbl_res.selected_days,
+            }
+        else:
+            revenue_check = self._check_dr_revenue(
+                dr_indices, dr_signal, base_arr, adjusted_power, current_soc,
+            )
         feasibility["revenue"] = revenue_check
 
         if not revenue_check["profitable"]:
@@ -366,6 +422,9 @@ class DemandResponseAgent:
             net_dr_revenue_yuan=revenue_check["net_revenue"],
             max_temp_during_dr_c=round(max_temp_dr, 1),
             feasibility_check=feasibility,
+            penalty_yuan=float(revenue_check.get("penalty_yuan", 0.0)),
+            delivery_ratio=float(revenue_check.get("delivery_ratio", 0.0)),
+            cbl_kw=cbl_curve,
         )
 
     def _check_thermal_safety(

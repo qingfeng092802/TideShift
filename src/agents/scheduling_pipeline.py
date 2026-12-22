@@ -41,6 +41,8 @@ class DailyReport:
     alerts: List[str]
     explanation: str = ""
     explanation_source: str = "none"   # llm / rule / none
+    demand_charge_delta_yuan: float = 0.0
+    dr_penalty_yuan: float = 0.0
 
     def to_dict(self) -> dict:
         return {
@@ -144,6 +146,7 @@ def process_single_dr_event(
     time_index: pd.DatetimeIndex,
     cfg: SystemConfig,
     dr_agent: Optional[DemandResponseAgent] = None,
+    historical_data: Optional[pd.DataFrame] = None,
 ) -> DRResponse:
     """用**当前最新 final_power** 重放温/SOC 后处理单个 DR 事件。"""
     sig = copy.deepcopy(dr_signal)
@@ -169,6 +172,7 @@ def process_single_dr_event(
         ambient_temp_profile=ambient_temp_profile,
         load_profile=load_profile,
         time_index=tidx,
+        historical_data=historical_data,
     )
 
 
@@ -268,7 +272,9 @@ def finalize_schedule_and_report(
     )
     max_temp = float(thermal_result["max_temperature_c"])
     deg_cost = float(deg_result.degradation_cost_yuan)
-    net_revenue = arbitrage_rev + total_dr_subsidy - deg_cost
+    total_dr_penalty = float(sum(float(getattr(r, "penalty_yuan", 0.0)) for r in dr_responses if r.accepted))
+    demand_delta = float(getattr(base_schedule, "demand_charge_delta_yuan", 0.0))
+    net_revenue = arbitrage_rev + total_dr_subsidy - total_dr_penalty - deg_cost - demand_delta
 
     all_alerts = list(alerts)
     if max_temp >= bat.temp_critical:
@@ -326,6 +332,8 @@ def finalize_schedule_and_report(
         forecast_mape=float(forecast_mape),
         dr_events_count=dr_count,
         alerts=all_alerts,
+        demand_charge_delta_yuan=demand_delta,
+        dr_penalty_yuan=total_dr_penalty,
     )
     return final_schedule, report
 
