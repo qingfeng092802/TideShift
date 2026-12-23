@@ -81,6 +81,7 @@ jobs:
       - run: pip install "ruff>=0.12.0,<1.0" "mypy>=1.17.1,<2.0"
       - run: ruff check --output-format=github .
       - run: mypy
+      - run: python tools/check_contrast.py
 
   full-tests:
     # 定时（nightly）与手动触发时跑全量（含 slow），作为发版前的标准回归入口

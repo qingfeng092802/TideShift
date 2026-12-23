@@ -3,6 +3,19 @@
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本（SemVer）。
 唯一版本号来源：`src/__init__.py` 的 `__version__`。
 
+## [4.0.0] - 2026-12-23
+
+Apple HIG 前端视觉、布局与交互体验全量升级（保持零构建、8 页与 522+ 项测试零回归）。
+
+### 变更（Changed）
+
+- **统一 Apple HIG 双主题语义 Token**：[app.css](web/css/app.css) 与 [charts.js](web/js/charts.js) 消除亮色 Arco / 暗色 BlockPulse 割裂，统一为精密白（`#F5F5F7 / #FFFFFF / #0066CC`）与调度石墨（`#121316 / #1C1E24 / #409CFF`），充/放/热告警语义跨主题恒定。
+- **Liquid Glass 材质铁律**：仅应用于 Topbar、`<1440px` 浮动 AI 抽屉与 `<dialog>`，内容卡片/表格/图表保持纯实色；支持 `prefers-reduced-transparency` 自动降级。
+- **非阻塞壳层与克制动效**：移除启动强制全屏 `#welcome` 阻塞，改直达总览 + 演示单行可关闭引导条；`<1440px` AI 抽屉改浮动覆盖不挤压 ECharts；已有上下文再求解改顶部 `#inline-solve-bar` 行内进度条；剥离高频切换 `250ms` 过渡改 `0ms`。
+- **交互增强与渐进披露**：补齐 Hash/Query 深链接路由、中文 IME 安全回车、`[`/`]`/`Esc` 快捷键与 `:focus-visible` 焦点环；`thermal` 默认视图启用 `echarts.connect("thermal-sync")` 温度-功率/SOC 双图同步十字准星；`traces` 拆分为「链路追溯」与「运维校验与寻优」二级视图；`settings` 新增未保存脏状态提示条。
+- 新增零依赖 WCAG AA 对比度校验脚本 `tools/check_contrast.py` 并接入 CI `lint` job。
+- 同步升级 `src/__init__.py`、`web/index.html`、`README.md`、`README.en.md` 至 `4.0.0`。
+
 ## [3.3.1] - 2026-12-23
 
 收口 `v3.x` Web 看板与部署体验。

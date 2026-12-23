@@ -66,7 +66,8 @@ const App = {
     this.renderDataCaption();
     this.bindGlobal();
     this.renderChat();
-    this.showPage("dashboard");
+    const initialRoute = this.parseHash();
+    this.showPage(initialRoute.page, { query: initialRoute.query, replaceHash: true });
     // 未就绪 → 自动触发求解并轮询，首启不需要用户先点按钮
     this.checkSolve();
     setInterval(() => this.pollProgress(), 900);
@@ -94,9 +95,30 @@ const App = {
         syncSidebarTrack();
       }
     });
-    // 欢迎页：boot 完成后展示（后台继续求解，进入后可见进度）
+    // v4.0 Apple HIG：直达内容，移除强制全屏 #welcome 阻塞；演示数据下改为可关闭单行引导条
     this.bindWelcome();
-    this.showWelcome();
+    this.syncDemoBanner();
+    window.addEventListener("hashchange", () => {
+      const r = this.parseHash();
+      if (r.page !== State.page) this.showPage(r.page, { query: r.query, skipHash: true });
+    });
+  },
+
+  parseHash() {
+    const raw = (location.hash || "").replace(/^#\/?/, "");
+    const [p, qs] = raw.split("?");
+    const valid = NAV.some((n) => n.id === p) ? p : "dashboard";
+    const query = {};
+    if (qs) new URLSearchParams(qs).forEach((v, k) => { query[k] = v; });
+    return { page: valid, query };
+  },
+
+  syncDemoBanner() {
+    const bar = $("#demo-banner");
+    if (!bar) return;
+    const isCustom = Boolean(State.boot && State.boot.data_info && State.boot.data_info.is_custom);
+    const closed = sessionStorage.getItem("demo_banner_closed") === "1";
+    bar.style.display = (!isCustom && !closed) ? "flex" : "none";
   },
 
   /* ---------- 欢迎页 ---------- */
@@ -124,7 +146,33 @@ const App = {
       $("#upload-dlg").showModal();
     });
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape") this.dismissWelcome();
+      if (e.key === "Escape") {
+        this.dismissWelcome();
+        if (document.body.classList.contains("chat-open") && window.innerWidth < 1440) {
+          document.body.classList.remove("chat-open");
+          localStorage.setItem("chatPanelCollapsed", "1");
+        }
+        return;
+      }
+      const tag = (e.target && e.target.tagName || "").toLowerCase();
+      if (tag === "input" || tag === "textarea" || tag === "select" || (e.target && e.target.isContentEditable)) return;
+      if (e.key === "[") {
+        $("#sidebar").classList.toggle("collapsed");
+        syncSidebarTrack();
+      } else if (e.key === "]") {
+        const open = document.body.classList.toggle("chat-open");
+        localStorage.setItem("chatPanelCollapsed", open ? "0" : "1");
+      }
+    });
+    const dUp = $("#demo-upload");
+    if (dUp) dUp.addEventListener("click", () => { this.refreshUploadDlg(); $("#upload-dlg").showModal(); });
+    const dOv = $("#demo-overview");
+    if (dOv) dOv.addEventListener("click", () => this.showWelcome());
+    const dCl = $("#demo-close");
+    if (dCl) dCl.addEventListener("click", () => {
+      sessionStorage.setItem("demo_banner_closed", "1");
+      const bar = $("#demo-banner");
+      if (bar) bar.style.display = "none";
     });
   },
 
@@ -149,8 +197,15 @@ const App = {
       afterLayout();
     });
     $("#btn-theme").addEventListener("click", () => this.setTheme(State.theme === "dark" ? "light" : "dark"));
-    // 对话
+    // 对话（中文 IME 选词回车防误发）
     $("#chat-form").addEventListener("submit", (e) => { e.preventDefault(); this.sendChat(); });
+    const ci = $("#chat-input");
+    if (ci) ci.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+        e.preventDefault();
+        this.sendChat();
+      }
+    });
     $("#btn-chat-clear").addEventListener("click", async () => {
       await API.post("/api/chat/clear");
       State.chatHistory = null;
@@ -255,8 +310,19 @@ const App = {
     $$("#nav .nav-item").forEach((b) => b.addEventListener("click", () => this.showPage(b.dataset.page)));
   },
 
-  /* ---------- 页面切换 ---------- */
-  async showPage(id) {
+  /* ---------- 页面切换（含 Hash/Query 深链接同步） ---------- */
+  async showPage(id, opts) {
+    const o = opts || {};
+    if (!NAV.some((n) => n.id === id)) id = "dashboard";
+    if (!o.skipHash) {
+      const qs = o.query && Object.keys(o.query).length ? "?" + new URLSearchParams(o.query).toString() : "";
+      const nextHash = `#/${id}${qs}`;
+      if (location.hash !== nextHash) {
+        if (o.replaceHash) history.replaceState(null, "", nextHash);
+        else location.hash = nextHash;
+      }
+    }
+    State.routeQuery = o.query || this.parseHash().query || {};
     // 请求序号防竞态——await 期间用户切页时，过期响应直接丢弃，避免覆盖新页面
     const seq = (this._pageSeq = (this._pageSeq || 0) + 1);
     State.page = id;
@@ -353,7 +419,22 @@ const App = {
     }
     this._lastPr = pr;
     if (pr.running) {
-      this.showVeil(true);
+      const hasCtx = Boolean(State.pages && State.pages[State.page]);
+      const ib = $("#inline-solve-bar");
+      if (hasCtx && ib) {
+        // 已有上下文时绝不全屏阻塞：展示顶部行内进度，保留原图表对比
+        $("#solve-veil").style.display = "none";
+        $("#pages-root").style.display = "block";
+        ib.style.display = "flex";
+        const il = $("#inline-solve-label");
+        const ifill = $("#inline-solve-fill");
+        const ipct = $("#inline-solve-pct");
+        if (il) il.innerHTML = iconize(pr.label || "正在更新调度方案…");
+        if (ifill) ifill.style.width = (pr.percent || 3) + "%";
+        if (ipct) ipct.textContent = (pr.percent || 3) + "%";
+      } else {
+        this.showVeil(true);
+      }
       // iconize：进度标签来自后端（"✅ 全部智能体执行完毕"），状态字符在呈现层换成同一套描边图标
       $("#solve-label").innerHTML = iconize(pr.label || "运行中…");
       $("#solve-fill").style.width = (pr.percent || 3) + "%";
@@ -412,6 +493,8 @@ const App = {
   hideVeil() {
     $("#solve-veil").style.display = "none";
     $("#pages-root").style.display = "block";
+    const ib = $("#inline-solve-bar");
+    if (ib) ib.style.display = "none";
     // 重置运行状态（计时器/日志/步骤记录）
     this._solveStart = null;
     this._logs = [];

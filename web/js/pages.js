@@ -737,15 +737,17 @@ function renderThermal(root, d) {
     </div>
     <div class="chart-card" style="padding-bottom:0;">
       <div class="subtabs" style="margin-bottom:0;">
-        <button class="subtab active" data-t="temp">${ico("thermometer")} 温度趋势</button>
+        <button class="subtab active" data-t="coupled">${ico("thermometer")} 联动诊断</button>
         <button class="subtab" data-t="load">${ico("trend")} 负荷对比</button>
-        <button class="subtab" data-t="power">${ico("bolt")} 功率与SOC</button>
         <button class="subtab" data-t="rev">${ico("money")} 收益分解</button>
       </div>
       <div style="padding:6px 0 10px;">
-        <div class="tabpane active" data-t="temp"><div class="chart" id="th-temp" style="height:380px;"></div></div>
+        <div class="tabpane active" data-t="coupled">
+          <div class="chart" id="th-temp" style="height:280px;"></div>
+          <div style="font-size:11px;color:var(--text-3);padding:4px 10px 2px;">温度与功率/SOC 图表已启用十字准星同步联动（echarts.connect）</div>
+          <div class="chart" id="th-power" style="height:260px;"></div>
+        </div>
         <div class="tabpane" data-t="load"><div class="chart" id="th-load" style="height:380px;"></div></div>
-        <div class="tabpane" data-t="power"><div class="chart" id="th-power" style="height:380px;"></div></div>
         <div class="tabpane" data-t="rev"><div class="chart" id="th-rev" style="height:380px;"></div></div>
       </div>
     </div>
@@ -872,6 +874,14 @@ function mountThermalCharts(root, d) {
   chartTemp($("#th-temp", root), d, State.thermalScope);
   chartLoad($("#th-load", root), d, true, eng ? "eng" : "pure_econ");
   chartPowerDual($("#th-power", root), d);
+  // 联动诊断双图同步十字准星（Apple HIG charts.md：关联因果同屏可比）
+  const tEl = $("#th-temp", root);
+  const pEl = $("#th-power", root);
+  if (typeof echarts !== "undefined" && tEl && pEl && tEl.__chart && pEl.__chart) {
+    tEl.__chart.group = "thermal-sync";
+    pEl.__chart.group = "thermal-sync";
+    echarts.connect("thermal-sync");
+  }
   chartWaterfall($("#th-rev", root), {
     x: ["峰谷套利", "DR补贴", "衰减成本", "净收益"],
     y: [r.arbitrage_revenue_yuan, r.dr_subsidy_yuan, -r.degradation_cost_yuan],
@@ -1470,8 +1480,25 @@ const fmtPath = (f) => { const m = /\(([^)]+)\)/.exec(String(f || "")); return m
     await collectSettingsParams(root);
     const r = await API.post("/api/settings/save");
     $("#save-cfg-msg", root).innerHTML = ico("check") + " " + esc(r.msg);
+    const db = $("#settings-dirty-bar", root);
+    if (db) db.style.display = "none";
     toast("配置已保存", "ok");
   });
+  // v4.0 设置页脏状态提示条（macOS Settings 未保存变更 -> 放弃 / 保存）
+  const dirtyBar = document.createElement("div");
+  dirtyBar.id = "settings-dirty-bar";
+  dirtyBar.className = "dirty-bar";
+  dirtyBar.style.display = "none";
+  dirtyBar.innerHTML = `<span>${ico("info")} 检测到未保存的参数变更</span>`
+    + `<div style="display:flex;gap:8px;"><button class="btn btn-sm" id="st-dirty-discard">放弃</button>`
+    + `<button class="btn btn-sm btn-primary" id="st-dirty-save">保存并生效</button></div>`;
+  root.prepend(dirtyBar);
+  root.addEventListener("input", (ev) => {
+    const id = (ev.target && ev.target.id) || "";
+    if (/^(p-|price-|lp-|mp-)/.test(id)) dirtyBar.style.display = "flex";
+  });
+  $("#st-dirty-discard", root).addEventListener("click", () => { App.renderPage("settings", true); });
+  $("#st-dirty-save", root).addEventListener("click", () => { $("#btn-save-cfg", root).click(); });
   $("#btn-reset-cfg", root).addEventListener("click", async () => {
     const r = await API.post("/api/settings/reset");
     State.boot.params = r.params;
@@ -1643,11 +1670,18 @@ async function renderTraces(root) {
   const degraded = runs.filter((r) => r.status !== "ok" && r.status !== "running").length;
   const slowest = runs.reduce((a, r) => Math.max(a, Number(r.duration_ms) || 0), 0);
 
+  const activeTraceTab = (State.routeQuery && State.routeQuery.tab === "ops") ? "ops" : "trace";
   root.innerHTML = `
     <div class="page-title">运行追溯</div>
-    <div class="page-subtitle">每次求解 / 对话 / 解释 / 寻优的事件序列 · 只读</div>
+    <div class="page-subtitle">链路事件瀑布与进阶运维校验 · 二级渐进披露</div>
 
-    <div class="grid grid-4" style="margin-top:16px;">
+    <div class="subtabs" id="tr-subtabs" style="margin-top:14px;">
+      <button class="subtab ${activeTraceTab === "trace" ? "active" : ""}" data-t="trace">${ico("receipt")} 链路追溯</button>
+      <button class="subtab ${activeTraceTab === "ops" ? "active" : ""}" data-t="ops">${ico("bars")} 运维校验与寻优（v2.2–v3.0）</button>
+    </div>
+
+    <div class="tabpane ${activeTraceTab === "trace" ? "active" : ""}" data-t="trace">
+    <div class="grid grid-4" style="margin-top:12px;">
       <div class="kpi-card"><div class="kpi-label">内存环形里的运行</div>
         <div class="kpi-value num">${runs.length}</div>
         <div class="kpi-sub">环形容量 ${cap} 次，重启即清空</div></div>
@@ -1689,8 +1723,10 @@ async function renderTraces(root) {
       <div class="d">去「数据总览」点一次重新调度，或打开右侧对话问一句，回来这里就有了。</div></div>`}
 
     <div id="tr-detail"></div>
+    </div>
 
-    <div class="section-title" style="margin-top:22px;">${ico("bars")} 实用化进阶引擎（v2.2）</div>
+    <div class="tabpane ${activeTraceTab === "ops" ? "active" : ""}" data-t="ops">
+    <div class="section-title" style="margin-top:12px;">${ico("bars")} 实用化进阶引擎（v2.2–v3.0）</div>
     <div class="grid grid-2" style="gap:14px;">
       <div class="panel-card" id="v22-demand-card">
         <div style="font-weight:600;margin-bottom:8px;">${ico("sliders")} 月度需量联合优化 & DR CBL 结算</div>
@@ -1778,7 +1814,14 @@ async function renderTraces(root) {
           使用 ParameterSearchAgent 先粗搜后独立复验，未通过安全校验或未获 admin 审批不会写入系统参数。
         </div>
       </div>
+    </div>
     </div>`;
+  bindSubTabs(root);
+  $$("#tr-subtabs .subtab", root).forEach((btn) => btn.addEventListener("click", () => {
+    const t = btn.getAttribute("data-t");
+    const nextHash = t === "ops" ? "#/traces?tab=ops" : "#/traces";
+    if (location.hash !== nextHash) history.replaceState(null, "", nextHash);
+  }));
 
   const saveBtn = $("#v22-save-params", root);
   if (saveBtn) saveBtn.addEventListener("click", async () => {

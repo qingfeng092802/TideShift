@@ -1,16 +1,17 @@
 /* ================= ECharts 图表层（双主题） ================= */
 function chartPalette() {
   const dark = State.theme === "dark";
+  // Apple HIG 统一双主题物理语义：充=青绿 / 放=暖橙 / 热告警=系统红 / 主基准=系统蓝
   return dark ? {
-    charge: "#4cc3ff", discharge: "#ff8a3d", price: "#ffb25e", soc: "#ff8a3d",
-    temp: "#ff5c5c", ambient: "#4cc3ff", load: "#4cc3ff", loadAct: "#8a8798",
-    text: "#d5d2dc", title: "#f4f2ee", grid: "rgba(255,255,255,0.08)", axis: "rgba(255,255,255,0.18)",
-    seq: ["#ff8a3d", "#4cc3ff", "#ffd666", "#9b8aff", "#35d0c5"],
+    charge: "#2dd4bf", discharge: "#fb923c", price: "#fb923c", soc: "#fb923c",
+    temp: "#ff453a", ambient: "#409cff", load: "#409cff", loadAct: "#a1a1a6",
+    text: "#a1a1a6", title: "#f5f5f7", grid: "rgba(255,255,255,0.08)", axis: "rgba(255,255,255,0.18)",
+    seq: ["#409cff", "#2dd4bf", "#fb923c", "#ff453a", "#ffd60a"],
   } : {
-    charge: "#165dff", discharge: "#ff7d00", price: "#ff7d00", soc: "#ff7d00",
-    temp: "#f53f3f", ambient: "#165dff", load: "#165dff", loadAct: "#86909c",
-    text: "#4e5969", title: "#1d2129", grid: "rgba(29,33,41,0.08)", axis: "rgba(29,33,41,0.2)",
-    seq: ["#165dff", "#14c9c9", "#f7ba1e", "#722ed1", "#ff7d00"],
+    charge: "#0f766e", discharge: "#ea580c", price: "#ea580c", soc: "#ea580c",
+    temp: "#d70015", ambient: "#0066cc", load: "#0066cc", loadAct: "#636366",
+    text: "#515154", title: "#1d1d1f", grid: "rgba(20,24,31,0.08)", axis: "rgba(20,24,31,0.18)",
+    seq: ["#0066cc", "#0f766e", "#c2410c", "#d70015", "#9a4d00"],
   };
 }
 
@@ -18,13 +19,14 @@ const AX_TEXT = () => ({ color: chartPalette().text, fontSize: 10.5 });
 
 function chartOption() {
   const p = chartPalette();
+  const reduce = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   return {
-    animationDuration: 600,
-    textStyle: { color: p.text, fontFamily: "-apple-system,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif", fontSize: 11 },
+    animationDuration: reduce ? 0 : 200,
+    textStyle: { color: p.text, fontFamily: "-apple-system,BlinkMacSystemFont,'PingFang SC','Segoe UI','Microsoft YaHei',sans-serif", fontSize: 11 },
     tooltip: {
       trigger: "axis",
-      backgroundColor: State.theme === "dark" ? "rgba(23,23,31,0.96)" : "#ffffff",
-      borderColor: State.theme === "dark" ? "rgba(255,255,255,0.14)" : "#e5e6eb",
+      backgroundColor: State.theme === "dark" ? "rgba(28,30,36,0.94)" : "rgba(255,255,255,0.96)",
+      borderColor: State.theme === "dark" ? "rgba(255,255,255,0.16)" : "rgba(20,24,31,0.12)",
       textStyle: { color: p.title, fontSize: 12 },
       axisPointer: { lineStyle: { color: p.axis } },
     },

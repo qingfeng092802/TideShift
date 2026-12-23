@@ -16,3 +16,7 @@
 
 ## v3.3 多站 VPP FlexEnvelope 聚合演练（需求响应页）
 ![v3.3 多站 VPP 聚合](screenshots/10-v33-vpp.png)
+
+## v4.0 Apple HIG 双主题升级（精密白 / 调度石墨）
+![v4.0 Apple HIG 亮色总览](screenshots/11-v40-hig-light.png)
+![v4.0 Apple HIG 暗色总览](screenshots/12-v40-hig-dark.png)

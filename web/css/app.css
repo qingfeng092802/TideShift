@@ -1,96 +1,125 @@
 /* ============================================================
-   储能调度系统 · 双主题设计令牌 + 全局布局
-   深色 = BlockPulse 风格（近黑底 + 橙红强调 + 发光渐变）
-   浅色 = Arco Pro 风格（浅灰底 + 白卡片 + 蓝青图表）
+   汐储 TideShift · Apple HIG 双主题语义令牌 + Liquid Glass + 布局
+   亮色 = HIG 精密白（#F5F5F7 / #FFFFFF / #0071E3）
+   暗色 = HIG 调度石墨（#121316 / #1C1E24 / #0A84FF）
+   物理语义全主题恒定：充=青绿 / 放=暖橙 / 热告警=系统红
    ============================================================ */
 
 /* ---------- 主题令牌 ---------- */
 :root, html[data-theme="dark"] {
   color-scheme: dark;
-  --bg-page: #0a0a0e;
-  --bg-page-2: #0d0d12;
-  --bg-sidebar: #0e0e14;
-  --bg-card: #131319;
-  --bg-card-2: #17171f;
-  --bg-input: #0e0e14;
-  --bg-hover: rgba(255, 255, 255, 0.05);
-  --border: rgba(255, 255, 255, 0.08);
-  --border-strong: rgba(255, 255, 255, 0.14);
-  --text-1: #f4f2ee;
-  --text-2: #b9b5c4;
-  --text-3: #85818f;
-  --accent: #ff7a3d;            /* 主强调 · BlockPulse 橙 */
-  --accent-2: #ffb25e;
-  --accent-deep: #e85d1f;
-  --accent-soft: rgba(255, 122, 61, 0.14);
-  --accent-glow: rgba(255, 122, 61, 0.32);
-  --blue: #4cc3ff;
-  --cyan: #35d0c5;
-  --danger: #ff5c5c;
-  --warning: #ffb020;
-  --success: #4cd98a;
-  /* 语义弱底色（DR 拒绝行等），替代散装 rgba 硬编码 */
-  --danger-soft: rgba(255, 92, 92, 0.10);
-  --danger-border: rgba(255, 92, 92, 0.28);
-  --shadow-1: 0 2px 10px rgba(0, 0, 0, 0.35);
-  --shadow-2: 0 10px 32px rgba(0, 0, 0, 0.5);
+  /* Apple HIG 语义令牌（唯一权威源头） */
+  --surface-canvas: #121316;
+  --surface-content: #1c1e24;
+  --surface-grouped: #242730;
+  --surface-glass: rgba(28, 30, 36, 0.78);
+  --separator: rgba(255, 255, 255, 0.10);
+  --separator-specular: rgba(255, 255, 255, 0.16);
+  --label-primary: #f5f5f7;
+  --label-secondary: #b0b0b8;
+  --label-tertiary: #98989f;
+  --energy-charge: #2dd4bf;
+  --energy-discharge: #fb923c;
+  --energy-thermal: #ff453a;
+  --energy-accent: #409cff;     /* 暗底文字/图标对比度 AA+；实心按钮底用 --energy-accent-bg */
+  --energy-accent-bg: #0a84ff;
+  /* 兼容既有变量别名（全部指向上述单一源头） */
+  --bg-page: var(--surface-canvas);
+  --bg-page-2: #16181e;
+  --bg-sidebar: #16181d;
+  --bg-card: var(--surface-content);
+  --bg-card-2: var(--surface-grouped);
+  --bg-input: var(--surface-grouped);
+  --bg-hover: rgba(255, 255, 255, 0.06);
+  --border: var(--separator);
+  --border-strong: rgba(255, 255, 255, 0.18);
+  --text-1: var(--label-primary);
+  --text-2: var(--label-secondary);
+  --text-3: var(--label-tertiary);
+  --accent: var(--energy-accent);
+  --accent-2: #64b5ff;
+  --accent-deep: #0060df;
+  --accent-soft: rgba(10, 132, 255, 0.16);
+  --accent-glow: rgba(10, 132, 255, 0.28);
+  --blue: var(--energy-accent);
+  --cyan: var(--energy-charge);
+  --danger: var(--energy-thermal);
+  --warning: #ffd60a;
+  --success: #30d158;
+  --danger-soft: rgba(255, 69, 58, 0.12);
+  --danger-border: rgba(255, 69, 58, 0.30);
+  --shadow-1: 0 1px 3px rgba(0, 0, 0, 0.32);
+  --shadow-2: 0 12px 36px rgba(0, 0, 0, 0.52);
   --chart-grid: rgba(255, 255, 255, 0.08);
-  --radius: 14px;
-  --radius-sm: 9px;
-  --font-num: "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+  --radius: 10px;
+  --radius-sm: 8px;
+  --radius-badge: 6px;
+  --font-num: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", "Helvetica Neue", Arial, sans-serif;
 }
 html[data-theme="light"] {
   color-scheme: light;
-  --bg-page: #f5f6f7;
-  --bg-page-2: #f7f8fa;
-  --bg-sidebar: #ffffff;
-  --bg-card: #ffffff;
-  --bg-card-2: #f7f8fa;
-  --bg-input: #f2f3f5;
-  --bg-hover: rgba(22, 93, 255, 0.06);
-  --border: #e5e6eb;
-  --border-strong: #c9cdd4;
-  --text-1: #1d2129;
-  --text-2: #4e5969;
-  --text-3: #6b7480;            /* 对比度修复：#86909c≈3.3:1 → ≈4.7:1，AA 达标 */
-  --accent: #165dff;            /* 主强调 · Arco 蓝 */
-  --accent-2: #4080ff;
-  --accent-deep: #0e42d2;
-  --accent-soft: rgba(22, 93, 255, 0.10);
-  --accent-glow: rgba(22, 93, 255, 0.22);
-  --blue: #165dff;
-  --cyan: #14c9c9;
-  --danger: #d93030;            /* #f53f3f≈3.9:1 → ≈4.6:1 */
-  --warning: #c25e00;           /* #ff7d00≈2.9:1 → ≈4.7:1（仅文字用；图表底纹可保留亮橙） */
-  --success: #00891f;           /* #00b42a≈2.8:1 → ≈4.6:1 */
-  --danger-soft: rgba(217, 48, 48, 0.06);
-  --danger-border: rgba(217, 48, 48, 0.22);
-  --shadow-1: 0 1px 4px rgba(30, 42, 68, 0.08);
-  --shadow-2: 0 8px 24px rgba(30, 42, 68, 0.14);
-  --chart-grid: rgba(29, 33, 41, 0.08);
+  --surface-canvas: #f5f5f7;
+  --surface-content: #ffffff;
+  --surface-grouped: #ebecef;
+  --surface-glass: rgba(255, 255, 255, 0.78);
+  --separator: rgba(20, 24, 31, 0.10);
+  --separator-specular: rgba(255, 255, 255, 0.72);
+  --label-primary: #1d1d1f;
+  --label-secondary: #515154;
+  --label-tertiary: #5e5e63;
+  --energy-charge: #0f766e;
+  --energy-discharge: #c2410c;
+  --energy-thermal: #d70015;
+  --energy-accent: #0066cc;     /* 亮底对比度 > 5.3:1，严格通过 WCAG AA */
+  --energy-accent-bg: #0071e3;
+  --bg-page: var(--surface-canvas);
+  --bg-page-2: #f0f1f4;
+  --bg-sidebar: #f8f8fa;
+  --bg-card: var(--surface-content);
+  --bg-card-2: var(--surface-grouped);
+  --bg-input: #f2f2f5;
+  --bg-hover: rgba(0, 113, 227, 0.06);
+  --border: var(--separator);
+  --border-strong: rgba(20, 24, 31, 0.18);
+  --text-1: var(--label-primary);
+  --text-2: var(--label-secondary);
+  --text-3: var(--label-tertiary);
+  --accent: var(--energy-accent);
+  --accent-2: #0071e3;
+  --accent-deep: #0058b0;
+  --accent-soft: rgba(0, 113, 227, 0.10);
+  --accent-glow: rgba(0, 113, 227, 0.20);
+  --blue: var(--energy-accent);
+  --cyan: var(--energy-charge);
+  --danger: var(--energy-thermal);
+  --warning: #9a4d00;
+  --success: #15803d;
+  --danger-soft: rgba(215, 0, 21, 0.06);
+  --danger-border: rgba(215, 0, 21, 0.24);
+  --shadow-1: 0 1px 2px rgba(20, 24, 31, 0.05);
+  --shadow-2: 0 10px 28px rgba(20, 24, 31, 0.12);
+  --chart-grid: rgba(20, 24, 31, 0.08);
   --radius: 10px;
-  --radius-sm: 6px;
+  --radius-sm: 8px;
+  --radius-badge: 6px;
 }
 
 * { box-sizing: border-box; margin: 0; padding: 0; }
 html, body { height: 100%; }
 body {
-  font-family: -apple-system, "Segoe UI", "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei", sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "HarmonyOS Sans SC", "Segoe UI", "Microsoft YaHei", sans-serif;
   background: var(--bg-page);
   color: var(--text-1);
   font-size: 14px;
   line-height: 1.55;
   overflow: hidden;
-  transition: background 0.25s ease, color 0.25s ease;
 }
-/* 主题切换过渡补全：卡片/文字/边框跟随 250ms 渐变，消除"半成品过渡"跳变 */
-.kpi-card, .panel-card, .chart-card, .table-wrap, .topbar, .sidebar, .chatpanel,
-.sb-btn, .btn, .icon-btn, .dropzone, .nav-item, dialog, .toast, .agent-card,
-.op-bar, .solve-card, .info-note, .empty-state, .price-card, .feas-item,
-.mp-grid3, .sch-grid,
-.dtable th, .dtable td, .subtab, .msg .bubble {
-  transition: background-color 0.25s ease, color 0.25s ease, border-color 0.25s ease;
-}
+/* 键盘焦点环（Apple HIG 可访问性强制要求） */
+:focus-visible { outline: 2px solid var(--energy-accent); outline-offset: 2px; border-radius: 6px; }
+/* 光学字距与等宽数字 */
+.page-title, .kpi-value { letter-spacing: -0.02em; }
+.kpi-label { letter-spacing: 0.01em; }
+.num, .kpi-value, .metric-value, .dtable td { font-variant-numeric: tabular-nums lining-nums; }
 ::-webkit-scrollbar { width: 8px; height: 8px; }
 ::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 8px; }
 ::-webkit-scrollbar-track { background: transparent; }
@@ -111,23 +140,46 @@ input, select { font-family: inherit; }
 }
 .skip-link:focus { top: 8px; }
 
-/* ---------- 三栏骨架 ---------- */
+/* ---------- 三栏骨架（高频切换 0ms；<1440px AI 抽屉浮动覆盖不挤压 ECharts） ---------- */
 .app {
   display: grid;
   grid-template-columns: 236px minmax(0, 1fr) 0px;
   height: 100vh;
-  transition: grid-template-columns 0.28s cubic-bezier(0.4, 0, 0.2, 1);
 }
 body.chat-open .app { grid-template-columns: 236px minmax(0, 1fr) 356px; }
-/* 🔴 修复：收起侧栏时同步收掉第一列轨道——此前 .sidebar.collapsed 只是 display:none，
-   第一列仍是固定 236px，导致 main 掉进侧栏轨道被压成窄条（topbar 竖排、内容挤左）。
-   主路径：JS 切换 .sb-closed 类（兼容不支持 :has() 的旧内核浏览器）；
-   :has() 规则保留作无 JS 场景兜底。 */
 .app.sb-closed { grid-template-columns: 0px minmax(0, 1fr) 0px; }
 body.chat-open .app.sb-closed { grid-template-columns: 0px minmax(0, 1fr) 356px; }
 .app:has(> .sidebar.collapsed) { grid-template-columns: 0px minmax(0, 1fr) 0px; }
 body.chat-open .app:has(> .sidebar.collapsed) { grid-template-columns: 0px minmax(0, 1fr) 356px; }
 body.chat-open .sidebar.collapsed ~ .main { min-width: 0; }
+@media (max-width: 1439px) {
+  body.chat-open .app,
+  body.chat-open .app.sb-closed,
+  body.chat-open .app:has(> .sidebar.collapsed) {
+    grid-template-columns: 236px minmax(0, 1fr) 0px;
+  }
+  body.chat-open .app.sb-closed,
+  body.chat-open .app:has(> .sidebar.collapsed) {
+    grid-template-columns: 0px minmax(0, 1fr) 0px;
+  }
+  .chatpanel {
+    position: fixed;
+    top: 0;
+    right: 0;
+    width: min(368px, 94vw);
+    z-index: 95;
+    box-shadow: var(--shadow-2);
+    background: var(--surface-glass);
+    backdrop-filter: blur(20px) saturate(160%);
+    -webkit-backdrop-filter: blur(20px) saturate(160%);
+    border-left: 1px solid var(--separator-specular);
+    animation: drawer-in 0.22s cubic-bezier(0.32, 0.72, 0, 1);
+  }
+}
+@keyframes drawer-in {
+  from { transform: translateX(18px); opacity: 0; }
+  to { transform: translateX(0); opacity: 1; }
+}
 
 /* 🔴 修复：显式锁定三栏的列位置。
    此前依赖 grid 的自动放置——一旦某个子项被 display:none（如 .sidebar.collapsed），
@@ -147,7 +199,6 @@ body.chat-open .sidebar.collapsed ~ .main { min-width: 0; }
   flex-direction: column;
   padding: 18px 14px 14px;
   overflow-y: auto;
-  transition: background 0.25s ease;
 }
 .sidebar.collapsed { display: none; }
 .brand { display: flex; align-items: center; gap: 10px; padding: 2px 6px 14px; }
@@ -231,14 +282,55 @@ details[open] > .formula-sum svg { transform: rotate(90deg); }
   height: 54px; flex-shrink: 0;
   display: flex; align-items: center; gap: 14px;
   padding: 0 20px;
-  background: var(--bg-page);
-  border-bottom: 1px solid var(--border);
+  background: var(--surface-glass);
+  backdrop-filter: blur(20px) saturate(160%);
+  -webkit-backdrop-filter: blur(20px) saturate(160%);
+  border-bottom: 1px solid var(--separator);
+  box-shadow: inset 0 1px 0 var(--separator-specular);
+  position: relative;
+  z-index: 20;
+}
+/* 顶部非阻塞引导条 & 行内求解进度条（v4.0 HIG） */
+.demo-banner {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 6px 20px; font-size: 12px; color: var(--text-2);
+  background: var(--surface-grouped); border-bottom: 1px solid var(--separator);
+  flex-shrink: 0; flex-wrap: wrap;
+}
+.demo-banner-actions { display: flex; align-items: center; gap: 8px; }
+.inline-solve-bar {
+  display: flex; align-items: center; gap: 10px;
+  padding: 6px 20px; font-size: 12px; color: var(--text-1);
+  background: var(--accent-soft); border-bottom: 1px solid var(--separator);
+  flex-shrink: 0;
+}
+.inline-solve-track { flex: 1; height: 4px; border-radius: 99px; background: var(--separator); overflow: hidden; max-width: 320px; }
+.inline-solve-fill { height: 100%; width: 0%; background: var(--energy-accent-bg); border-radius: 99px; transition: width 0.2s cubic-bezier(0.23, 1, 0.32, 1); }
+.dirty-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 10px 14px; margin-bottom: 12px; border-radius: var(--radius-sm);
+  background: var(--accent-soft); border: 1px solid var(--energy-accent);
+  font-size: 12.5px; color: var(--text-1);
+}
+dialog {
+  background: var(--surface-glass);
+  backdrop-filter: blur(20px) saturate(160%);
+  -webkit-backdrop-filter: blur(20px) saturate(160%);
+  border: 1px solid var(--separator-specular);
+}
+@media (prefers-reduced-transparency: reduce) {
+  .topbar, .chatpanel, dialog {
+    background: var(--surface-content) !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+    border-color: var(--border-strong) !important;
+  }
 }
 .icon-btn {
   width: 32px; height: 32px; border-radius: 8px;
   border: 1px solid var(--border); background: var(--bg-card);
   color: var(--text-2); display: flex; align-items: center; justify-content: center;
-  transition: all 0.16s ease;
+  cursor: pointer;
 }
 .icon-btn:hover { color: var(--accent); border-color: var(--accent); box-shadow: 0 0 12px var(--accent-glow); }
 .icon-btn svg { width: 16px; height: 16px; }
