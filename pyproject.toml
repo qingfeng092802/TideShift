@@ -135,6 +135,7 @@ select = ["E4", "E7", "E9", "E501", "F", "W", "I", "B", "C4"]
 #
 # B008：FastAPI 的 File(...) / Depends(...) 写在默认值里是框架要求的写法，不是笔误。
 "backend/server.py" = ["E402", "B008"]
+"backend/routers/*.py" = ["B008"]
 "backend/manage.py" = ["E402"]
 
 # ==============================================================================
@@ -149,7 +150,7 @@ select = ["E4", "E7", "E9", "E501", "F", "W", "I", "B", "C4"]
 # ==============================================================================
 [tool.mypy]
 python_version = "3.13"
-files = ["src"]
+files = ["src", "backend"]
 ignore_missing_imports = true
 no_implicit_optional = true
 warn_redundant_casts = true

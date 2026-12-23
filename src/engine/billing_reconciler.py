@@ -88,6 +88,7 @@ def reconcile_month_bill(
     hvac_cost_yuan: float = 0.0,
     enable_ancillary: bool = False,
     max_workers: int = 8,
+    executor: Optional[ThreadPoolExecutor] = None,
 ) -> MonthlyBillReport:
     """并发求解某月全部日期并生成严格闭合的 Bid-to-Bill 月度对账单。"""
     c = cfg or CONFIG
@@ -126,8 +127,11 @@ def reconcile_month_bill(
         )
         return d, loads, prices, res
 
-    with ThreadPoolExecutor(max_workers=min(max_workers, len(groups)), thread_name_prefix="bill") as pool:
-        outs = list(pool.map(_solve_day, groups))
+    if executor is not None:
+        outs = list(executor.map(_solve_day, groups))
+    else:
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(groups)), thread_name_prefix="bill") as pool:
+            outs = list(pool.map(_solve_day, groups))
 
     period_kwh = {"尖": 0.0, "峰": 0.0, "平": 0.0, "谷": 0.0}
     period_cost = {"尖": 0.0, "峰": 0.0, "平": 0.0, "谷": 0.0}

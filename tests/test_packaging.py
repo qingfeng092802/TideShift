@@ -252,9 +252,9 @@ def test_ruff_config_is_scoped_and_documented():
 
 
 def test_mypy_scope_is_src():
-    """mypy 作用域收在 src/，并开启 no_implicit_optional。"""
+    """mypy 作用域覆盖 src/ 与 backend/，并开启 no_implicit_optional。"""
     mypy_cfg = _load_pyproject()["tool"]["mypy"]
-    assert mypy_cfg["files"] == ["src"], mypy_cfg["files"]
+    assert mypy_cfg["files"] == ["src", "backend"], mypy_cfg["files"]
     assert mypy_cfg["no_implicit_optional"] is True, (
         "开启 no_implicit_optional：`x: int = None` 是隐式 Optional，"
         "在 3.13 + 新 mypy 下是错误而不是警告")

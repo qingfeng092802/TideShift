@@ -269,6 +269,7 @@ def run_asset_sizing(
     max_rep_days: int = 24,
     include_demand_saving: bool = False,
     max_workers: Optional[int] = None,
+    executor: Optional[ThreadPoolExecutor] = None,
 ) -> SizingReport:
     """并发运行容量选型网格并按 NPV 降序返回方案排名。"""
     import time
@@ -335,8 +336,13 @@ def run_asset_sizing(
                 )
                 return res, w, loads, prices
 
-            with ThreadPoolExecutor(max_workers=min(workers, len(day_inputs)), thread_name_prefix="sizing") as pool:
-                outs = list(pool.map(_solve_one, day_inputs))
+            if executor is not None:
+                outs = list(executor.map(_solve_one, day_inputs))
+            else:
+                with ThreadPoolExecutor(
+                    max_workers=min(workers, len(day_inputs)), thread_name_prefix="sizing"
+                ) as pool:
+                    outs = list(pool.map(_solve_one, day_inputs))
 
             y1_arb = 0.0
             y1_pv = 0.0
