@@ -231,7 +231,21 @@ const $ = (sel, root) => (root || document).querySelector(sel);
 const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
-function fmtMoney(v) { return Math.abs(v - Math.round(v)) < 0.005 ? `¥${v.toLocaleString("zh-CN", { maximumFractionDigits: 0 })}` : `¥${v.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`; }
+function fmtMoney(v) {
+  const n = Number(v || 0);
+  const sign = n < -0.004 ? "-" : "";
+  const abs = Math.abs(n);
+  return abs < 0.005
+    ? "¥0.00"
+    : `${sign}¥${abs.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+/* 统一温度安全分级（总览、侧栏、热管理三处唯一口径） */
+function tempBadgeInfo(tempC) {
+  const t = Number(tempC || 0);
+  if (t >= 45) return { pill: "danger", label: "触发红线", sbLabel: "触发红线", bar: "var(--thermal)", cls: "delta-neg" };
+  if (t > 43.5) return { pill: "warn", label: "接近红线", sbLabel: "高温预警", bar: "var(--discharge)", cls: "delta-warn" };
+  return { pill: "safe", label: "低于 45°C", sbLabel: "热安全", bar: "var(--charge)", cls: "delta-pos" };
+}
 function fmtNum(v, d = 0) { return v.toLocaleString("zh-CN", { minimumFractionDigits: d, maximumFractionDigits: d }); }
 function fmtPct(v) { return `${v.toFixed(1)}%`; }
 

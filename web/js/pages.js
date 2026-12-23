@@ -183,52 +183,188 @@ function bindAiExpander(root) {
   });
 }
 
+/* 动态计算苹果滑块填充轨道 */
+function updateAppleRange(input) {
+  if (!input) return;
+  const min = Number(input.min);
+  const max = Number(input.max);
+  const val = Number(input.value);
+  const pct = max > min ? ((val - min) / (max - min)) * 100 : 0;
+  input.style.background = `linear-gradient(90deg, var(--accent) ${pct}%, var(--bg-grouped-hover) ${pct}%)`;
+}
+
+/* 从真实功率数组定位最有代表性的连续充电谷段与连续放电峰段（用于可点击 AI 决策要点高亮） */
+function pickHighlightInsights(s) {
+  const hours = s.hours || [];
+  const chg = s.charge_power || [];
+  const dis = s.discharge_power || [];
+  const soc = s.soc || [];
+  const bestSeg = (arr, isCharge) => {
+    let bestStart = 0, bestEnd = 0, bestSum = -1;
+    let curS = -1, curSum = 0;
+    for (let i = 0; i < arr.length; i++) {
+      const v = Number(arr[i] || 0);
+      if (v > 10) {
+        if (curS < 0) { curS = i; curSum = 0; }
+        curSum += v;
+        if (curSum > bestSum) { bestSum = curSum; bestStart = curS; bestEnd = i; }
+      } else { curS = -1; curSum = 0; }
+    }
+    if (bestSum <= 0) {
+      const idx = isCharge ? 2 : Math.min(15, Math.max(0, hours.length - 1));
+      return { start: idx, end: Math.min(idx + 2, Math.max(0, hours.length - 1)), peakKw: 0, socVal: soc[idx] };
+    }
+    const peakKw = Math.max(...arr.slice(bestStart, bestEnd + 1));
+    return { start: bestStart, end: bestEnd, peakKw: Math.round(peakKw), socVal: soc[bestEnd] };
+  };
+  return { chg: bestSeg(chg, true), dis: bestSeg(dis, false) };
+}
+
 /* ============================================================
-   页面1 · 数据总览
+   页面1 · 数据总览（Apple HIG 大留白 + 微可视化 KPI + 7:3 主区）
    ============================================================ */
 function renderDashboard(root, d) {
   const k = d.kpis;
-  const tempWarn = k.temp.warn;
-  root.innerHTML = `
-    ${opBarHTML(true)}
-    <div class="page-title">数据总览</div>
-    <div class="page-subtitle">工商业储能多智能体优化调度系统 · 实时运行监控</div>
-    ${(d.alerts && d.alerts.length) ? `
-      <div style="margin-top:12px;display:flex;flex-direction:column;gap:8px;">
-        ${d.alerts.map(a => `<div style="padding:10px 14px;border-radius:10px;
-             background:color-mix(in srgb, var(--warning) 14%, transparent);
-             border:1px solid color-mix(in srgb, var(--warning) 40%, transparent);
-             color:var(--text-1);font-size:13px;line-height:1.6;">${ico("warn")} ${esc(a)}</div>`).join("")}
-      </div>` : ""}
+  const tempVal = Number(k.temp.value || 0);
+  const tInfo = tempBadgeInfo(tempVal);
+  const tempMargin = (45 - tempVal).toFixed(1);
+  const tempPct = Math.min(100, Math.max(16, ((tempVal - 20) / 28) * 100));
+  const arbShare = (d.waterfall && d.waterfall.y && d.waterfall.y[0] > 0)
+    ? Math.min(100, Math.max(18, (d.waterfall.y[0] / (d.waterfall.y[0] + Math.max(0, d.waterfall.y[1]))) * 100))
+    : 82;
+  const wf = d.waterfall || { x: ["峰谷套利", "DR补贴", "衰减成本", "净收益"], y: [0, 0, 0], total: 0 };
+  const wfMax = Math.max(1, Math.abs(wf.y[0]), Math.abs(wf.y[1]), Math.abs(wf.y[2]), Math.abs(wf.total));
+  const wfPct = (v) => (Math.abs(Number(v || 0)) < 0.01 ? 0 : Math.max(3, Math.abs(v) / wfMax * 100));
+  const hours = d.series.hours || [];
+  const ins = pickHighlightInsights(d.series);
+  const insList = [
+    { key: "chg", tag: `${fmtHour(hours[ins.chg.start])} – ${fmtHour(hours[ins.chg.end])} · 谷段蓄能`,
+      body: `峰值充电 ${ins.chg.peakKw} kW${Number.isFinite(ins.chg.socVal) ? `，末端 SOC 达 ${Number(ins.chg.socVal).toFixed(0)}%` : ""}，低电价时段高效蓄能。`,
+      order: ins.chg.start },
+    { key: "dis", tag: `${fmtHour(hours[ins.dis.start])} – ${fmtHour(hours[ins.dis.end])} · 峰段放电`,
+      body: `峰值放电 ${ins.dis.peakKw} kW，电芯最高温度控制于 ${tempVal.toFixed(1)}°C（安全红线 45°C）。`,
+      order: ins.dis.start },
+  ].sort((a, b) => a.order - b.order);
+  const p = (State.boot && State.boot.params) || {};
+  const ratedKw = p.rated_power ? `${Math.round(p.rated_power)} kW` : "1 MW";
+  const dates = (State.boot && State.boot.dates) || [];
+  const selDate = dates.includes(State.boot.selected_date) ? State.boot.selected_date : (dates[0] || "");
+  let activeInsight = null;
 
-    <div class="kpi-grid" style="margin-top:16px;">
-      <div class="kpi-card">
-        <div class="kpi-value tone-orange">${fmtMoney(k.net.value)}</div>
-        <div class="kpi-label">日净收益</div>
-        <div class="kpi-delta" style="color:var(--accent);">↑ ${k.net.delta.toFixed(1)}% vs基准</div>
+  root.innerHTML = `
+    <div class="page-header">
+      <div>
+        <h1 class="large-title">数据总览</h1>
+        <p class="page-subtitle">${esc(ratedKw)} 工商业储能 · 峰谷套利与热安全协同 MILP 优化方案</p>
       </div>
-      <div class="kpi-card">
-        <div class="kpi-value tone-orange">${fmtMoney(k.arb.value)}</div>
-        <div class="kpi-label">峰谷套利</div>
-        <div class="kpi-delta" style="color:var(--accent);">↑ ${k.arb.delta.toFixed(1)}% vs基准</div>
-      </div>
-      <div class="kpi-card">
-        <div class="kpi-value tone-blue">${k.temp.value.toFixed(1)}℃</div>
-        <div class="kpi-label">最高温度</div>
-        <div class="kpi-delta" style="color:${tempWarn ? "var(--warning)" : "var(--success)"};">${tempWarn ? ico("warn") + " 降额运行 (阈值45℃)" : ico("check") + " 安全 (阈值45℃)"}</div>
-      </div>
-      <div class="kpi-card">
-        <div class="kpi-value tone-red">${k.cycles.value.toFixed(3)}</div>
-        <div class="kpi-label"><span class="term-tip" title="等效循环（EFC）：将不同倍率、不同深度的充放电折算为一次 100% 满充放的完整循环次数，用于衡量电池寿命消耗速度。">等效循环</span></div>
-        <div class="kpi-delta" style="color:var(--danger);">衰减 ${fmtMoney(k.cycles.deg)}</div>
+      <div class="page-header-actions">
+        <select id="op-date" aria-label="选择调度日期" style="background:var(--bg-grouped);color:var(--label-1);border:none;border-radius:999px;padding:7.5px 14px;font-size:12.5px;font-weight:500;">
+          ${dates.map((dt) => `<option ${dt === selDate ? "selected" : ""}>${esc(dt)}</option>`).join("")}
+        </select>
+        <a class="pill-btn subtle" id="op-export" download>${ico("download")}<span>导出 CSV</span></a>
+        <button class="pill-btn primary" id="op-run" type="button">${ico("refresh")}<span>重新生成 24h 方案</span></button>
       </div>
     </div>
 
-    <div style="margin-top:16px;">${aiExpanderHTML(d.explanation)}</div>
+    ${(d.alerts && d.alerts.length) ? `
+      <div style="margin-bottom:18px;display:flex;flex-direction:column;gap:8px;">
+        ${d.alerts.map((a) => `<div style="padding:11px 16px;border-radius:14px;background:var(--discharge-soft);color:var(--label-1);font-size:13px;line-height:1.55;">${ico("warn")} ${esc(a)}</div>`).join("")}
+      </div>` : ""}
 
-    <div class="section-title">收益对比</div>
+    <div class="kpi-grid">
+      <div class="kpi-card">
+        <div class="kpi-label"><span>日净收益</span><span class="status-pill safe"><span class="status-dot"></span>最优解</span></div>
+        <div class="kpi-main-row">
+          <div class="kpi-value num">${fmtMoney(k.net.value)}</div>
+          <svg class="kpi-spark" viewBox="0 0 68 28" aria-hidden="true">
+            <path d="M2 24 C 12 23, 18 19, 26 17 C 34 15, 42 9, 52 7 C 58 6, 62 4, 66 2" fill="none" stroke="var(--charge)" stroke-width="2.2" stroke-linecap="round"/>
+            <circle cx="66" cy="2" r="3" fill="var(--charge)"/>
+          </svg>
+        </div>
+        <div class="kpi-delta num"><span>较基准策略</span><span class="${k.net.delta >= 0 ? "delta-pos" : "delta-neg"}">${k.net.delta >= 0 ? "+" : ""}${k.net.delta.toFixed(1)}%</span></div>
+      </div>
+
+      <div class="kpi-card">
+        <div class="kpi-label"><span>峰谷套利</span><span class="num" style="font-size:11.5px;color:var(--label-3)">主力收益</span></div>
+        <div class="kpi-main-row">
+          <div class="kpi-value num">${fmtMoney(k.arb.value)}</div>
+        </div>
+        <div class="kpi-bar-mini"><div class="kpi-bar-fill" style="width:${arbShare.toFixed(1)}%;background:linear-gradient(90deg,var(--accent),var(--charge))"></div></div>
+        <div class="kpi-delta num"><span>较基准策略</span><span class="${k.arb.delta >= 0 ? "delta-pos" : "delta-neg"}">${k.arb.delta >= 0 ? "+" : ""}${k.arb.delta.toFixed(1)}%</span></div>
+      </div>
+
+      <div class="kpi-card">
+        <div class="kpi-label"><span>最高电芯温度</span><span class="status-pill ${tInfo.pill}">${tInfo.label}</span></div>
+        <div class="kpi-main-row">
+          <div class="kpi-value num">${tempVal.toFixed(1)}<span class="kpi-unit">°C</span></div>
+        </div>
+        <div class="kpi-bar-mini"><div class="kpi-bar-fill" style="width:${tempPct.toFixed(1)}%;background:${tInfo.bar}"></div></div>
+        <div class="kpi-delta num"><span>距 45°C 安全红线</span><span class="${tInfo.cls}">${tempVal >= 45 ? `超限 ${Math.abs(Number(tempMargin))}°C` : `余量 ${tempMargin}°C`}</span></div>
+      </div>
+
+      <div class="kpi-card">
+        <div class="kpi-label"><span class="term-tip" title="等效循环（EFC）：将不同倍率、深度的充放电折算为一次 100% 满充放的完整循环次数。">等效循环</span><span class="num" style="font-size:11.5px;color:var(--label-3)">日预算 2 次</span></div>
+        <div class="kpi-main-row">
+          <div class="kpi-value num">${k.cycles.value.toFixed(3)}<span class="kpi-unit">次</span></div>
+        </div>
+        <div class="kpi-bar-mini"><div class="kpi-bar-fill" style="width:${Math.min(100, Math.max(8, k.cycles.value / 2 * 100)).toFixed(1)}%;background:var(--discharge)"></div></div>
+        <div class="kpi-delta num"><span>当日衰减折算</span><span class="delta-neg">-${fmtMoney(Math.abs(k.cycles.deg))}</span></div>
+      </div>
+    </div>
+
+    <div class="split-7-3">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <div class="card-title">24 小时峰谷电价与充放电调度</div>
+            <div class="card-caption">渐变圆角柱体、动态峰谷时段带与 SOC 面积曲线 · 悬停查看毛玻璃读数</div>
+          </div>
+          <div class="legend-row">
+            <span class="legend-item"><span class="legend-dot" style="background:var(--charge)"></span>谷段充电</span>
+            <span class="legend-item"><span class="legend-dot" style="background:var(--discharge)"></span>峰段放电</span>
+            <span class="legend-item"><span class="legend-dot" style="background:var(--accent)"></span>SOC (%)</span>
+          </div>
+        </div>
+        <div class="chart" id="ov-sched24" style="height:352px;"></div>
+      </div>
+
+      <div class="stack">
+        <div class="card">
+          <div class="card-head" style="margin-bottom:10px;">
+            <div>
+              <div class="card-title">收益构成拆解</div>
+              <div class="card-caption">已扣除电池循环衰减成本</div>
+            </div>
+          </div>
+          <div class="wf-row"><span>${esc(wf.x[0] || "峰谷套利")}</span><div class="wf-bar-track"><div class="wf-bar-fill" style="width:${wfPct(wf.y[0]).toFixed(1)}%;background:linear-gradient(90deg,var(--charge),var(--charge-light))"></div></div><span class="num" style="text-align:right;font-weight:600">+${fmtMoney(Math.abs(wf.y[0]))}</span></div>
+          <div class="wf-row"><span>${esc(wf.x[1] || "DR 补贴")}</span><div class="wf-bar-track"><div class="wf-bar-fill" style="width:${wfPct(wf.y[1]).toFixed(1)}%;background:var(--accent)"></div></div><span class="num" style="text-align:right;font-weight:600">${Math.abs(wf.y[1]) < 0.01 ? fmtMoney(0) : "+" + fmtMoney(Math.abs(wf.y[1]))}</span></div>
+          <div class="wf-row"><span>${esc(wf.x[2] || "衰减成本")}</span><div class="wf-bar-track"><div class="wf-bar-fill" style="width:${wfPct(wf.y[2]).toFixed(1)}%;background:var(--thermal)"></div></div><span class="num" style="text-align:right;color:var(--energy-thermal)">-${fmtMoney(Math.abs(wf.y[2]))}</span></div>
+          <div class="wf-row" style="border-top:1px solid var(--hairline);margin-top:4px;padding-top:10px;"><strong>${esc(wf.x[3] || "日净收益")}</strong><div class="wf-bar-track"><div class="wf-bar-fill" style="width:${wfPct(wf.total).toFixed(1)}%;background:var(--accent)"></div></div><strong class="num" style="text-align:right;color:var(--accent-text)">${fmtMoney(wf.total)}</strong></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head" style="margin-bottom:10px;">
+            <div>
+              <div class="card-title">AI 决策要点</div>
+              <div class="card-caption">点击卡片在主图高亮对应时段</div>
+            </div>
+          </div>
+          <div class="insight-list">
+            ${insList.map((it) => `
+              <button class="insight-item" data-ins="${it.key}" type="button">
+                <div class="insight-tag num">${esc(it.tag)}</div>
+                <div>${esc(it.body)}</div>
+              </button>`).join("")}
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div style="margin-top:20px;">${aiExpanderHTML(d.explanation)}</div>
+
+    <div class="section-title">策略收益对比</div>
     <div class="grid grid-2" id="ov-row">
-      <div class="chart-card"><div class="chart-title">日收益构成（元）</div><div class="chart" id="ov-waterfall" style="height:264px;"></div></div>
+      <div class="chart-card"><div class="chart-title">日收益瀑布（元）</div><div class="chart" id="ov-waterfall" style="height:244px;"></div></div>
       <div class="panel-card">
         <div style="overflow-x:auto;"><table class="dtable"><thead><tr><th scope="col">指标</th><th class="r">基准策略</th><th class="r">优化策略</th><th class="r">变化</th></tr></thead>
         <tbody>${d.comp_rows.map((r) => {
@@ -244,112 +380,176 @@ function renderDashboard(root, d) {
           }
           return `<tr><td>${esc(r.name)}</td><td class="r">${r.base}</td><td class="r">${r.opt}</td><td class="r">${impHtml}</td></tr>`;
         }).join("")}</tbody></table></div>
-        <div class="info-note" style="margin-top:12px;">${ico("trend")} <b>年化估算</b>：套利${d.annual.arb}万 + DR${d.annual.dr}万(按 50 天/年) - 衰减${d.annual.deg}万 = <b>净收益${d.annual.net}万元/年</b></div>
+        <div class="info-note" style="margin-top:12px;">${ico("trend")} <b>年化估算</b>：套利 ${d.annual.arb} 万 + DR ${d.annual.dr} 万（按 50 天/年） − 衰减 ${d.annual.deg} 万 = <b>净收益 ${d.annual.net} 万元/年</b></div>
       </div>
     </div>
 
     ${demandCardHTML(d.demand)}
-
-    <div class="section-title">24小时调度概览</div>
-    <div class="chart-card"><div class="chart" id="ov-sched24" style="height:560px;"></div></div>
-    <div class="caption">${ico("bulb")} 阴影区域为需求响应(DR)时段</div>
   `;
   bindOpBar(root, true);
   bindAiExpander(root);
   chartWaterfall($("#ov-waterfall", root), d.waterfall);
-  chartSched24($("#ov-sched24", root), d);
+  const schedEl = $("#ov-sched24", root);
+  let mainInst = chartSched24(schedEl, d, null);
+  $$(".insight-item", root).forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const key = btn.dataset.ins;
+      if (activeInsight === key) {
+        activeInsight = null;
+        $$(".insight-item", root).forEach((b) => b.classList.remove("active"));
+      } else {
+        activeInsight = key;
+        $$(".insight-item", root).forEach((b) => b.classList.toggle("active", b === btn));
+      }
+      if (mainInst) {
+        State.charts = State.charts.filter((c) => c !== mainInst);
+        unmountChart(mainInst);
+      }
+      const range = activeInsight ? [ins[activeInsight].start, ins[activeInsight].end] : null;
+      mainInst = chartSched24(schedEl, d, range);
+    });
+  });
 }
 
 /* ============================================================
-   页面2 · 充放电调度
+   页面2 · 充放电调度（macOS 预设 + Apple 滑块 + 物理 Switch + Delta 对比）
    ============================================================ */
 function renderScheduling(root, d) {
   const k = d.kpis;
-  root.innerHTML = `
-    ${opBarHTML(false)}
-    <div class="page-title">充放电调度详情</div>
-    <div class="page-subtitle">MILP混合整数线性规划 · 热约束+寿命约束联合优化</div>
+  const p = (State.boot && State.boot.params) || {};
+  const includeThermal = p.include_thermal !== false;
+  const prev = State.prevSched || null;
+  const hasPrev = Boolean(prev && Array.isArray(prev.netPower) && prev.netPower.length === d.series.hours.length);
+  const curNet = d.compare.opt.net_revenue_yuan !== undefined ? d.compare.opt.net_revenue_yuan
+    : (d.compare.opt.arbitrage_revenue_yuan + (d.compare.opt.dr_subsidy_yuan || 0));
+  const curTemp = Number(d.compare.opt.max_battery_temp_c || 0);
+  const showDelta = Boolean(State.showDeltaBanner && hasPrev);
+  const dNet = (hasPrev && prev.netVal !== null && prev.netVal !== undefined) ? curNet - prev.netVal : null;
+  const dTemp = (hasPrev && prev.maxTemp !== null && prev.maxTemp !== undefined) ? curTemp - prev.maxTemp : null;
+  const pMaxBound = Math.max(1200, Math.ceil(Math.max(k.rated_power, p.rated_power || 1000) * 1.4 / 100) * 100);
 
-    <div class="kpi-grid price-4" style="margin-top:16px;">
+  root.innerHTML = `
+    <div class="page-header">
+      <div>
+        <h1 class="large-title">充放电调度</h1>
+        <p class="page-subtitle">切换策略预设或调整约束参数，自动更新方案并叠加对比上次基准虚线</p>
+      </div>
+      <div class="page-header-actions">
+        <button class="pill-btn subtle" id="btn-reopt" type="button">${ico("refresh")}<span>重新优化</span></button>
+        <a class="pill-btn subtle" id="btn-export-plan" download>${ico("download")}<span>导出计划</span></a>
+      </div>
+    </div>
+
+    <div class="split-3-7">
+      <div class="card">
+        <div class="card-head" style="margin-bottom:12px;">
+          <div>
+            <div class="card-title">物理与安全约束</div>
+            <div class="card-caption">策略预设与精细微调</div>
+          </div>
+        </div>
+
+        <div class="preset-row" role="group" aria-label="策略预设">
+          <button class="preset-btn ${State.schedPreset === "cool" || State.schedPreset === "max" ? "" : "active"}" data-preset="balanced" type="button">经济均衡</button>
+          <button class="preset-btn ${State.schedPreset === "cool" ? "active" : ""}" data-preset="cool" type="button">高温保守</button>
+          <button class="preset-btn ${State.schedPreset === "max" ? "active" : ""}" data-preset="max" type="button">极限套利</button>
+        </div>
+
+        <div class="control-group">
+          <div class="control-row"><span>SOC 下限</span><span class="control-val num" id="v-socmin">${d.soc_range[0]}%</span></div>
+          <input class="apple-range" type="range" id="sp-socmin" min="5" max="40" value="${d.soc_range[0]}" />
+        </div>
+
+        <div class="control-group">
+          <div class="control-row"><span>SOC 上限</span><span class="control-val num" id="v-socmax">${d.soc_range[1]}%</span></div>
+          <input class="apple-range" type="range" id="sp-socmax" min="65" max="100" value="${d.soc_range[1]}" />
+        </div>
+
+        <div class="control-group">
+          <div class="control-row"><span>最大充放功率</span><span class="control-val num" id="v-power">${k.rated_power} kW</span></div>
+          <input class="apple-range" type="range" id="sp-power" min="500" max="${pMaxBound}" step="50" value="${k.rated_power}" />
+        </div>
+
+        <div class="control-group">
+          <div class="control-row" style="margin-bottom:0;">
+            <div>
+              <div style="font-weight:500;">启用 RC 热安全约束</div>
+              <div style="font-size:12px;color:var(--label-2);">45°C 上限 · 防止高温衰减</div>
+            </div>
+            <button class="apple-switch ${includeThermal ? "on" : ""}" id="sp-thermal" type="button" role="switch" aria-checked="${includeThermal}" aria-label="启用 RC 热安全约束"></button>
+          </div>
+        </div>
+
+        <div style="margin-top:16px;display:flex;gap:10px;">
+          <button class="pill-btn primary" id="sp-apply" type="button" style="flex:1;justify-content:center;">应用并重算</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <div class="card-title">${hasPrev ? "优化方案 vs 上次方案（Delta 对比）" : "24 小时充放电计划与 SOC 轨迹"}</div>
+            <div class="card-caption">${hasPrev ? "虚线保留上次调度净功率，圆角渐变柱为当前方案 · 悬停查看逐时差值" : "圆角渐变柱为充放电功率，平滑曲线为 SOC · 改动参数重算后自动叠加基准虚线"}</div>
+          </div>
+          <div class="legend-row">
+            <span class="legend-item"><span class="legend-dot" style="background:var(--discharge)"></span>当前放电</span>
+            <span class="legend-item"><span class="legend-dot" style="background:var(--charge)"></span>当前充电</span>
+            ${hasPrev
+              ? `<span class="legend-item"><span class="legend-dash"></span>上次基准</span>`
+              : `<span class="legend-item"><span class="legend-dot" style="background:var(--accent)"></span>SOC (%)</span>`}
+          </div>
+        </div>
+
+        <div class="delta-banner ${showDelta ? "show" : ""}${dNet !== null && dNet < 0 ? " warn" : ""}" id="sched-delta-banner">
+          <span class="num">${showDelta
+            ? `已重算：${dNet !== null ? `净收益变化 ${dNet > 0 ? "+" : ""}${fmtMoney(dNet)} · ` : ""}最高电芯温度 ${curTemp.toFixed(1)}°C${dTemp !== null ? `（${dTemp > 0 ? "+" : ""}${dTemp.toFixed(1)}°C）` : ""}`
+            : ""}</span>
+          <span class="status-pill ${dNet !== null && dNet < 0 ? "warn" : "safe"}">求解已完成</span>
+        </div>
+
+        <div class="chart" id="sc-main" style="height:348px;"></div>
+      </div>
+    </div>
+
+    <div class="kpi-grid" style="margin-top:20px;">
+      <div class="kpi-card" style="min-height:112px;"><div class="kpi-label">日套利收益</div><div class="kpi-value num">${fmtMoney(k.arb)}</div></div>
+      <div class="kpi-card" style="min-height:112px;"><div class="kpi-label">充电量</div><div class="kpi-value num" style="color:var(--energy-charge);">${fmtNum(k.charge)}<span class="kpi-unit">kWh</span></div><div class="kpi-sub num">额定功率 ${k.rated_power} kW</div></div>
+      <div class="kpi-card" style="min-height:112px;"><div class="kpi-label">放电量</div><div class="kpi-value num" style="color:var(--energy-discharge);">${fmtNum(k.discharge)}<span class="kpi-unit">kWh</span></div><div class="kpi-sub num">峰值功率 ${k.peak_discharge.toFixed(0)} kW</div></div>
+      <div class="kpi-card" style="min-height:112px;"><div class="kpi-label">往返效率</div><div class="kpi-value num">${k.rt_eff.toFixed(1)}<span class="kpi-unit">%</span></div><div class="kpi-sub num" title="放电=${k.discharge.toFixed(0)}kWh, 有效充电=${k.effective_charge.toFixed(0)}kWh(含初始储能释放${k.released.toFixed(0)}kWh)">含初始储能释放 ${k.released.toFixed(0)} kWh</div></div>
+    </div>
+
+    <div class="kpi-grid price-4" style="margin-top:6px;">
       ${d.price_cards.map((c) => `
       <div class="price-card">
         <div class="top"><span class="tag2" style="color:${TONE[c.tone]};">${c.tag}</span><span class="rng">${c.range}</span></div>
-        <div class="pv">${c.price}<small> 元/kWh</small></div>
+        <div class="pv num">${c.price}<small> 元/kWh</small></div>
       </div>`).join("")}
-    </div>
-    <div class="caption">${ico("bulb")} 充电集中在低谷/平段，放电集中在尖峰/高峰，价差即为套利空间</div>
-
-    <div style="display:flex;gap:10px;margin-top:14px;">
-      <button class="btn" id="btn-reopt">${ico("refresh")} 重新优化</button>
-      <a class="btn" id="btn-export-plan" download>${ico("download")} 导出计划</a>
-    </div>
-
-    <div class="kpi-grid" style="margin-top:14px;">
-      <div class="kpi-card"><div class="kpi-value tone-orange">${fmtMoney(k.arb)}</div><div class="kpi-label">日套利收益</div></div>
-      <div class="kpi-card"><div class="kpi-value tone-orange">${fmtNum(k.charge)}kWh</div><div class="kpi-label">充电量</div><div class="kpi-sub">额定功率${k.rated_power}kW</div></div>
-      <div class="kpi-card"><div class="kpi-value tone-blue">${fmtNum(k.discharge)}kWh</div><div class="kpi-label">放电量</div><div class="kpi-sub">峰值功率${k.peak_discharge.toFixed(0)}kW</div></div>
-      <div class="kpi-card"><div class="kpi-value tone-warn">${k.rt_eff.toFixed(1)}%</div><div class="kpi-label">往返效率</div>
-        <div class="kpi-sub term-tip" title="放电=${k.discharge.toFixed(0)}kWh, 有效充电=${k.effective_charge.toFixed(0)}kWh(含初始储能释放${k.released.toFixed(0)}kWh)">含初始储能释放${k.released.toFixed(0)}kWh</div></div>
-    </div>
-
-    <div class="section-title">24小时充放电计划与SOC轨迹</div>
-    <div class="grid grid-3-2">
-      <div class="chart-card"><div class="chart" id="sc-main" style="height:460px;"></div></div>
-      <div>
-        <div class="panel-card">
-          <div class="panel-title">${ico("target")} 优化目标</div>
-          <div style="font-size:13px;line-height:1.7;margin-bottom:8px;font-weight:600;">最大化净收益：<br>峰谷套利收益 ＋ 需求响应补贴 − 电池衰减成本</div>
-          <details>
-            <summary class="formula-sum">${ico("chevronRight")} 查看数学公式</summary>
-            <div style="font-family:JetBrains Mono,monospace;margin-top:6px;line-height:1.7;color:var(--text-3);font-size:11px;">
-            max 净收益 =<br>套利收益 + DR补贴 − 衰减成本<br>s.t. SOC∈[${d.soc_range[0]}%,${d.soc_range[1]}%]<br>&nbsp;&nbsp;&nbsp;&nbsp;功率 ≤ ${k.rated_power}kW<br>&nbsp;&nbsp;&nbsp;&nbsp;温度 ≤ 45℃(降额)</div>
-          </details>
-        </div>
-        <div class="panel-card" style="margin-top:12px;">
-          <div class="panel-title">${ico("ruler")} 约束参数</div>
-          <div class="metric-row"><span class="metric-label">SOC范围</span><span class="metric-value">${d.soc_range[0]}% - ${d.soc_range[1]}%</span></div>
-          <div class="metric-row"><span class="metric-label">功率上限</span><span class="metric-value">≤ ${k.rated_power}kW</span></div>
-          <div class="metric-row"><span class="metric-label">温度约束</span><span class="metric-value">≤45℃降额</span></div>
-          <details style="margin-top:10px;">
-            <summary style="cursor:pointer;color:var(--accent);font-size:12px;">${ico("pencil")} 修改参数后重新优化</summary>
-            <div style="margin-top:10px;display:flex;flex-direction:column;gap:12px;">
-              <div class="field"><label>最低SOC (%) <b class="num" id="v-socmin">${d.soc_range[0]}</b></label>
-                <input type="range" id="sp-socmin" min="10" max="40" value="${d.soc_range[0]}"></div>
-              <div class="field"><label>最高SOC (%) <b class="num" id="v-socmax">${d.soc_range[1]}</b></label>
-                <input type="range" id="sp-socmax" min="70" max="100" value="${d.soc_range[1]}"></div>
-              <div class="field"><label>额定功率 (kW) <b class="num" id="v-power">${k.rated_power}</b></label>
-                <input type="range" id="sp-power" min="500" max="2000" step="100" value="${k.rated_power}"></div>
-              <button class="btn btn-primary btn-sm" id="sp-apply">${ico("check")} 应用并重新优化</button>
-            </div>
-          </details>
-        </div>
-      </div>
     </div>
 
     <div class="section-title">策略对比</div>
-    ${d.compare.opt.time_limit_hit ? `<div class="panel-card" style="border-color:var(--warning,#f59e0b);margin-bottom:10px;">
+    ${d.compare.opt.time_limit_hit ? `<div class="panel-card" style="margin-bottom:12px;">
         <div class="metric-row"><span class="metric-label">${ico("warn")} 求解状态</span>
-        <span class="metric-value" style="color:var(--warning,#f59e0b);">次优解（${esc(d.compare.opt.solver_status)} · gap ${d.compare.opt.mip_gap_pct}%）</span></div>
+        <span class="metric-value" style="color:var(--energy-discharge);">次优解（${esc(d.compare.opt.solver_status)} · gap ${d.compare.opt.mip_gap_pct}%）</span></div>
       </div>` : ""}
     <div class="vs-grid">
       <div class="panel-card panel-hl">
-        <div class="panel-title" style="color:var(--accent);">${ico("check")} 优化策略（本系统）</div>
-        <div class="metric-row"><span class="metric-label">套利收益</span><span class="metric-value" style="color:var(--accent);">${fmtMoney(d.compare.opt.arbitrage_revenue_yuan)}</span></div>
-        <div class="metric-row"><span class="metric-label">最高温度</span><span class="metric-value">${d.compare.opt.max_battery_temp_c.toFixed(1)}℃</span></div>
+        <div class="panel-title" style="color:var(--accent-text);">${ico("check")} 优化策略（本系统）</div>
+        <div class="metric-row"><span class="metric-label">套利收益</span><span class="metric-value" style="color:var(--accent-text);">${fmtMoney(d.compare.opt.arbitrage_revenue_yuan)}</span></div>
+        <div class="metric-row"><span class="metric-label">最高温度</span><span class="metric-value">${d.compare.opt.max_battery_temp_c.toFixed(1)}°C</span></div>
         <div class="metric-row"><span class="metric-label">等效循环</span><span class="metric-value">${d.compare.opt.equivalent_cycles.toFixed(3)}</span></div>
-        <div class="metric-row"><span class="metric-label">DR补贴</span><span class="metric-value">${fmtMoney(d.compare.opt.dr_subsidy_yuan)}</span></div>
+        <div class="metric-row"><span class="metric-label">DR 补贴</span><span class="metric-value">${fmtMoney(d.compare.opt.dr_subsidy_yuan)}</span></div>
       </div>
-      <div class="vs-arrow"><div class="arr">→</div><div class="pct">+${d.compare.arb_imp.toFixed(1)}%</div><div class="lbl">套利收益增幅</div></div>
+      <div class="vs-arrow"><div class="arr">→</div><div class="pct">+${d.compare.arb_imp.toFixed(1)}%</div><div class="lbl">套利增幅</div></div>
       <div class="panel-card">
-        <div class="panel-title" style="color:var(--text-3);">${ico("lineDown")} 基准策略（低谷充满高峰放完）</div>
+        <div class="panel-title" style="color:var(--label-2);">${ico("lineDown")} 基准策略（低谷充满高峰放完）</div>
         <div class="metric-row"><span class="metric-label">套利收益</span><span class="metric-value">${fmtMoney(d.compare.base.arbitrage_revenue_yuan)}</span></div>
-        <div class="metric-row"><span class="metric-label">最高温度</span><span class="metric-value" style="${d.compare.base.max_battery_temp_c >= ((engineCfg().thermal && engineCfg().thermal.temp_normal_max) || 45) ? "color:var(--danger);" : ""}">${d.compare.base.max_battery_temp_c.toFixed(1)}℃</span></div>
+        <div class="metric-row"><span class="metric-label">最高温度</span><span class="metric-value" style="${d.compare.base.max_battery_temp_c >= ((engineCfg().thermal && engineCfg().thermal.temp_normal_max) || 45) ? "color:var(--energy-thermal);" : ""}">${d.compare.base.max_battery_temp_c.toFixed(1)}°C</span></div>
         <div class="metric-row"><span class="metric-label">等效循环</span><span class="metric-value">${d.compare.base.equivalent_cycles.toFixed(3)}</span></div>
-        <div class="metric-row"><span class="metric-label">DR补贴</span><span class="metric-value">-</span></div>
+        <div class="metric-row"><span class="metric-label">DR 补贴</span><span class="metric-value">—</span></div>
       </div>
     </div>
 
-    <div class="section-title" style="margin-top:20px;">${ico("sun")} 光储充协同与可平移负荷（v3.0）</div>
+    <div class="section-title">${ico("sun")} 光储充协同与可平移负荷（v3.0）</div>
     <div class="panel-card" id="v30-mg-card">
       <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;font-size:12.5px;">
         <label>光伏装机 (kWp) <input id="v30-pv-kwp" type="number" min="0" max="10000" step="100" value="800" class="input" style="width:92px;margin-left:4px;"></label>
@@ -360,13 +560,13 @@ function renderScheduling(root, d) {
         <button class="btn btn-sm" id="v30-mg-run">${ico("play")} 运行光储充联合优化</button>
         <span id="v30-mg-badge" class="status-tag st-ok" style="display:none;"></span>
       </div>
-      <div id="v30-mg-out" style="margin-top:10px;font-size:12.5px;color:var(--text-2);">
+      <div id="v30-mg-out" style="margin-top:10px;font-size:12.5px;color:var(--label-2);">
         零新增二进制凸 LP：同步协同光伏消纳、防逆流限制、EV 柔性充电与变压器容量红线。
       </div>
       <div id="v30-mg-chart" style="width:100%;height:260px;margin-top:10px;display:none;"></div>
     </div>
 
-    <div class="section-title" style="margin-top:20px;">${ico("bars")} 收益叠加与碳感知 Pareto（v3.2）</div>
+    <div class="section-title">${ico("bars")} 收益叠加与碳感知 Pareto（v3.2）</div>
     <div class="panel-card" id="v32-mkt-card">
       <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;font-size:12.5px;">
         <label>调频报价(元/kW·h) <input id="v32-reg" type="number" min="0" max="5" step="0.02" value="0.12" class="input" style="width:76px;margin-left:4px;"></label>
@@ -376,16 +576,15 @@ function renderScheduling(root, d) {
         <button class="btn btn-sm" id="v32-pareto-run">${ico("trend")} 计算碳排 Pareto</button>
         <span id="v32-mkt-badge" class="status-tag st-ok" style="display:none;"></span>
       </div>
-      <div id="v32-mkt-out" style="margin-top:10px;font-size:12.5px;color:var(--text-2);">
+      <div id="v32-mkt-out" style="margin-top:10px;font-size:12.5px;color:var(--label-2);">
         同一凸 LP 内耦合能量套利、二次调频与上/下旋转备用的功率与 SOC 余量（0 新增二进制），支持成本–碳排双目标前沿。
       </div>
-      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px;margin-top:10px;">
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:12px;margin-top:10px;">
         <div id="v32-stack-chart" style="width:100%;height:230px;display:none;"></div>
         <div id="v32-pareto-chart" style="width:100%;height:230px;display:none;"></div>
       </div>
     </div>
   `;
-  bindOpBar(root, false);
   $("#btn-reopt", root).addEventListener("click", () => App.runSolve({ force: true }));
   $("#btn-export-plan", root).addEventListener("click", async (e) => {
     e.preventDefault();
@@ -399,20 +598,84 @@ function renderScheduling(root, d) {
       toast("导出失败：" + err.message, "err");
     } finally { btn.disabled = false; }
   });
-  // 滑杆联动
-  [["sp-socmin", "v-socmin"], ["sp-socmax", "v-socmax"], ["sp-power", "v-power"]].forEach(([i, v]) => {
-    $("#" + i, root).addEventListener("input", (e) => { $("#" + v, root).textContent = e.target.value; });
+
+  const rngMin = $("#sp-socmin", root);
+  const rngMax = $("#sp-socmax", root);
+  const rngPow = $("#sp-power", root);
+  const swTherm = $("#sp-thermal", root);
+  let thermalEnabled = includeThermal;
+  [rngMin, rngMax, rngPow].forEach(updateAppleRange);
+
+  rngMin.addEventListener("input", () => {
+    $("#v-socmin", root).textContent = `${rngMin.value}%`;
+    updateAppleRange(rngMin);
+    App.syncSidebarTelemetry({ socRange: [Number(rngMin.value), Number(rngMax.value)] });
   });
-  $("#sp-apply", root).addEventListener("click", async () => {
-    await API.post("/api/params", {
-      soc_min: Number($("#sp-socmin", root).value), soc_max: Number($("#sp-socmax", root).value),
-      rated_power: Number($("#sp-power", root).value), clear_cache: true,
+  rngMax.addEventListener("input", () => {
+    $("#v-socmax", root).textContent = `${rngMax.value}%`;
+    updateAppleRange(rngMax);
+    App.syncSidebarTelemetry({ socRange: [Number(rngMin.value), Number(rngMax.value)] });
+  });
+  rngPow.addEventListener("input", () => {
+    $("#v-power", root).textContent = `${rngPow.value} kW`;
+    updateAppleRange(rngPow);
+  });
+  swTherm.addEventListener("click", () => {
+    thermalEnabled = !thermalEnabled;
+    swTherm.classList.toggle("on", thermalEnabled);
+    swTherm.setAttribute("aria-checked", String(thermalEnabled));
+  });
+
+  const applyParamsAndSolve = async () => {
+    const sMin = Number(rngMin.value);
+    const sMax = Number(rngMax.value);
+    if (sMin >= sMax) { toast("SOC 下限必须小于上限", "err"); return; }
+    const payload = {
+      soc_min: sMin, soc_max: sMax,
+      rated_power: Number(rngPow.value),
+      include_thermal: thermalEnabled,
+      clear_cache: true,
+    };
+    const bar = $("#solve-bar");
+    if (bar) bar.style.width = "22%";
+    try {
+      await API.post("/api/params", payload);
+      State.boot.params = { ...(State.boot.params || {}), ...payload };
+      App.syncSidebarTelemetry({ socRange: [sMin, sMax] });
+      toast("参数已应用，正在更新调度方案…");
+      App.runSolve({ force: true });
+    } catch (e) {
+      if (bar) bar.style.width = "0%";
+      toast("参数更新失败：" + e.message, "err");
+    }
+  };
+  $("#sp-apply", root).addEventListener("click", applyParamsAndSolve);
+
+  const PRESETS = {
+    balanced: { socMin: 10, socMax: 90, power: 1000, thermal: true },
+    cool: { socMin: 15, socMax: 85, power: 700, thermal: true },
+    max: { socMin: 5, socMax: 96, power: 1200, thermal: false },
+  };
+  $$(".preset-btn", root).forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const key = btn.dataset.preset;
+      const pr = PRESETS[key];
+      if (!pr) return;
+      State.schedPreset = key;
+      $$(".preset-btn", root).forEach((b) => b.classList.toggle("active", b === btn));
+      rngMin.value = pr.socMin; rngMax.value = pr.socMax; rngPow.value = pr.power;
+      thermalEnabled = pr.thermal;
+      $("#v-socmin", root).textContent = `${pr.socMin}%`;
+      $("#v-socmax", root).textContent = `${pr.socMax}%`;
+      $("#v-power", root).textContent = `${pr.power} kW`;
+      swTherm.classList.toggle("on", thermalEnabled);
+      swTherm.setAttribute("aria-checked", String(thermalEnabled));
+      [rngMin, rngMax, rngPow].forEach(updateAppleRange);
+      applyParamsAndSolve();
     });
-    State.boot.params = { ...State.boot.params };
-    toast("参数已应用，正在重新优化…");
-    App.runSolve();
   });
-  chartPowerSoc($("#sc-main", root), d);
+
+  chartPowerSoc($("#sc-main", root), d, hasPrev ? prev.netPower : null);
   const mgBtn = $("#v30-mg-run", root);
   if (mgBtn) mgBtn.addEventListener("click", async () => {
     const out = $("#v30-mg-out", root);
@@ -674,10 +937,10 @@ function socRing(pct) {
   const r = 26, c = 2 * Math.PI * r;
   const off = c * (1 - pct / 100);
   return `<svg width="64" height="64" style="flex-shrink:0;">
-    <circle cx="32" cy="32" r="${r}" stroke="${State.theme === "dark" ? "#1c1c26" : "#e5e6eb"}" stroke-width="5" fill="none"/>
+    <circle cx="32" cy="32" r="${r}" stroke="var(--bg-grouped)" stroke-width="5" fill="none"/>
     <circle cx="32" cy="32" r="${r}" stroke="var(--accent)" stroke-width="5" fill="none"
       stroke-dasharray="${c.toFixed(1)}" stroke-dashoffset="${off.toFixed(1)}" stroke-linecap="round" transform="rotate(-90 32 32)"/>
-    <text x="32" y="37" text-anchor="middle" fill="${State.theme === "dark" ? "#fff" : "#1d2129"}" font-size="14" font-weight="600">${pct.toFixed(0)}%</text></svg>`;
+    <text x="32" y="37" text-anchor="middle" fill="var(--label-1)" font-size="14" font-weight="600" style="font-variant-numeric:tabular-nums;">${pct.toFixed(0)}%</text></svg>`;
 }
 
 function renderThermal(root, d) {
@@ -685,72 +948,107 @@ function renderThermal(root, d) {
   const r = (eng ? d.eng : d.pure_econ).report;
   const cur = d.current;
   const modeTag = eng
-    ? `<span class="status-tag st-ok">${ico("check")} 工程可行策略</span>`
-    : `<span class="status-tag st-danger">${ico("warn")} 纯经济策略（无热约束）</span>`;
-  const tempStatus = r.max_battery_temp_c < 45 ? ["安全", "st-ok", "var(--accent)"]
-    : r.max_battery_temp_c < 55 ? ["降额", "st-warn", "var(--warning)"] : ["超温", "st-danger", "var(--danger)"];
+    ? `<span class="status-pill safe"><span class="status-dot"></span>工程可行策略</span>`
+    : `<span class="status-pill danger"><span class="status-dot"></span>纯经济策略（无热约束）</span>`;
+  const tempVal = Number(r.max_battery_temp_c || 0);
+  const tInfo = tempBadgeInfo(tempVal);
+  const tempMargin = (45 - tempVal).toFixed(1);
+  const tempPct = Math.min(100, Math.max(16, ((tempVal - 20) / 28) * 100));
   const scopes = { "全天 00-24": [0, 24], "凌晨 00-08": [0, 8], "日间 08-16": [8, 16], "晚峰 16-24": [16, 24] };
 
   root.innerHTML = `
-    <div class="page-title">电池热管理与寿命监控</div>
-    <div class="page-subtitle">一阶RC热模型实时仿真 · 工程可行策略 vs 纯经济策略对比</div>
-
-    <div style="display:flex;align-items:center;gap:14px;margin-top:16px;flex-wrap:wrap;">
-      <label class="switch"><input type="checkbox" id="th-toggle" ${eng ? "checked" : ""}><span class="track"></span></label>
-      <span style="font-size:13px;color:var(--text-2);">${ico("shield")} 工程可行策略（热约束 + 寿命衰减计入目标函数）</span>
-      ${modeTag}
+    <div class="page-header">
+      <div>
+        <h1 class="large-title">电池热管理</h1>
+        <p class="page-subtitle">一阶 RC 热模型 · 温升阴影带 ΔT 与充放电功率启用同步十字准星联动</p>
+      </div>
+      <div class="page-header-actions">
+        <span class="status-pill safe"><span class="status-dot"></span>同步联动已启用</span>
+      </div>
     </div>
 
-    <div class="kpi-grid" style="margin-top:14px;">
-      <div class="kpi-card">
-        <div class="kpi-label">日净收益 NET PROFIT</div>
-        <div class="kpi-value" style="color:var(--accent);font-size:29px;">${fmtMoney(r.net_revenue_yuan)}</div>
-        <div style="font-size:10px;color:var(--text-3);margin-top:8px;line-height:1.7;">
-          <div>套利 ${fmtMoney(r.arbitrage_revenue_yuan)} + DR ${fmtMoney(r.dr_subsidy_yuan)}</div>
-          <div style="color:var(--danger);">− 衰减 ${fmtMoney(r.degradation_cost_yuan)}</div></div>
+    <div class="demo-banner" style="margin-bottom:20px;">
+      <div class="demo-banner-left" style="gap:12px;">
+        <label class="switch"><input type="checkbox" id="th-toggle" ${eng ? "checked" : ""}><span class="track"></span></label>
+        <span>将热安全约束与寿命衰减成本计入 MILP 目标函数</span>
       </div>
-      <div class="kpi-card">
-        <div class="kpi-label">日衰减成本 DEGRADATION</div>
-        <div class="kpi-value" style="color:var(--danger);">${fmtMoney(r.degradation_cost_yuan)}</div>
-        <div style="font-size:10px;color:var(--text-3);margin-top:8px;">循环 ${r.equivalent_cycles.toFixed(3)} · 寿命损耗</div>
+      <div>${modeTag}</div>
+    </div>
+
+    <div class="kpi-grid">
+      <div class="kpi-card" style="min-height:128px;">
+        <div class="kpi-label"><span>日净收益</span><span class="num" style="font-size:11px;color:var(--label-3)">NET PROFIT</span></div>
+        <div class="kpi-value num" style="color:var(--accent-text);">${fmtMoney(r.net_revenue_yuan)}</div>
+        <div class="kpi-delta num"><span>套利 ${fmtMoney(r.arbitrage_revenue_yuan)} + DR ${fmtMoney(r.dr_subsidy_yuan)}</span><span class="delta-neg">-${fmtMoney(r.degradation_cost_yuan)}</span></div>
       </div>
-      <div class="kpi-card" style="display:flex;align-items:center;gap:14px;">
+      <div class="kpi-card" style="min-height:128px;">
+        <div class="kpi-label"><span>日衰减成本</span><span class="num" style="font-size:11px;color:var(--label-3)">EFC</span></div>
+        <div class="kpi-value num" style="color:var(--energy-thermal);">${fmtMoney(r.degradation_cost_yuan)}</div>
+        <div class="kpi-delta num"><span>等效循环</span><span>${r.equivalent_cycles.toFixed(3)} 次</span></div>
+      </div>
+      <div class="kpi-card" style="min-height:128px;flex-direction:row;align-items:center;gap:14px;">
         ${socRing(cur.soc)}
-        <div><div class="kpi-label">当前SOC</div>
-          <div style="font-size:11px;color:var(--text-3);margin-top:5px;">${cur.label}</div>
-          <div style="font-size:10px;color:var(--text-3);margin-top:2px;">区间 ${d.soc_range[0]}%-${d.soc_range[1]}%</div></div>
+        <div style="min-width:0;">
+          <div class="kpi-label">当前 SOC</div>
+          <div style="font-size:14px;font-weight:600;margin-top:4px;color:var(--label-1);">${esc(cur.label)}</div>
+          <div class="kpi-sub num">窗口 ${d.soc_range[0]}% – ${d.soc_range[1]}%</div>
+        </div>
       </div>
-      <div class="kpi-card">
-        <div class="kpi-label">最高温度 MAX TEMP</div>
-        <div class="kpi-value" style="color:${tempStatus[2]};">${r.max_battery_temp_c.toFixed(1)}℃</div>
-        <div style="font-size:10px;color:var(--text-3);margin-top:7px;"><span class="status-tag ${tempStatus[1]}">${tempStatus[0]}</span> 阈值45℃</div>
-        <div style="font-size:10px;color:var(--text-3);margin-top:2px;">当前 ${cur.temp.toFixed(1)}℃</div>
+      <div class="kpi-card" style="min-height:128px;">
+        <div class="kpi-label"><span>最高电芯温度</span><span class="status-pill ${tInfo.pill}">${tInfo.label}</span></div>
+        <div class="kpi-value num">${tempVal.toFixed(1)}<span class="kpi-unit">°C</span></div>
+        <div class="kpi-bar-mini"><div class="kpi-bar-fill" style="width:${tempPct.toFixed(1)}%;background:${tInfo.bar}"></div></div>
+        <div class="kpi-delta num"><span>${esc(cur.label)} ${cur.temp.toFixed(1)}°C</span><span class="${tInfo.cls}">${tempVal >= 45 ? `超限 ${Math.abs(Number(tempMargin))}°C` : `余量 ${tempMargin}°C`}</span></div>
       </div>
     </div>
 
-    <div class="section-title">24小时多维度监控（96点 · 15分钟粒度）</div>
-    <div style="display:flex;align-items:center;gap:10px;margin-bottom:12px;">
-      <label style="font-size:12px;color:var(--text-3);">时间筛选</label>
-      <select id="th-scope" style="background:var(--bg-input);color:var(--text-1);border:1px solid var(--border);border-radius:8px;padding:6px 10px;font-size:12.5px;">
-        ${Object.keys(scopes).map((s) => `<option>${s}</option>`).join("")}
-      </select>
-    </div>
-    <div class="chart-card" style="padding-bottom:0;">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin:22px 0 14px;flex-wrap:wrap;">
       <div class="subtabs" style="margin-bottom:0;">
-        <button class="subtab active" data-t="coupled">${ico("thermometer")} 联动诊断</button>
-        <button class="subtab" data-t="load">${ico("trend")} 负荷对比</button>
-        <button class="subtab" data-t="rev">${ico("money")} 收益分解</button>
+        <button class="subtab active" data-t="coupled" type="button">联动诊断</button>
+        <button class="subtab" data-t="load" type="button">负荷对比</button>
+        <button class="subtab" data-t="rev" type="button">收益分解</button>
       </div>
-      <div style="padding:6px 0 10px;">
-        <div class="tabpane active" data-t="coupled">
-          <div class="chart" id="th-temp" style="height:280px;"></div>
-          <div style="font-size:11px;color:var(--text-3);padding:4px 10px 2px;">温度与功率/SOC 图表已启用十字准星同步联动（echarts.connect）</div>
-          <div class="chart" id="th-power" style="height:260px;"></div>
-        </div>
-        <div class="tabpane" data-t="load"><div class="chart" id="th-load" style="height:380px;"></div></div>
-        <div class="tabpane" data-t="rev"><div class="chart" id="th-rev" style="height:380px;"></div></div>
+      <div style="display:flex;align-items:center;gap:8px;">
+        <label style="font-size:12px;color:var(--label-2);">时间窗口</label>
+        <select id="th-scope" style="background:var(--bg-grouped);color:var(--label-1);border:none;border-radius:999px;padding:6.5px 14px;font-size:12.5px;font-weight:500;">
+          ${Object.keys(scopes).map((s) => `<option>${s}</option>`).join("")}
+        </select>
       </div>
     </div>
+
+    <div class="tabpane active" data-t="coupled">
+      <div class="stack">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <div class="card-title">电芯温度 vs 环境温度（安全红线 45°C）</div>
+              <div class="card-caption">红色渐变阴影直观反映电芯相对环境的温升幅度 ΔT</div>
+            </div>
+            <div class="legend-row">
+              <span class="legend-item"><span class="legend-dot" style="background:var(--thermal)"></span>电芯温度</span>
+              <span class="legend-item"><span class="legend-dot" style="background:var(--accent)"></span>环境温度</span>
+            </div>
+          </div>
+          <div class="chart" id="th-temp" style="height:242px;"></div>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <div class="card-title">同步功率与 SOC 曲线</div>
+              <div class="card-caption">移动鼠标任意时刻，与上方电芯温度曲线保持毫秒级同步</div>
+            </div>
+            <div class="legend-row">
+              <span class="legend-item"><span class="legend-dot" style="background:var(--discharge)"></span>放电</span>
+              <span class="legend-item"><span class="legend-dot" style="background:var(--charge)"></span>充电</span>
+              <span class="legend-item"><span class="legend-dot" style="background:var(--accent)"></span>SOC (%)</span>
+            </div>
+          </div>
+          <div class="chart" id="th-power" style="height:232px;"></div>
+        </div>
+      </div>
+    </div>
+    <div class="tabpane" data-t="load"><div class="card"><div class="chart" id="th-load" style="height:360px;"></div></div></div>
+    <div class="tabpane" data-t="rev"><div class="card"><div class="chart" id="th-rev" style="height:360px;"></div></div></div>
     <div class="price-legend">${(() => {
       const pps = engineCfg().price_periods || [];
       if (!pps.length) return `<span class="lg" style="opacity:.6;">电价时段未配置（设置页可配置）</span>`;
@@ -873,7 +1171,7 @@ function mountThermalCharts(root, d) {
   const r = (eng ? d.eng : d.pure_econ).report;
   chartTemp($("#th-temp", root), d, State.thermalScope);
   chartLoad($("#th-load", root), d, true, eng ? "eng" : "pure_econ");
-  chartPowerDual($("#th-power", root), d);
+  chartPowerDual($("#th-power", root), d, State.thermalScope);
   // 联动诊断双图同步十字准星（Apple HIG charts.md：关联因果同屏可比）
   const tEl = $("#th-temp", root);
   const pEl = $("#th-power", root);

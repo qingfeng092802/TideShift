@@ -13,7 +13,14 @@ const NAV = [
   { id: "settings", label: "系统设置", icon: "gear" },
 ];
 
-/* 侧栏收起状态 → .app 轨道同步（兼容不支持 :has() 的浏览器内核） */
+/* 侧边栏分组（保持 NAV 声明格式与 tests/test_trace.py 正则一致） */
+const NAV_GROUPS = [
+  { label: "调度与决策", ids: ["dashboard", "scheduling", "forecast"] },
+  { label: "安全与响应", ids: ["thermal", "dr", "sizing"] },
+  { label: "运维与系统", ids: ["traces", "settings"] },
+];
+
+/* 侧栏收起状态同步（Flex 布局下直接切换 collapsed，保留兼容空操作） */
 function syncSidebarTrack() {
   const sb = $("#sidebar");
   if (sb) $("#app").classList.toggle("sb-closed", sb.classList.contains("collapsed"));
@@ -57,7 +64,7 @@ const App = {
     }
     // 版本号单一事实来源——侧栏副标题从 /api/bootstrap 动态渲染，不再硬编码
     const bs = $("#brand-sub");
-    if (bs && State.boot.version) bs.textContent = `多智能体调度 v${State.boot.version} · LLM 解释层`;
+    if (bs && State.boot.version) bs.textContent = `v${State.boot.version} · Apple HIG`;
     // 版本号一律来自 /api/bootstrap，禁止硬编码 —— 硬编码必然在发版后漂移
     const wv = $("#wl-version");
     if (wv && State.boot.version) wv.textContent = `v${State.boot.version}`;
@@ -148,7 +155,7 @@ const App = {
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
         this.dismissWelcome();
-        if (document.body.classList.contains("chat-open") && window.innerWidth < 1440) {
+        if (document.body.classList.contains("chat-open")) {
           document.body.classList.remove("chat-open");
           localStorage.setItem("chatPanelCollapsed", "1");
         }
@@ -186,10 +193,30 @@ const App = {
       syncSidebarTrack();
       afterLayout();
     });
+    // 主滚动区滚动超过 52px 后平滑淡入顶栏紧凑标题（SwiftUI navigationTitle 行为）
+    const stage = $("#stage");
+    if (stage) {
+      stage.addEventListener("scroll", () => {
+        stage.classList.toggle("scrolled", stage.scrollTop > 52);
+      }, { passive: true });
+    }
+    // 顶栏 macOS 胶囊分段控件联动
+    $$("#top-segmented .seg-btn").forEach((b) => {
+      b.addEventListener("click", () => this.showPage(b.dataset.seg));
+    });
     $("#btn-chat").addEventListener("click", () => {
-      document.body.classList.add("chat-open");
-      localStorage.setItem("chatPanelCollapsed", "0");
+      const open = document.body.classList.toggle("chat-open");
+      localStorage.setItem("chatPanelCollapsed", open ? "0" : "1");
       afterLayout();
+    });
+    // 快捷提问胶囊
+    $$("#quick-prompts .qp-chip").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        const ciEl = $("#chat-input");
+        if (!ciEl) return;
+        ciEl.value = chip.dataset.q || "";
+        this.sendChat();
+      });
     });
     $("#btn-chat-close").addEventListener("click", () => {
       document.body.classList.remove("chat-open");
@@ -300,13 +327,19 @@ const App = {
     $("#btn-chat").addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); $("#btn-chat").click(); } });
   },
 
-  /* ---------- 导航 ---------- */
+  /* ---------- 导航（macOS Source List 分组） ---------- */
   renderNav() {
-    $("#nav").innerHTML = NAV.map((n) => `
-      <button class="nav-item ${State.page === n.id ? "active" : ""}" data-page="${n.id}">
-        ${ico(n.icon)}
-        ${n.label}
-      </button>`).join("");
+    const byId = Object.fromEntries(NAV.map((n) => [n.id, n]));
+    $("#nav").innerHTML = NAV_GROUPS.map((g) => `
+      <div class="nav-group">
+        <div class="nav-group-label">${g.label}</div>
+        ${g.ids.filter((id) => byId[id]).map((id) => {
+          const n = byId[id];
+          return `<button class="nav-item ${State.page === n.id ? "active" : ""}" data-page="${n.id}" type="button">
+            ${ico(n.icon)}<span>${n.label}</span>
+          </button>`;
+        }).join("")}
+      </div>`).join("");
     $$("#nav .nav-item").forEach((b) => b.addEventListener("click", () => this.showPage(b.dataset.page)));
   },
 
@@ -326,21 +359,35 @@ const App = {
     // 请求序号防竞态——await 期间用户切页时，过期响应直接丢弃，避免覆盖新页面
     const seq = (this._pageSeq = (this._pageSeq || 0) + 1);
     State.page = id;
+    const label = NAV.find((n) => n.id === id).label;
     $$("#nav .nav-item").forEach((b) => b.classList.toggle("active", b.dataset.page === id));
-    $("#crumb-page").textContent = NAV.find((n) => n.id === id).label;
+    $$("#top-segmented .seg-btn").forEach((b) => {
+      const act = b.dataset.seg === id;
+      b.classList.toggle("active", act);
+      b.setAttribute("aria-selected", String(act));
+    });
+    const ct = $("#compact-title");
+    if (ct) ct.textContent = label;
+    const stage = $("#stage");
+    if (stage) {
+      stage.scrollTop = 0;
+      stage.classList.remove("scrolled");
+      stage.classList.toggle("hide-compact-on-wide", ["dashboard", "scheduling", "thermal"].includes(id));
+    }
     $$(".page").forEach((s) => { s.style.display = "none"; });
     this.disposeCharts();
     const sec = $("#page-" + id);
     sec.style.display = "block";
     const spec = RENDERERS[id];
     if (!spec.needsData) { spec.render(sec); reflowCharts(); return; }
-    if (State.pages[id]) { spec.render(sec, State.pages[id]); reflowCharts(); return; }
+    if (State.pages[id]) { spec.render(sec, State.pages[id]); this.syncSidebarTelemetry(); reflowCharts(); return; }
     try {
       const data = await API.get("/api/page/" + id);
       if (seq !== this._pageSeq) return; // 已切走：过期响应，不渲染不写缓存
       State.pages[id] = data;
       if (State.solving) { sec.style.display = "none"; return; } // 求解中等待
       spec.render(sec, data);
+      this.syncSidebarTelemetry();
       reflowCharts();
     } catch (e) {
       if (seq !== this._pageSeq) return;
@@ -379,20 +426,37 @@ const App = {
 
   async runSolve(opts = {}) {
     if (State.solving) return;
+    // 在发起重算前快照当前方案净功率与核心指标，用于 Delta 对比与虚线基准
+    const curSched = State.pages && (State.pages.scheduling || State.pages.dashboard);
+    if (curSched && curSched.series && curSched.series.discharge_power) {
+      const netArr = curSched.series.discharge_power.map((dis, i) => Number((dis - (curSched.series.charge_power[i] || 0)).toFixed(1)));
+      const prevNet = (State.pages.dashboard && State.pages.dashboard.kpis) ? State.pages.dashboard.kpis.net.value
+        : (State.pages.scheduling && State.pages.scheduling.compare && State.pages.scheduling.compare.opt
+          ? State.pages.scheduling.compare.opt.arbitrage_revenue_yuan + (State.pages.scheduling.compare.opt.dr_subsidy_yuan || 0) : null);
+      const prevTemp = (State.pages.dashboard && State.pages.dashboard.kpis) ? State.pages.dashboard.kpis.temp.value
+        : (State.pages.scheduling && State.pages.scheduling.compare && State.pages.scheduling.compare.opt
+          ? State.pages.scheduling.compare.opt.max_battery_temp_c : null);
+      State.prevSched = { netPower: netArr, netVal: prevNet, maxTemp: prevTemp, capturedAt: Date.now() };
+    }
     State.solving = true;
-    State.pages = {};
+    const hasCtx = Boolean(State.pages && State.pages[State.page]);
+    const bar = $("#solve-bar");
+    if (hasCtx && bar) bar.style.width = "18%";
     try {
       const r = await API.post("/api/solve", { date: State.boot.selected_date, force: !!opts.force });
       if (r.action === "cache_hit") {
         State.boot = await API.get("/api/bootstrap");
         State.solving = false;
+        if (bar) { bar.style.width = "100%"; setTimeout(() => { bar.style.width = "0%"; }, 220); }
+        State.pages = {};
         this.hideVeil();
         this.showPage(State.page);
         return;
       }
-      this.showVeil(true);
+      if (!hasCtx) this.showVeil(true);
     } catch (e) {
       State.solving = false;
+      if (bar) bar.style.width = "0%";
       toast("求解启动失败：" + e.message, "err");
     }
   },
@@ -420,18 +484,12 @@ const App = {
     this._lastPr = pr;
     if (pr.running) {
       const hasCtx = Boolean(State.pages && State.pages[State.page]);
-      const ib = $("#inline-solve-bar");
-      if (hasCtx && ib) {
-        // 已有上下文时绝不全屏阻塞：展示顶部行内进度，保留原图表对比
+      const bar = $("#solve-bar");
+      if (hasCtx && bar) {
+        // 已有上下文时绝不全屏阻塞：仅驱动顶栏下方 2.5px 渐变进度条
         $("#solve-veil").style.display = "none";
         $("#pages-root").style.display = "block";
-        ib.style.display = "flex";
-        const il = $("#inline-solve-label");
-        const ifill = $("#inline-solve-fill");
-        const ipct = $("#inline-solve-pct");
-        if (il) il.innerHTML = iconize(pr.label || "正在更新调度方案…");
-        if (ifill) ifill.style.width = (pr.percent || 3) + "%";
-        if (ipct) ipct.textContent = (pr.percent || 3) + "%";
+        bar.style.width = Math.max(12, Math.min(96, pr.percent || 12)) + "%";
       } else {
         this.showVeil(true);
       }
@@ -465,16 +523,20 @@ const App = {
     } else if (pr.done && State.solving) {
       State.solving = false;
       this._solveRetry = 0;
+      const bar = $("#solve-bar");
+      if (bar) bar.style.width = "100%";
       $("#solve-fill").style.width = "100%";
       setTimeout(async () => {
         this.hideVeil();
+        if (bar) setTimeout(() => { bar.style.width = "0%"; }, 240);
         if (pr.error) { toast("求解失败：" + pr.error, "err"); return; }
         if (pr.warning) toast(pr.warning);
         State.boot = await API.get("/api/bootstrap");
         this.renderDataCaption();
         State.pages = {};
+        if (State.prevSched) State.showDeltaBanner = true;
         this.showPage(State.page);
-      }, 350);
+      }, 280);
     } else if (!pr.running && !pr.solved && !State.solving) {
       // 服务端重启等场景：自动补跑（S1：指数退避 + 上限 3 次，防失败重试风暴）
       this._solveRetry = (this._solveRetry || 0) + 1;
@@ -493,8 +555,6 @@ const App = {
   hideVeil() {
     $("#solve-veil").style.display = "none";
     $("#pages-root").style.display = "block";
-    const ib = $("#inline-solve-bar");
-    if (ib) ib.style.display = "none";
     // 重置运行状态（计时器/日志/步骤记录）
     this._solveStart = null;
     this._logs = [];
@@ -670,12 +730,47 @@ Object.assign(App, {
     this.renderAgentCard();
   },
   renderDataCaption() {
-    const di = State.boot.data_info;
-    // innerHTML 而不是 textContent：这里带自家图标。textContent 会把 <svg> 源码
-    // 原样打印成一行文字（之前 lexer 替换后就出过这个现象）。数字来自 /api/bootstrap。
-    $("#sb-data-caption").innerHTML = di.is_custom
-      ? `${ico("check")} 已加载 ${Number(di.rows) || 0} 条 · ${Number(di.days) || 0} 天`
-      : "使用内置演示数据 · 上传后自动切换";
+    const di = (State.boot && State.boot.data_info) || {};
+    const nm = $("#sb-dataset-name");
+    if (nm) nm.textContent = di.is_custom ? "自定义企业数据集" : "内置演示数据集";
+    const cap = $("#sb-data-caption");
+    if (cap) {
+      const p = (State.boot && State.boot.params) || {};
+      const rated = p.rated_power ? `${Math.round(p.rated_power)} kW` : "1 MW";
+      cap.textContent = di.is_custom
+        ? `${Number(di.rows) || 0} 条 · ${Number(di.days) || 0} 天 · ${rated}`
+        : `${rated} · LFP · 24h`;
+    }
+    this.syncSidebarTelemetry();
+  },
+  syncSidebarTelemetry(opts) {
+    const o = opts || {};
+    const params = (State.boot && State.boot.params) || {};
+    const dash = State.pages && State.pages.dashboard;
+    const sched = State.pages && State.pages.scheduling;
+    const socRange = o.socRange || (sched && sched.soc_range) || (dash && dash.soc_range)
+      || [params.soc_min ?? 10, params.soc_max ?? 90];
+    const minS = Number(socRange[0]);
+    const maxS = Number(socRange[1]);
+    const winEl = $("#sb-soc-window");
+    const fillEl = $("#sb-soc-fill");
+    if (winEl && Number.isFinite(minS) && Number.isFinite(maxS)) {
+      winEl.textContent = `${minS}% – ${maxS}%`;
+    }
+    if (fillEl && Number.isFinite(minS) && Number.isFinite(maxS)) {
+      const clampedMin = Math.max(0, Math.min(96, minS));
+      const clampedMax = Math.max(clampedMin + 4, Math.min(100, maxS));
+      fillEl.style.left = `${clampedMin}%`;
+      fillEl.style.width = `${clampedMax - clampedMin}%`;
+    }
+    const maxTemp = o.maxTemp !== undefined ? o.maxTemp
+      : (dash && dash.kpis && dash.kpis.temp ? dash.kpis.temp.value : null);
+    const badge = $("#sb-thermal-badge");
+    if (badge && maxTemp !== null && Number.isFinite(maxTemp)) {
+      const info = tempBadgeInfo(maxTemp);
+      badge.className = `status-pill ${info.pill}`;
+      badge.innerHTML = `<span class="status-dot"></span>${info.sbLabel}`;
+    }
   },
 
   /* ---------- 对话 ---------- */
@@ -685,6 +780,19 @@ Object.assign(App, {
       State.chatHistory = r.history;
     }
     const box = $("#chat-msgs");
+    if (!State.chatHistory.length) {
+      const dash = State.pages && State.pages.dashboard;
+      const summaryLine = dash && dash.kpis
+        ? `当前方案日净收益 <strong>${fmtMoney(dash.kpis.net.value)}</strong>，最高电芯温度 <strong>${dash.kpis.temp.value.toFixed(1)}°C</strong>。`
+        : "已接入 MILP/HiGHS 确定性优化引擎，可随时询问调度策略或温升保护原因。";
+      const checkLine = dash && dash.kpis
+        ? `已核验 24h 热约束最高温 ${dash.kpis.temp.value.toFixed(1)}°C（阈值 45.0°C），数据来自后端真实求解结果。`
+        : "求解器已就绪；对话输出经过数字回查校验，不参与数值计算。";
+      box.innerHTML = `<div class="msg bot"><div class="avatar">${ico("bot")}</div><div class="bubble">`
+        + `<details class="chat-think"><summary>查看求解链路校验（确定性结果）</summary><pre>${esc(checkLine)}</pre></details>`
+        + `<div>${summaryLine}</div></div></div>`;
+      return;
+    }
     box.innerHTML = State.chatHistory.slice(-16).map((m) => `
       <div class="msg ${m.role === "user" ? "user" : "bot"}">
         <div class="avatar">${m.role === "user" ? ico("user") : ico("bot")}</div>
@@ -855,11 +963,9 @@ Object.assign(App, {
     requestAnimationFrame(() => setTimeout(() => this.renderPage(State.page, true), 60));
   },
   renderThemeIcon() {
-    // 路径不再抄第二份：sun/moon 与 ICONS 里逐字相同（当初就是从这里复制的）。
-    // 顶栏要的是强调色，所以用 ico() 的第二个参数挂 .ico-accent，由 CSS 覆盖 stroke。
     $("#btn-theme").innerHTML = State.theme === "light"
-      ? ico("sun", "ico-accent")
-      : ico("moon", "ico-accent");
+      ? ico("sun")
+      : ico("moon");
   },
 });
 
