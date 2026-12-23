@@ -39,11 +39,11 @@
 
 | 版本 | 核心新增能力 | 关键截图 / 入口 |
 |---|---|---|
-| `v2.0–v2.2` | 月度需量凸 epigraph、High 5 of 10 CBL 基线、15 min 滚动 MPC 影子回测、XGBoost 分位数预测门禁、链式 SHA-256 审计日志 | [06-v22-panels.png](docs/screenshots/06-v22-panels.png) |
-| `v3.0.0` | RBAC 路由强鉴权、2-RC HVAC 与扩展老化/参数寻优上 Web、光储充协同/防逆流/EV 可平移负荷/变压器动态扩容 | [07-v30-microgrid.png](docs/screenshots/07-v30-microgrid.png) |
-| `v3.1.0` | 全年并发容量选型（`MW/MWh` · 保修寿命/SOH 衰减 · `IRR/NPV/LCOS` · 3×3 敏感度）、月度 `Bid-to-Bill` 对账单与 Excel 导出 | [08-v31-sizing-billing.png](docs/screenshots/08-v31-sizing-billing.png) |
-| `v3.2.0` | 收益叠加（调频 + 上/下旋转备用）、日前/实时偏差考核、负电价电网互斥、碳排双目标 Pareto 前沿 | [09-v32-market-carbon.png](docs/screenshots/09-v32-market-carbon.png) |
-| `v3.3.0–v3.3.1` | 边缘协议驱动（`Modbus TCP`/`MQTT`/`IEC 104`/`OCPP`/`OpenADR 2.0b`）、簇级 BMS/孤岛联锁、`Sensor/Belief` 防泄漏模型、多站 VPP 聚合看板、`Dockerfile`/`docker-compose.yml`、ComStock 基准脚本 | [10-v33-vpp.png](docs/screenshots/10-v33-vpp.png) |
+| `v2.0–v2.2` | 月度需量凸 epigraph、High 5 of 10 CBL 基线、15 min 滚动 MPC 影子回测、XGBoost 分位数预测门禁、链式 SHA-256 审计日志 | [v2.2 截图](docs/v3-screenshots.md#v22-实用化进阶引擎运行追溯页) |
+| `v3.0.0` | RBAC 路由强鉴权、2-RC HVAC 与扩展老化/参数寻优上 Web、光储充协同/防逆流/EV 可平移负荷/变压器动态扩容 | [v3.0 截图](docs/v3-screenshots.md#v30-光储充协同与可平移负荷充放电调度页) |
+| `v3.1.0` | 全年并发容量选型（`MW/MWh` · 保修寿命/SOH 衰减 · `IRR/NPV/LCOS` · 3×3 敏感度）、月度 `Bid-to-Bill` 对账单与 Excel 导出 | [v3.1 截图](docs/v3-screenshots.md#v31-容量选型与月度-bid-to-bill-对账选型与对账页) |
+| `v3.2.0` | 收益叠加（调频 + 上/下旋转备用）、日前/实时偏差考核、负电价电网互斥、碳排双目标 Pareto 前沿 | [v3.2 截图](docs/v3-screenshots.md#v32-收益叠加与碳排双目标-pareto充放电调度页) |
+| `v3.3.0–v3.3.1` | 边缘协议驱动（`Modbus TCP`/`MQTT`/`IEC 104`/`OCPP`/`OpenADR 2.0b`）、簇级 BMS/孤岛联锁、`Sensor/Belief` 防泄漏模型、多站 VPP 聚合看板、`Dockerfile`/`docker-compose.yml`、ComStock 基准脚本 | [v3.3 截图](docs/v3-screenshots.md#v33-多站-vpp-flexenvelope-聚合演练需求响应页) |
 
 ![端到端演示：求解进度 → 数据总览 → 电池热管理 → 对话解释](docs/screenshots/tideshift-demo.gif)
 
