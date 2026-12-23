@@ -63,12 +63,6 @@ class ChatReq(BaseModel):
     message: str = Field(..., max_length=8000)
 
 
-# 流式静默多久发一次心跳。取 2 s：短到能在页面上给出"还在干活"的反馈，
-# 长到不会在一次正常 token 间隔之间塞满无用事件。
-_SSE_IDLE_S = 2.0
-
-
-
 def build_router(srv: Any) -> APIRouter:
     router = APIRouter()
 

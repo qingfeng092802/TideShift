@@ -5,7 +5,7 @@ from typing import Any, Optional
 
 import numpy as np
 import pandas as pd
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, field_validator
 
@@ -59,6 +59,8 @@ def build_router(srv: Any) -> APIRouter:
         key, base, model, _ = srv._sess().active_llm()
         prov = srv._sess().active_provider()
         with srv._sess().lock:
+            if dates and srv._sess().selected_date not in dates:
+                srv._sess().selected_date = srv._sess().default_date()
             ck = srv.current_cache_key()
             solved = srv._sess().viz is not None
             return {
@@ -92,9 +94,16 @@ def build_router(srv: Any) -> APIRouter:
 
     @router.post("/api/solve", dependencies=[Depends(srv.require_permission("trigger_solve"))])
     def solve(req: SolveReq):
-        with srv._sess().lock:
+        s = srv._sess()
+        with s.lock:
             if req.date:
-                srv._sess().selected_date = req.date
+                dates = s.available_dates()
+                if dates and req.date not in dates:
+                    raise HTTPException(
+                        422,
+                        f"当前数据集不含日期 {req.date}（可用范围 {dates[0]} ~ {dates[-1]}）",
+                    )
+                s.selected_date = req.date
         return srv.start_solve(force_recompute=req.force)
 
 

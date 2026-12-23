@@ -152,7 +152,6 @@ function aiExpanderHTML(exp) {
       <div style="margin-top:12px;display:flex;gap:10px;align-items:center;">
         <button class="btn btn-sm" id="btn-regen-exp">${ico("refresh")} 生成 / 刷新解释</button>
       </div>
-      <div class="caption">说明：LLM 不参与计算，只能使用调度结果事实摘要中的数字；输出会做数字回查，未匹配的数字会被标注出来。</div>
     </div>
   </div>`;
 }
@@ -255,7 +254,6 @@ function renderDashboard(root, d) {
     <div class="page-header">
       <div>
         <h1 class="large-title">数据总览</h1>
-        <p class="page-subtitle">${esc(ratedKw)} 工商业储能 · 峰谷套利与热安全协同 MILP 优化方案</p>
       </div>
       <div class="page-header-actions">
         <select id="op-date" aria-label="选择调度日期" style="background:var(--bg-grouped);color:var(--label-1);border:none;border-radius:999px;padding:7.5px 14px;font-size:12.5px;font-weight:500;">
@@ -317,7 +315,6 @@ function renderDashboard(root, d) {
         <div class="card-head">
           <div>
             <div class="card-title">24 小时峰谷电价与充放电调度</div>
-            <div class="card-caption">渐变圆角柱体、动态峰谷时段带与 SOC 面积曲线 · 悬停查看毛玻璃读数</div>
           </div>
           <div class="legend-row">
             <span class="legend-item"><span class="legend-dot" style="background:var(--charge)"></span>谷段充电</span>
@@ -333,7 +330,6 @@ function renderDashboard(root, d) {
           <div class="card-head" style="margin-bottom:10px;">
             <div>
               <div class="card-title">收益构成拆解</div>
-              <div class="card-caption">已扣除电池循环衰减成本</div>
             </div>
           </div>
           <div class="wf-row"><span>${esc(wf.x[0] || "峰谷套利")}</span><div class="wf-bar-track"><div class="wf-bar-fill" style="width:${wfPct(wf.y[0]).toFixed(1)}%;background:linear-gradient(90deg,var(--charge),var(--charge-light))"></div></div><span class="num" style="text-align:right;font-weight:600">+${fmtMoney(Math.abs(wf.y[0]))}</span></div>
@@ -346,7 +342,6 @@ function renderDashboard(root, d) {
           <div class="card-head" style="margin-bottom:10px;">
             <div>
               <div class="card-title">AI 决策要点</div>
-              <div class="card-caption">点击卡片在主图高亮对应时段</div>
             </div>
           </div>
           <div class="insight-list">
@@ -432,7 +427,6 @@ function renderScheduling(root, d) {
     <div class="page-header">
       <div>
         <h1 class="large-title">充放电调度</h1>
-        <p class="page-subtitle">切换策略预设或调整约束参数，自动更新方案并叠加对比上次基准虚线</p>
       </div>
       <div class="page-header-actions">
         <button class="pill-btn subtle" id="btn-reopt" type="button">${ico("refresh")}<span>重新优化</span></button>
@@ -445,7 +439,6 @@ function renderScheduling(root, d) {
         <div class="card-head" style="margin-bottom:12px;">
           <div>
             <div class="card-title">物理与安全约束</div>
-            <div class="card-caption">策略预设与精细微调</div>
           </div>
         </div>
 
@@ -488,8 +481,7 @@ function renderScheduling(root, d) {
       <div class="card">
         <div class="card-head">
           <div>
-            <div class="card-title">${hasPrev ? "优化方案 vs 上次方案（Delta 对比）" : "24 小时充放电计划与 SOC 轨迹"}</div>
-            <div class="card-caption">${hasPrev ? "虚线保留上次调度净功率，圆角渐变柱为当前方案 · 悬停查看逐时差值" : "圆角渐变柱为充放电功率，平滑曲线为 SOC · 改动参数重算后自动叠加基准虚线"}</div>
+            <div class="card-title">${hasPrev ? "优化方案 vs 上次方案" : "24 小时充放电计划与 SOC 轨迹"}</div>
           </div>
           <div class="legend-row">
             <span class="legend-item"><span class="legend-dot" style="background:var(--discharge)"></span>当前放电</span>
@@ -549,7 +541,7 @@ function renderScheduling(root, d) {
       </div>
     </div>
 
-    <div class="section-title">${ico("sun")} 光储充协同与可平移负荷（v3.0）</div>
+    <div class="section-title">${ico("sun")} 光储充协同与可平移负荷</div>
     <div class="panel-card" id="v30-mg-card">
       <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;font-size:12.5px;">
         <label>光伏装机 (kWp) <input id="v30-pv-kwp" type="number" min="0" max="10000" step="100" value="800" class="input" style="width:92px;margin-left:4px;"></label>
@@ -560,13 +552,11 @@ function renderScheduling(root, d) {
         <button class="btn btn-sm" id="v30-mg-run">${ico("play")} 运行光储充联合优化</button>
         <span id="v30-mg-badge" class="status-tag st-ok" style="display:none;"></span>
       </div>
-      <div id="v30-mg-out" style="margin-top:10px;font-size:12.5px;color:var(--label-2);">
-        零新增二进制凸 LP：同步协同光伏消纳、防逆流限制、EV 柔性充电与变压器容量红线。
-      </div>
+      <div id="v30-mg-out" style="margin-top:10px;font-size:12.5px;color:var(--label-2);"></div>
       <div id="v30-mg-chart" style="width:100%;height:260px;margin-top:10px;display:none;"></div>
     </div>
 
-    <div class="section-title">${ico("bars")} 收益叠加与碳感知 Pareto（v3.2）</div>
+    <div class="section-title">${ico("bars")} 收益叠加与碳感知 Pareto</div>
     <div class="panel-card" id="v32-mkt-card">
       <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;font-size:12.5px;">
         <label>调频报价(元/kW·h) <input id="v32-reg" type="number" min="0" max="5" step="0.02" value="0.12" class="input" style="width:76px;margin-left:4px;"></label>
@@ -825,7 +815,6 @@ function renderForecast(root, d) {
     <div class="page-header">
       <div>
         <h1 class="large-title">负荷预测</h1>
-        <div class="page-subtitle">XGBoost时序预测 · 传热学温度物理修正 · 96点15分钟粒度</div>
       </div>
       <div class="page-header-actions">
         <button class="btn" id="btn-refc">${ico("refresh")} 重新预测</button>
@@ -843,7 +832,6 @@ function renderForecast(root, d) {
           <div class="field"><label>估计器数量 (50-500)</label><input type="number" id="xgb-n" min="50" max="500" step="10" value="${State.boot.params.xgb_n_est}"></div>
           <div class="field"><label>启用递归预测</label><label class="switch"><input type="checkbox" id="xgb-rec" ${State.boot.params.xgb_recursive ? "checked" : ""}><span class="track"></span></label></div>
         </div>
-        <div class="caption">修改配置后点击「重新预测」生效</div>
       </div>
     </div>
 
@@ -875,7 +863,6 @@ function renderForecast(root, d) {
           <div class="metric-row"><span class="metric-label">商业冷负荷</span><span class="metric-value" style="color:var(--blue);">+4-6%/℃</span></div>
           <div class="metric-row"><span class="metric-label">工业制冷负荷</span><span class="metric-value" style="color:var(--accent);">+2-3%/℃</span></div>
           <div class="metric-row"><span class="metric-label">工艺保底</span><span class="metric-value" style="color:var(--accent);">最低负荷约束</span></div>
-          <div class="caption">基于传热学推导，比纯AI拟合准确率提升3-5%</div>
         </div>
       </div>
     </div>
@@ -965,7 +952,6 @@ function renderThermal(root, d) {
     <div class="page-header">
       <div>
         <h1 class="large-title">电池热管理</h1>
-        <p class="page-subtitle">一阶 RC 热模型 · 温升阴影带 ΔT 与充放电功率启用同步十字准星联动</p>
       </div>
       <div class="page-header-actions">
         <span class="status-pill safe"><span class="status-dot"></span>同步联动已启用</span>
@@ -1027,7 +1013,6 @@ function renderThermal(root, d) {
           <div class="card-head">
             <div>
               <div class="card-title">电芯温度 vs 环境温度（安全红线 45°C）</div>
-              <div class="card-caption">红色渐变阴影直观反映电芯相对环境的温升幅度 ΔT</div>
             </div>
             <div class="legend-row">
               <span class="legend-item"><span class="legend-dot" style="background:var(--thermal)"></span>电芯温度</span>
@@ -1040,7 +1025,6 @@ function renderThermal(root, d) {
           <div class="card-head">
             <div>
               <div class="card-title">同步功率与 SOC 曲线</div>
-              <div class="card-caption">移动鼠标任意时刻，与上方电芯温度曲线保持毫秒级同步</div>
             </div>
             <div class="legend-row">
               <span class="legend-item"><span class="legend-dot" style="background:var(--discharge)"></span>放电</span>
@@ -1074,7 +1058,6 @@ function renderThermal(root, d) {
           <td style="text-align:center;"><span class="status-tag ${rej ? "st-danger" : "st-ok"}">${esc(row.status)}</span></td>
           <td class="r" style="color:${rej ? "var(--text-3)" : "var(--accent)"};font-weight:600;">${esc(row.net)}</td></tr>`;
       }).join("")}</tbody></table></div>
-    <div class="caption">${ico("bulb")} 需求响应Agent执行三重校验：热安全校验 → 用能底线校验 → 收益校验，净收益为正且安全可行才执行</div>
 
     <div class="section-title">${ico("gauge")} 热模型与寿命衰减参数</div>
     <div class="grid grid-2">
@@ -1092,7 +1075,7 @@ function renderThermal(root, d) {
       <div class="chart-card"><div class="chart" id="th-decay" style="height:230px;"></div></div>
     </div>
 
-    <div class="section-title" style="margin-top:20px;">${ico("thermometer")} 2-RC 液冷/HVAC 与扩展老化对比（v3.0）</div>
+    <div class="section-title" style="margin-top:20px;">${ico("thermometer")} 2-RC 液冷/HVAC 与扩展老化对比</div>
     <div class="panel-card" id="v30-phys-card">
       <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;font-size:12.5px;">
         <label>HVAC COP <input id="v30-cop" type="number" min="0.5" max="8" step="0.5" value="3.0" class="input" style="width:70px;margin-left:4px;"></label>
@@ -1102,9 +1085,7 @@ function renderThermal(root, d) {
         <label style="display:flex;align-items:center;gap:4px;cursor:pointer;"><input type="checkbox" id="v30-sd"> 自放电</label>
         <button class="btn btn-sm" id="v30-phys-run">${ico("play")} 运行 2-RC 与老化对比</button>
       </div>
-      <div id="v30-phys-out" style="margin-top:10px;font-size:12.5px;color:var(--text-2);">
-        对比一阶 RC 与 2-RC 电芯核心/壳体双节点热模型，核算空调辅机耗电及 Arrhenius/日历老化对净收益的影响。
-      </div>
+      <div id="v30-phys-out" style="margin-top:10px;font-size:12.5px;color:var(--text-2);"></div>
       <div id="v30-phys-chart" style="width:100%;height:230px;margin-top:10px;display:none;"></div>
     </div>
   `;
@@ -1211,7 +1192,6 @@ function renderDemandResponse(root, d) {
     <div class="page-header">
       <div>
         <h1 class="large-title">需求响应管理</h1>
-        <div class="page-subtitle">电网DR信号实时接入 · 三重可行性校验</div>
       </div>
     </div>
 
@@ -1301,11 +1281,8 @@ function renderDemandResponse(root, d) {
         ${d.feasibility.temp_pass ? "" : `<div class="fs">原因：响应时段温升将超过${d.feasibility.temp_threshold || 45}℃降额阈值。<br>建议：降低该时段放电功率，或改在温度较低时段响应。</div>`}
       </div>
     </div>
-    <div style="text-align:center;margin-top:10px;font-size:11px;color:var(--text-3);">
-      校验顺序：热安全 → 用能底线 → 收益净现值，三项全通过才执行响应 · 悬停各项可查看说明
-    </div>
 
-    <div class="section-title" style="margin-top:20px;">${ico("plug")} 多站 VPP FlexEnvelope 聚合演练（v3.3）</div>
+    <div class="section-title" style="margin-top:20px;">${ico("plug")} 多站 VPP FlexEnvelope 聚合演练</div>
     <div class="panel-card" id="v33-vpp-card">
       <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;font-size:12.5px;">
         <label>VPP 总调目标(kW) <input id="v33-vpp-target" type="number" step="100" value="1200" class="input" style="width:92px;margin-left:4px;"></label>
@@ -1314,8 +1291,7 @@ function renderDemandResponse(root, d) {
         <button class="btn btn-sm" id="v33-vpp-run">${ico("play")} 聚合计算并分配</button>
         <span id="v33-vpp-badge" class="status-tag st-ok" style="display:none;"></span>
       </div>
-      <div id="v33-vpp-out" style="margin-top:10px;font-size:12.5px;color:var(--text-2);">
-        按边际衰减成本分解总调指令；站点故障或压差降额时自动重分配至健康站，超包络显式上报缺额。
+      <div id="v33-vpp-out" style="margin-top:10px;font-size:12.5px;color:var(--text-2);"></div>
       </div>
       <div id="v33-vpp-chart" style="width:100%;height:220px;margin-top:10px;display:none;"></div>
     </div>
@@ -1444,7 +1420,6 @@ const fmtPath = (f) => { const m = /\(([^)]+)\)/.exec(String(f || "")); return m
     <div class="page-header">
       <div>
         <h1 class="large-title">系统设置</h1>
-        <div class="page-subtitle">管理自定义模型供应商、调度参数、外观主题与 RBAC 账户</div>
       </div>
     </div>
     <div class="settings-layout">
@@ -1461,7 +1436,6 @@ const fmtPath = (f) => { const m = /\(([^)]+)\)/.exec(String(f || "")); return m
           <div class="mp-head">
             <div>
               <div class="panel-title" style="font-size:15px;">模型设置</div>
-              <div class="caption" style="margin:2px 0 0;">管理自定义模型供应商，配置后对话Agent与AI决策解释层即时生效</div>
             </div>
           </div>
           <div class="mp-toolbar">
@@ -1516,7 +1490,6 @@ const fmtPath = (f) => { const m = /\(([^)]+)\)/.exec(String(f || "")); return m
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding:4px 0 8px;">
                   <div>
                     <div style="font-size:13px;color:var(--label-1);font-weight:500;">流式输出</div>
-                    <div class="caption" style="margin-top:2px;">开启后对话逐字返回；关闭则整段返回</div>
                   </div>
                   <label class="switch"><input type="checkbox" id="lp-stream" ${lp.stream ? "checked" : ""}><span class="track"></span></label>
                 </div>
@@ -1528,8 +1501,7 @@ const fmtPath = (f) => { const m = /\(([^)]+)\)/.exec(String(f || "")); return m
                 </div>
               </div>
               <div class="mp-danger">
-                <span class="caption" style="margin:0;display:block;text-align:center;">${ico("warn")} 危险操作（不可撤销）</span>
-                <button class="btn btn-danger-ghost" id="mp-del" style="width:100%;margin-top:8px;">${ico("trash")} 删除该供应商</button>
+                <button class="btn btn-danger-ghost" id="mp-del" style="width:100%;">${ico("trash")} 删除该供应商</button>
               </div>
             </div>
           </div>
@@ -1539,7 +1511,6 @@ const fmtPath = (f) => { const m = /\(([^)]+)\)/.exec(String(f || "")); return m
           <div class="mp-head">
             <div>
               <div class="panel-title" style="font-size:15px;">调度参数</div>
-              <div class="caption" style="margin:2px 0 0;">电池 · 电价 · 优化选项与编排引擎；修改后需重新运行调度生效</div>
             </div>
           </div>
           <div style="display:flex;gap:10px;margin-bottom:14px;align-items:center;">
@@ -1958,7 +1929,6 @@ async function renderTraces(root) {
     <div class="page-header">
       <div>
         <h1 class="large-title">运行追溯</h1>
-        <div class="page-subtitle">每次求解 / 对话 / 解释 / 寻优的事件序列 · 只读</div>
       </div>
     </div>
     <div class="empty-state"><div class="ico">${ico("clock")}</div><div class="t">加载中…</div></div>`;
@@ -1992,13 +1962,12 @@ async function renderTraces(root) {
     <div class="page-header">
       <div>
         <h1 class="large-title">运行追溯</h1>
-        <div class="page-subtitle">链路事件瀑布与进阶运维校验 · 二级渐进披露</div>
       </div>
     </div>
 
     <div class="subtabs" id="tr-subtabs">
       <button class="subtab ${activeTraceTab === "trace" ? "active" : ""}" data-t="trace">${ico("receipt")} 链路追溯</button>
-      <button class="subtab ${activeTraceTab === "ops" ? "active" : ""}" data-t="ops">${ico("bars")} 运维校验与寻优（v2.2–v3.0）</button>
+      <button class="subtab ${activeTraceTab === "ops" ? "active" : ""}" data-t="ops">${ico("bars")} 运维校验与寻优</button>
     </div>
 
     <div class="tabpane ${activeTraceTab === "trace" ? "active" : ""}" data-t="trace">
@@ -2047,7 +2016,7 @@ async function renderTraces(root) {
     </div>
 
     <div class="tabpane ${activeTraceTab === "ops" ? "active" : ""}" data-t="ops">
-    <div class="section-title" style="margin-top:12px;">${ico("bars")} 实用化进阶引擎（v2.2–v3.0）</div>
+    <div class="section-title" style="margin-top:12px;">${ico("bars")} 实用化进阶引擎</div>
     <div class="grid grid-2" style="gap:14px;">
       <div class="panel-card" id="v22-demand-card">
         <div style="font-weight:600;margin-bottom:8px;">${ico("sliders")} 月度需量联合优化 & DR CBL 结算</div>
@@ -2115,15 +2084,13 @@ async function renderTraces(root) {
           <button class="btn btn-sm" id="v22-run-qf">${ico("play")} 运行分位数门禁</button>
           <span id="v22-qf-badge" style="color:var(--text-3);font-size:12px;"></span>
         </div>
-        <div id="v22-qf-out" style="margin-top:8px;font-size:12px;color:var(--text-2);">
-          Walk-Forward CV 自动对比 XGBoost 分位数回归与朴素基线，未跑赢自动回退。
-        </div>
+        <div id="v22-qf-out" style="margin-top:8px;font-size:12px;color:var(--text-2);"></div>
         <div id="v22-qf-chart" style="width:100%;height:210px;margin-top:8px;"></div>
       </div>
 
       <div class="panel-card" id="v30-search-card" style="grid-column:1 / -1;">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
-          <span style="font-weight:600;">${ico("search")} AI 参数寻优试算（v3.0 · 需管理员采纳）</span>
+          <span style="font-weight:600;">${ico("search")} AI 参数寻优试算（需管理员采纳）</span>
           <span id="v30-search-badge" class="status-tag st-ok" style="display:none;"></span>
         </div>
         <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;font-size:12.5px;">
@@ -2131,9 +2098,7 @@ async function renderTraces(root) {
           <button class="btn btn-sm" id="v30-s-run">${ico("play")} 启动限时寻优试算</button>
           <button class="btn btn-sm" id="v30-s-approve" style="display:none;">${ico("check")} 采纳已复验胜出参数</button>
         </div>
-        <div id="v30-s-out" style="margin-top:8px;font-size:12.5px;color:var(--text-2);">
-          使用 ParameterSearchAgent 先粗搜后独立复验，未通过安全校验或未获 admin 审批不会写入系统参数。
-        </div>
+        <div id="v30-s-out" style="margin-top:8px;font-size:12.5px;color:var(--text-2);"></div>
       </div>
     </div>
     </div>`;
@@ -2335,11 +2300,10 @@ function renderSizingAndBilling(root) {
     <div class="page-header">
       <div>
         <h1 class="large-title">选型与对账</h1>
-        <div class="page-subtitle">全年并发容量选型（MW/MWh · 保修吞吐耦合 · NPV/IRR/LCOS）与月度 Bid-to-Bill 守恒对账单</div>
       </div>
     </div>
 
-    <div class="section-title">${ico("money")} 规划期容量选型与 ROI 评估（v3.1）</div>
+    <div class="section-title">${ico("money")} 规划期容量选型与 ROI 评估</div>
     <div class="panel-card" id="v31-sizing-card">
       <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;font-size:12.5px;">
         <label>功率网格(MW) <input id="v31-pmw" type="text" value="0.5,1.0,1.5,2.0" class="input" style="width:128px;margin-left:4px;"></label>
@@ -2351,14 +2315,12 @@ function renderSizingAndBilling(root) {
         <label style="display:flex;align-items:center;gap:4px;cursor:pointer;"><input type="checkbox" id="v31-dem"> 含需量节省</label>
         <button class="btn btn-sm" id="v31-sizing-run">${ico("play")} 并发运行容量选型</button>
       </div>
-      <div id="v31-sizing-out" style="margin-top:12px;font-size:12.5px;color:var(--text-2);">
-        按典型日加权年化至 365 天，基于 HiGHS 多线程并发评估全部候选方案并按 NPV 排序。
-      </div>
+      <div id="v31-sizing-out" style="margin-top:12px;font-size:12.5px;color:var(--text-2);"></div>
       <div id="v31-sizing-chart" style="width:100%;height:240px;margin-top:10px;display:none;"></div>
       <div id="v31-sens-wrap" style="margin-top:10px;display:none;"></div>
     </div>
 
-    <div class="section-title" style="margin-top:20px;">${ico("receipt")} 月度 Bid-to-Bill 结算对账单（v3.1）</div>
+    <div class="section-title" style="margin-top:20px;">${ico("receipt")} 月度 Bid-to-Bill 结算对账单</div>
     <div class="panel-card" id="v31-bill-card">
       <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;font-size:12.5px;">
         <label>计费月份

@@ -58,7 +58,7 @@ const App = {
     }
     // 版本号单一事实来源——侧栏副标题从 /api/bootstrap 动态渲染，不再硬编码
     const bs = $("#brand-sub");
-    if (bs && State.boot.version) bs.textContent = `v${State.boot.version} · Apple HIG`;
+    if (bs && State.boot.version) bs.textContent = `v${State.boot.version}`;
     // 版本号一律来自 /api/bootstrap，禁止硬编码 —— 硬编码必然在发版后漂移
     const wv = $("#wl-version");
     if (wv && State.boot.version) wv.textContent = `v${State.boot.version}`;
@@ -772,13 +772,13 @@ Object.assign(App, {
     if (!State.chatHistory.length) {
       const dash = State.pages && State.pages.dashboard;
       const summaryLine = dash && dash.kpis
-        ? `当前方案日净收益 <strong>${fmtMoney(dash.kpis.net.value)}</strong>，最高电芯温度 <strong>${dash.kpis.temp.value.toFixed(1)}°C</strong>。`
-        : "已接入 MILP/HiGHS 确定性优化引擎，可随时询问调度策略或温升保护原因。";
+        ? `日净收益 <strong>${fmtMoney(dash.kpis.net.value)}</strong> · 最高电芯温度 <strong>${dash.kpis.temp.value.toFixed(1)}°C</strong>`
+        : "就绪。";
       const checkLine = dash && dash.kpis
-        ? `已核验 24h 热约束最高温 ${dash.kpis.temp.value.toFixed(1)}°C（阈值 45.0°C），数据来自后端真实求解结果。`
-        : "求解器已就绪；对话输出经过数字回查校验，不参与数值计算。";
+        ? `24h 最高电芯温 ${dash.kpis.temp.value.toFixed(1)}°C / 阈值 45.0°C`
+        : "数字回查校验已启用。";
       box.innerHTML = `<div class="msg bot"><div class="avatar">${ico("bot")}</div><div class="bubble">`
-        + `<details class="chat-think"><summary>查看求解链路校验（确定性结果）</summary><pre>${esc(checkLine)}</pre></details>`
+        + `<details class="chat-think"><summary>校验摘要</summary><pre>${esc(checkLine)}</pre></details>`
         + `<div>${summaryLine}</div></div></div>`;
       return;
     }
