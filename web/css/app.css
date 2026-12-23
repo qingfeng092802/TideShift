@@ -160,7 +160,7 @@ body.chat-open .sidebar.collapsed ~ .main { min-width: 0; }
 }
 html[data-theme="light"] .brand-logo { box-shadow: 0 4px 12px var(--accent-soft); }
 .brand-name { font-size: 15px; font-weight: 700; letter-spacing: 0.2px; }
-.brand-sub { font-size: 10.5px; color: var(--text-3); margin-top: 1px; }
+.brand-sub { font-size: 10px; color: var(--text-3); margin-top: 1px; white-space: nowrap; letter-spacing: -0.1px; }
 
 .nav { display: flex; flex-direction: column; gap: 3px; margin-top: 6px; }
 .nav-item {
@@ -223,7 +223,7 @@ details[open] > .formula-sum svg { transform: rotate(90deg); }
 }
 .tag-ok { background: rgba(76, 217, 138, 0.14); color: var(--success); }
 .tag-neutral { background: var(--bg-hover); color: var(--text-3); }
-.sb-hint { font-size: 10.5px; color: var(--text-3); padding: 8px 2px 0; line-height: 1.6; }
+.sb-hint { font-size: 10px; color: var(--text-3); padding: 8px 2px 0; line-height: 1.55; }
 
 /* ---------- 主区 ---------- */
 .main { display: flex; flex-direction: column; min-width: 0; height: 100vh; }

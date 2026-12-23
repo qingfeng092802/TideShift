@@ -3,6 +3,18 @@
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本（SemVer）。
 唯一版本号来源：`src/__init__.py` 的 `__version__`。
 
+## [3.3.1] - 2026-12-23
+
+收口 `v3.x` Web 看板与部署体验。
+
+### 新增与修复
+
+- `web/js/pages.js`（「需求响应」页）新增「多站 VPP FlexEnvelope 聚合演练（v3.3）」卡片（直连 `POST /api/vpp/dispatch`，支持切换站点 B 故障、站点 C 压差降额、缺额告警与 ECharts 包络/实配柱状图）。
+- 修复「充放电调度」页旧策略对比卡基准策略最高温恒定标红的问题（改为对比 `engineCfg().thermal.temp_normal_max` 阈值动态判断）。
+- `web/css/app.css` 优化 `.brand-sub`（防孤字换行）与 `.sb-hint` 排版。
+- 新增 `.dockerignore`，避免敏感 `config/`、`.solve_cache/` 与测试资产打入容器镜像；更新 `README.md` `v2.0–v3.3` 能力矩阵并更正过时的 CBL 声明。
+- 同步升级 `src/__init__.py`、`web/index.html`、`README.md`、`README.en.md` 至 `3.3.1`。
+
 ## [3.3.0] - 2026-12-23
 
 完成 `v3.0` 升级方案 **Phase 3.4**（五阶段全量收官）：边缘协议驱动契约、簇级 BMS 健康与孤岛联锁、`Sensor/Belief` 版本化时序模型、多站 VPP `FlexEnvelope` 聚合、Docker Compose 与 ComStock 基准脚本。

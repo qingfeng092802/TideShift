@@ -7,7 +7,7 @@
 把电池热损耗、温升约束与寿命衰减折算进 MILP 优化目标 —— 输出的不是好看的曲线，而是能落地的调度策略。
 
 ![Python](https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white)
-![Version](https://img.shields.io/badge/version-3.3.0-orange)
+![Version](https://img.shields.io/badge/version-3.3.1-orange)
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![Tests](https://github.com/qingfeng092802/TideShift/actions/workflows/ci.yml/badge.svg)
 ![Data](https://img.shields.io/badge/bundled%20data-synthetic%20demo-lightgrey)
@@ -33,7 +33,17 @@
   读快测、`-m "slow"` 读 slow 档，两档相加即总数（2026-12-22 v1.3.0 实测 **425 + 43 = 468**，其中含 9 项 `eval` 用例）、`requirements.lock` 锁依赖、前端资源本地分发，**断网可跑全流程**。
 
 > 三件不回避的事：内置 `data/` 的**负荷与气温是合成的**（电价时段划分有 331 号文出处，基准价仍是示例值，逐条对应见 [`data/README.md`](data/README.md)）；负荷预测 XGBoost **3.12% MAPE 输给同日朴素基线的 2.69%**（同口径差 **0.43 个百分点**）；
-> 需求响应按"放电量 × 补贴"结算，**尚未建模 CBL 基线**。全部列在[已知局限与路线图](#已知局限与路线图)。
+> 需求响应默认兼容"放电量 × 补贴"，并已支持 **`settlement_mode="cbl"`（High 5 of 10 基线校准与未达标罚则）**。全部演进与限制见下方路线总览与[已知局限与路线图](#已知局限与路线图)。
+
+### `v2.0–v3.3` 实用化与综合能源能力总览
+
+| 版本 | 核心新增能力 | 关键截图 / 入口 |
+|---|---|---|
+| `v2.0–v2.2` | 月度需量凸 epigraph、High 5 of 10 CBL 基线、15 min 滚动 MPC 影子回测、XGBoost 分位数预测门禁、链式 SHA-256 审计日志 | [06-v22-panels.png](docs/screenshots/06-v22-panels.png) |
+| `v3.0.0` | RBAC 路由强鉴权、2-RC HVAC 与扩展老化/参数寻优上 Web、光储充协同/防逆流/EV 可平移负荷/变压器动态扩容 | [07-v30-microgrid.png](docs/screenshots/07-v30-microgrid.png) |
+| `v3.1.0` | 全年并发容量选型（`MW/MWh` · 保修寿命/SOH 衰减 · `IRR/NPV/LCOS` · 3×3 敏感度）、月度 `Bid-to-Bill` 对账单与 Excel 导出 | [08-v31-sizing-billing.png](docs/screenshots/08-v31-sizing-billing.png) |
+| `v3.2.0` | 收益叠加（调频 + 上/下旋转备用）、日前/实时偏差考核、负电价电网互斥、碳排双目标 Pareto 前沿 | [09-v32-market-carbon.png](docs/screenshots/09-v32-market-carbon.png) |
+| `v3.3.0–v3.3.1` | 边缘协议驱动（`Modbus TCP`/`MQTT`/`IEC 104`/`OCPP`/`OpenADR 2.0b`）、簇级 BMS/孤岛联锁、`Sensor/Belief` 防泄漏模型、多站 VPP 聚合看板、`Dockerfile`/`docker-compose.yml`、ComStock 基准脚本 | [10-v33-vpp.png](docs/screenshots/10-v33-vpp.png) |
 
 ![端到端演示：求解进度 → 数据总览 → 电池热管理 → 对话解释](docs/screenshots/tideshift-demo.gif)
 

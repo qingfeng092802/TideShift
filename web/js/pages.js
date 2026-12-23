@@ -343,7 +343,7 @@ function renderScheduling(root, d) {
       <div class="panel-card">
         <div class="panel-title" style="color:var(--text-3);">${ico("lineDown")} 基准策略（低谷充满高峰放完）</div>
         <div class="metric-row"><span class="metric-label">套利收益</span><span class="metric-value">${fmtMoney(d.compare.base.arbitrage_revenue_yuan)}</span></div>
-        <div class="metric-row"><span class="metric-label">最高温度</span><span class="metric-value" style="color:var(--danger);">${d.compare.base.max_battery_temp_c.toFixed(1)}℃</span></div>
+        <div class="metric-row"><span class="metric-label">最高温度</span><span class="metric-value" style="${d.compare.base.max_battery_temp_c >= ((engineCfg().thermal && engineCfg().thermal.temp_normal_max) || 45) ? "color:var(--danger);" : ""}">${d.compare.base.max_battery_temp_c.toFixed(1)}℃</span></div>
         <div class="metric-row"><span class="metric-label">等效循环</span><span class="metric-value">${d.compare.base.equivalent_cycles.toFixed(3)}</span></div>
         <div class="metric-row"><span class="metric-label">DR补贴</span><span class="metric-value">-</span></div>
       </div>
@@ -987,6 +987,21 @@ function renderDemandResponse(root, d) {
     <div style="text-align:center;margin-top:10px;font-size:11px;color:var(--text-3);">
       校验顺序：热安全 → 用能底线 → 收益净现值，三项全通过才执行响应 · 悬停各项可查看说明
     </div>
+
+    <div class="section-title" style="margin-top:20px;">${ico("plug")} 多站 VPP FlexEnvelope 聚合演练（v3.3）</div>
+    <div class="panel-card" id="v33-vpp-card">
+      <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;font-size:12.5px;">
+        <label>VPP 总调目标(kW) <input id="v33-vpp-target" type="number" step="100" value="1200" class="input" style="width:92px;margin-left:4px;"></label>
+        <label style="display:flex;align-items:center;gap:4px;cursor:pointer;"><input type="checkbox" id="v33-site-b-fault" checked> 站点 B 簇故障</label>
+        <label style="display:flex;align-items:center;gap:4px;cursor:pointer;"><input type="checkbox" id="v33-site-c-vdiff" checked> 站点 C 压差 200mV</label>
+        <button class="btn btn-sm" id="v33-vpp-run">${ico("play")} 聚合计算并分配</button>
+        <span id="v33-vpp-badge" class="status-tag st-ok" style="display:none;"></span>
+      </div>
+      <div id="v33-vpp-out" style="margin-top:10px;font-size:12.5px;color:var(--text-2);">
+        按边际衰减成本分解总调指令；站点故障或压差降额时自动重分配至健康站，超包络显式上报缺额。
+      </div>
+      <div id="v33-vpp-chart" style="width:100%;height:220px;margin-top:10px;display:none;"></div>
+    </div>
   `;
   // 页内 tabs（复用 bindSubTabs，删除重复实现）
   bindSubTabs(root);
@@ -1008,6 +1023,59 @@ function renderDemandResponse(root, d) {
     } catch (e) { toast("触发失败：" + e.message, "err"); }
   });
   if (d.details.length) chartGantt($("#dr-gantt", root), d.details);
+  const vppBtn = $("#v33-vpp-run", root);
+  if (vppBtn) vppBtn.addEventListener("click", async () => {
+    const out = $("#v33-vpp-out", root);
+    const badge = $("#v33-vpp-badge", root);
+    const chartEl = $("#v33-vpp-chart", root);
+    vppBtn.disabled = true;
+    try {
+      const target = Number($("#v33-vpp-target", root).value) || 0;
+      const bFault = $("#v33-site-b-fault", root).checked ? 1 : 0;
+      const cVdiff = $("#v33-site-c-vdiff", root).checked ? 200 : 20;
+      const r = await API.post("/api/vpp/dispatch", {
+        target_kw: target,
+        sites: [
+          { site_id: "园区A", rated_power_kw: 1000, rated_capacity_kwh: 2000, soc: 0.65, marginal_deg_cost_yuan_per_kwh: 0.20 },
+          { site_id: "园区B", rated_power_kw: 1000, rated_capacity_kwh: 2000, soc: 0.65, rack_fault_bitmap: bFault, marginal_deg_cost_yuan_per_kwh: 0.12 },
+          { site_id: "园区C", rated_power_kw: 1000, rated_capacity_kwh: 2000, soc: 0.65, cell_v_diff_mv: cVdiff, marginal_deg_cost_yuan_per_kwh: 0.28 },
+        ],
+      });
+      badge.style.display = "inline-flex";
+      const okAll = Math.abs(Number(r.shortfall_kw || 0)) < 1e-3;
+      badge.className = "status-tag " + (okAll ? "st-ok" : "st-danger");
+      badge.textContent = okAll ? "全额分配完成" : `缺额 ${r.shortfall_kw} kW`;
+      const envSites = (r.envelope && r.envelope.sites) || [];
+      const fmtK = (v) => Number(v || 0).toLocaleString("zh-CN", { maximumFractionDigits: 1 });
+      const rows = envSites.map((s) => (
+        `<tr><td>${esc(s.site_id)}</td><td class="r num">${fmtK(s.up_kw)} / ${s.down_kw > 0 ? "-" + fmtK(s.down_kw) : "0"} kW</td>`
+        + `<td class="r num"><b>${fmtK(r.allocations[s.site_id])} kW</b></td>`
+        + `<td>${s.fault_locked ? '<span class="status-tag st-danger">故障锁定</span>' : s.derated ? '<span class="status-tag st-warn">健康降额</span>' : '<span class="status-tag st-ok">正常</span>'}</td>`
+        + `<td style="font-size:11.5px;color:var(--text-3);">${esc((s.reasons || []).join("；") || "—")}</td></tr>`
+      )).join("");
+      out.innerHTML = `<div style="margin-bottom:6px;font-size:12px;">聚合包络：上调 <b>${fmtK(r.envelope.total_up_kw)} kW</b> / 下调 <b>${r.envelope.total_down_kw > 0 ? "-" + fmtK(r.envelope.total_down_kw) : "0"} kW</b> · 已分配 <b>${fmtK(r.allocated_kw)} kW</b> / 目标 <b>${fmtK(r.target_kw)} kW</b></div>`
+        + `<div class="table-wrap"><table class="dtable"><thead><tr><th>站点</th><th class="r">可用包络</th><th class="r">实配指令</th><th>状态</th><th>联锁说明</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+      chartEl.style.display = "block";
+      const p = chartPalette();
+      const names = envSites.map((s) => s.site_id);
+      mountChart(chartEl, {
+        ...chartOption(),
+        grid: { left: 54, right: 24, top: 30, bottom: 26 },
+        legend: { top: 0, textStyle: { color: p.text, fontSize: 10 } },
+        xAxis: axis({ type: "category", data: names }),
+        yAxis: axis({ type: "value", name: "kW", nameTextStyle: { color: p.title, fontSize: 9.5 } }),
+        series: [
+          { name: "可用上调上限", type: "bar", data: envSites.map((s) => s.up_kw), itemStyle: { color: p.charge, opacity: 0.45 } },
+          { name: "实配放电指令", type: "bar", data: names.map((nm) => Math.max(0, Number(r.allocations[nm] || 0))), itemStyle: { color: p.discharge } },
+        ],
+      });
+      toast("VPP 聚合分配完成", "ok");
+    } catch (e) {
+      out.textContent = "VPP 分配失败：" + (e.message || "未知错误");
+    } finally {
+      vppBtn.disabled = false;
+    }
+  });
 }
 
 /* ============================================================
