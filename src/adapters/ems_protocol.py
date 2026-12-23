@@ -41,6 +41,14 @@ class EMSTelemetry:
     bms_fault: bool = False
     allow_backfeed: bool = False
     transformer_limit_kw: float = 3000.0
+    # Phase 3.4：簇级 BMS 健康遥测与离网/孤岛状态（均带安全默认值）
+    cell_v_min_mv: Optional[float] = None
+    cell_v_max_mv: Optional[float] = None
+    cell_t_min_c: Optional[float] = None
+    cell_t_max_c: Optional[float] = None
+    soh_pct: float = 100.0
+    rack_fault_bitmap: int = 0
+    grid_connected: bool = True
 
 
 @dataclass(frozen=True)
@@ -48,6 +56,9 @@ class InterlockConfig:
     watchdog_timeout_s: float = 60.0
     max_backfeed_kw: float = 0.0
     dt_hours: float = 0.25
+    cell_v_diff_derate_mv: float = 150.0
+    cell_t_diff_derate_c: float = 8.0
+    health_derate_ratio: float = 0.50
 
 
 @dataclass(frozen=True)
@@ -74,9 +85,15 @@ def apply_safety_interlocks(
     reasons: List[str] = []
     p = float(requested_kw)
 
-    # 1. BMS 急停 / 故障
-    if telemetry.bms_fault or telemetry.battery_temp_c >= battery_cfg.temp_safe_max:
-        reasons.append("BMS故障或达到安全停机温度，强制 0 kW")
+    # 1. BMS 急停 / 故障 / 簇故障位图
+    if (
+        telemetry.bms_fault
+        or telemetry.rack_fault_bitmap != 0
+        or telemetry.battery_temp_c >= battery_cfg.temp_safe_max
+    ):
+        reasons.append(
+            f"BMS/簇故障或达到安全停机温度（fault_bitmap={telemetry.rack_fault_bitmap}），强制 0 kW"
+        )
         return 0.0, reasons
 
     # 2. 通信看门狗超时
@@ -84,20 +101,42 @@ def apply_safety_interlocks(
         reasons.append(f"通信看门狗超时（{last_heartbeat_age_s:.1f}s > {icfg.watchdog_timeout_s:.1f}s），强制 0 kW")
         return 0.0, reasons
 
-    # 3. 额定功率 + 热线性降额
+    # 3. 额定功率 + 热线性降额 + 簇级压差/温差健康降额
     ratio = BatteryThermalModel(battery_cfg).get_power_limit(telemetry.battery_temp_c)
     p_lim = battery_cfg.rated_power_kw * ratio
     if abs(p) > p_lim + 1e-6:
         p = max(-p_lim, min(p_lim, p))
         reasons.append(f"热线性降额限幅至 ±{p_lim:.1f} kW（当前 {telemetry.battery_temp_c:.1f}℃）")
 
-    # 4. 变压器防过载（充电增加取电）与防逆流（放电压低网侧取电）
+    v_diff = (
+        float(telemetry.cell_v_max_mv - telemetry.cell_v_min_mv)
+        if telemetry.cell_v_max_mv is not None and telemetry.cell_v_min_mv is not None
+        else 0.0
+    )
+    t_diff = (
+        float(telemetry.cell_t_max_c - telemetry.cell_t_min_c)
+        if telemetry.cell_t_max_c is not None and telemetry.cell_t_min_c is not None
+        else 0.0
+    )
+    if v_diff > icfg.cell_v_diff_derate_mv or t_diff > icfg.cell_t_diff_derate_c:
+        h_lim = battery_cfg.rated_power_kw * icfg.health_derate_ratio
+        if abs(p) > h_lim + 1e-6:
+            p = max(-h_lim, min(h_lim, p))
+            reasons.append(
+                f"簇级健康降额限幅至 ±{h_lim:.1f} kW（压差 {v_diff:.0f}mV / 温差 {t_diff:.1f}℃）"
+            )
+
+    # 4. 变压器防过载（充电增加取电）与防逆流 / 孤岛保护
     # grid_kw = load_kw - p (p > 0 放电，p < 0 充电)
+    if not telemetry.grid_connected:
+        if p > telemetry.load_kw + 1e-6:
+            p = max(0.0, telemetry.load_kw)
+            reasons.append(f"离网/孤岛保护：禁止外送，放电钳制至本地负荷 {p:.1f} kW")
     min_p_for_xfmr = telemetry.load_kw - telemetry.transformer_limit_kw
     if p < min_p_for_xfmr - 1e-6:
         p = min(0.0, max(p, min_p_for_xfmr)) if min_p_for_xfmr <= 0 else min_p_for_xfmr
         reasons.append(f"变压器防过载钳制至 {p:.1f} kW")
-    if not telemetry.allow_backfeed:
+    if telemetry.grid_connected and not telemetry.allow_backfeed:
         max_p_no_backfeed = telemetry.load_kw + icfg.max_backfeed_kw
         if p > max_p_no_backfeed + 1e-6:
             p = max(0.0, max_p_no_backfeed)

@@ -3,6 +3,20 @@
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本（SemVer）。
 唯一版本号来源：`src/__init__.py` 的 `__version__`。
 
+## [3.3.0] - 2026-12-23
+
+完成 `v3.0` 升级方案 **Phase 3.4**（五阶段全量收官）：边缘协议驱动契约、簇级 BMS 健康与孤岛联锁、`Sensor/Belief` 版本化时序模型、多站 VPP `FlexEnvelope` 聚合、Docker Compose 与 ComStock 基准脚本。
+
+### 新增（Added）
+
+- **边缘协议与簇级 BMS 联锁**（`src/adapters/`，全部保持 `EMS_WRITE_ENABLED=false` 默认只读，可选依赖懒加载）：
+  - `ems_protocol.py`：扩展压差/温差健康降额、簇故障位图强停与离网孤岛保护；
+  - 新建 `modbus_tcp.py`、`mqtt_adapter.py`、`iec104_adapter.py`、`ocpp_adapter.py`、`openadr_adapter.py`（XML 拒绝 DTD/ENTITY 防 XXE）。
+- **`Sensor/Belief` 版本化模型**：`src/data/ts_store.py` 新增 `sites` / `sensors` / `beliefs` 表与严格防泄漏 `query_beliefs_as_of()`。
+- **多站 VPP 聚合**：新建 `src/engine/vpp_aggregator.py` 实现 `FlexEnvelope` 包络线聚合与故障/降额自动重分配；`backend/server.py` 新增 `GET/POST /api/sites` 与 `POST /api/vpp/dispatch`。
+- **部署与真数据基准**：新增 `Dockerfile`、`docker-compose.yml`（`redis`/`timescaledb` 可选 profile）与 `evals/benchmarks/comstock_benchmark.py`。
+- 同步升级 `src/__init__.py`、`web/index.html`、`README.md`、`README.en.md` 至 `3.3.0`。
+
 ## [3.2.0] - 2026-12-23
 
 完成 `v3.0` 升级方案 **Phase 3.3**：现货市场偏差考核、辅助服务收益叠加（二次调频 + 上/下旋转备用）、负电价电网互斥与碳感知双目标 Pareto。

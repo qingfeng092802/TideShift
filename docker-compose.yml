@@ -1,0 +1,40 @@
+# 默认零外部中间件启动单容器 TideShift；
+# 如需 Redis 或 TimescaleDB，请分别追加 --profile redis 或 --profile timescaledb。
+services:
+  tideshift:
+    build: .
+    ports:
+      - "8800:8800"
+    environment:
+      ENERGY_AUTH_MODE: persistent
+      ENERGY_HOST: "0.0.0.0"
+      ENERGY_PORT: "8800"
+      EMS_WRITE_ENABLED: "false"
+    volumes:
+      - tideshift_config:/app/config
+      - tideshift_logs:/app/logs
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8800/api/healthz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  redis:
+    image: redis:7-alpine
+    profiles: ["redis"]
+    ports:
+      - "6379:6379"
+
+  timescaledb:
+    image: timescale/timescaledb:latest-pg16
+    profiles: ["timescaledb"]
+    environment:
+      POSTGRES_DB: tideshift
+      POSTGRES_USER: tideshift
+      POSTGRES_PASSWORD: change-me-in-prod
+    ports:
+      - "5432:5432"
+
+volumes:
+  tideshift_config:
+  tideshift_logs:

@@ -60,6 +60,32 @@ CREATE TABLE IF NOT EXISTS audit_log (
     entry_hash TEXT NOT NULL,
     detail_json TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS sites (
+    site_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    config_json TEXT NOT NULL,
+    timezone TEXT DEFAULT 'Asia/Shanghai',
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sensors (
+    sensor_id TEXT PRIMARY KEY,
+    site_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    unit TEXT NOT NULL,
+    resolution_min INTEGER DEFAULT 15,
+    meta_json TEXT DEFAULT '{}'
+);
+CREATE TABLE IF NOT EXISTS beliefs (
+    sensor_id TEXT NOT NULL,
+    event_time TEXT NOT NULL,
+    belief_time TEXT NOT NULL,
+    horizon_s INTEGER NOT NULL,
+    source TEXT NOT NULL,
+    quantile REAL NOT NULL DEFAULT 0.5,
+    value REAL NOT NULL,
+    PRIMARY KEY (sensor_id, event_time, belief_time, source, quantile)
+);
+CREATE INDEX IF NOT EXISTS idx_beliefs_asof ON beliefs (sensor_id, event_time, belief_time);
 """
 
 
@@ -235,3 +261,118 @@ class TSStore:
                 return False, len(rows)
             expected_prev = entry_hash
         return True, len(rows)
+
+    # ---------------- Phase 3.4：多站资产与 Sensor/Belief 版本化模型 ----------------
+    def register_site(
+        self,
+        site_id: str,
+        name: str,
+        *,
+        config: Optional[Dict[str, Any]] = None,
+        timezone_str: str = "Asia/Shanghai",
+    ) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO sites (site_id, name, config_json, timezone, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (site_id, name, json.dumps(config or {}, ensure_ascii=False, sort_keys=True), timezone_str, now),
+            )
+            self._conn.commit()
+
+    def list_sites(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT site_id, name, config_json, timezone, created_at FROM sites ORDER BY site_id ASC"
+            ).fetchall()
+        return [
+            {
+                "site_id": str(r[0]),
+                "name": str(r[1]),
+                "config": json.loads(r[2] or "{}"),
+                "timezone": str(r[3]),
+                "created_at": str(r[4]),
+            }
+            for r in rows
+        ]
+
+    def register_sensor(
+        self,
+        sensor_id: str,
+        site_id: str,
+        kind: str,
+        unit: str,
+        *,
+        resolution_min: int = 15,
+        meta: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO sensors (sensor_id, site_id, kind, unit, resolution_min, meta_json)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (sensor_id, site_id, kind, unit, int(resolution_min), json.dumps(meta or {}, ensure_ascii=False)),
+            )
+            self._conn.commit()
+
+    def write_belief(
+        self,
+        sensor_id: str,
+        event_time: str,
+        belief_time: str,
+        value: float,
+        *,
+        source: str = "forecaster",
+        quantile: float = 0.5,
+    ) -> None:
+        et = pd.Timestamp(event_time)
+        bt = pd.Timestamp(belief_time)
+        horizon_s = int(round((et - bt).total_seconds()))
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO beliefs
+                    (sensor_id, event_time, belief_time, horizon_s, source, quantile, value)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (sensor_id, et.isoformat(), bt.isoformat(), horizon_s, source, float(quantile), float(value)),
+            )
+            self._conn.commit()
+
+    def query_beliefs_as_of(
+        self,
+        sensor_id: str,
+        *,
+        as_of: str,
+        source: Optional[str] = None,
+        quantile: float = 0.5,
+    ) -> List[Dict[str, Any]]:
+        """严格防未来泄漏查询：仅返回 belief_time <= as_of 时已知的最新预测版本。"""
+        cutoff = pd.Timestamp(as_of).isoformat()
+        sql = """
+            SELECT event_time, belief_time, horizon_s, source, quantile, value
+            FROM beliefs
+            WHERE sensor_id = ? AND belief_time <= ? AND ABS(quantile - ?) < 1e-6
+        """
+        params: List[Any] = [sensor_id, cutoff, float(quantile)]
+        if source is not None:
+            sql += " AND source = ?"
+            params.append(source)
+        sql += " ORDER BY event_time ASC, belief_time ASC"
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+        # 每个 event_time 取不超过 as_of 的最晚 belief_time 版本
+        latest: Dict[str, Dict[str, Any]] = {}
+        for et, bt, hs, src, q, val in rows:
+            latest[str(et)] = {
+                "event_time": str(et),
+                "belief_time": str(bt),
+                "horizon_s": int(hs),
+                "source": str(src),
+                "quantile": float(q),
+                "value": float(val),
+            }
+        return [latest[k] for k in sorted(latest)]

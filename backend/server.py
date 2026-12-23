@@ -3234,6 +3234,55 @@ def carbon_pareto(req: CarbonParetoReq):
     return {"ok": True, "date": date, "points": pts}
 
 
+# ================= v3.3 多站点资产与 VPP FlexEnvelope 聚合 =================
+class SiteRegisterReq(BaseModel):
+    site_id: str = Field(..., min_length=1, max_length=64)
+    name: str = Field(..., min_length=1, max_length=128)
+    config: dict = Field(default_factory=dict)
+
+
+@app.get("/api/sites", dependencies=[Depends(require_permission("read_dashboard"))])
+def list_sites_api():
+    return {"ok": True, "sites": _get_ts_store().list_sites()}
+
+
+@app.post("/api/sites", dependencies=[Depends(require_permission("update_params"))])
+def register_site_api(req: SiteRegisterReq, request: Request):
+    _get_ts_store().register_site(req.site_id, req.name, config=req.config)
+    _audit_safe(str(getattr(request.state, "user", "session")), "register_site", {"site_id": req.site_id})
+    return {"ok": True, "site_id": req.site_id}
+
+
+class VPPSiteItem(BaseModel):
+    site_id: str
+    rated_power_kw: float = Field(default=1000.0, gt=0.0)
+    rated_capacity_kwh: float = Field(default=2000.0, gt=0.0)
+    soc: float = Field(default=0.5, ge=0.0, le=1.0)
+    temp_c: float = 30.0
+    cell_v_diff_mv: float = 20.0
+    rack_fault_bitmap: int = 0
+    marginal_deg_cost_yuan_per_kwh: float = 0.25
+
+
+class VPPDispatchReq(BaseModel):
+    target_kw: float
+    sites: list[VPPSiteItem]
+    dt_hours: float = Field(default=0.25, gt=0.0, le=4.0)
+
+
+@app.post("/api/vpp/dispatch", dependencies=[Depends(require_permission("trigger_solve"))])
+def vpp_dispatch_api(req: VPPDispatchReq):
+    from dataclasses import asdict
+
+    from src.engine.vpp_aggregator import SiteState, dispatch_vpp_target
+
+    if not req.sites:
+        raise HTTPException(422, "sites 不能为空")
+    states = [SiteState(**s.model_dump()) for s in req.sites]
+    res = dispatch_vpp_target(states, req.target_kw, dt_hours=req.dt_hours)
+    return {"ok": True, **asdict(res)}
+
+
 # 静态前端
 # 显式白名单静态文件扩展名——此前整个 web 目录无条件挂载，一旦部署时
 # 误将 config/、.solve_cache/ 等敏感目录放入 web/，任意文件可被 GET 拉取。

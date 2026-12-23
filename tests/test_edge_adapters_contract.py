@@ -1,0 +1,122 @@
+# -*- coding: utf-8 -*-
+"""Phase 3.4 边缘协议适配器契约与簇级 BMS / 孤岛硬联锁测试。"""
+from __future__ import annotations
+
+import json
+
+import pandas as pd
+import pytest
+
+from src.adapters.ems_protocol import EMSTelemetry, apply_safety_interlocks
+from src.adapters.iec104_adapter import encode_setpoint_frame
+from src.adapters.modbus_tcp import DEFAULT_POINT_MAP, ModbusTCPAdapter, decode_register, encode_register
+from src.adapters.mqtt_adapter import MQTTAdapter
+from src.adapters.ocpp_adapter import build_charging_profile
+from src.adapters.openadr_adapter import parse_openadr_event
+from src.utils.config import CONFIG
+
+
+class _FakeResp:
+    def __init__(self, registers):
+        self.registers = registers
+
+    def isError(self):
+        return False
+
+
+class _FakeModbusClient:
+    def __init__(self, regs):
+        self.regs = dict(regs)
+        self.writes = []
+
+    def read_holding_registers(self, address, count=1, slave=1):
+        return _FakeResp([self.regs[address]])
+
+    def write_register(self, address, value, slave=1):
+        self.writes.append((address, value))
+        return _FakeResp([value])
+
+
+class _FakeMQTTClient:
+    def __init__(self):
+        self.published = []
+
+    def publish(self, topic, payload, qos=1):
+        self.published.append((topic, payload, qos))
+
+
+def test_bms_health_derate_and_island_interlocks():
+    base = EMSTelemetry(
+        site_id="s1",
+        timestamp=pd.Timestamp("2024-07-15 12:00"),
+        soc=0.6,
+        battery_temp_c=30.0,
+        ambient_temp_c=30.0,
+        load_kw=400.0,
+        allow_backfeed=True,
+    )
+    # 压差 200mV 降额 50% -> 500kW
+    tel_vd = EMSTelemetry(**{**base.__dict__, "cell_v_min_mv": 3200.0, "cell_v_max_mv": 3400.0})
+    p_vd, r_vd = apply_safety_interlocks(900.0, tel_vd, battery_cfg=CONFIG.battery)
+    assert p_vd == pytest.approx(400.0) or p_vd <= 500.0
+    assert any("压差" in x for x in r_vd)
+
+    # 簇故障位图非零强停
+    tel_flt = EMSTelemetry(**{**base.__dict__, "rack_fault_bitmap": 4})
+    p_flt, _ = apply_safety_interlocks(500.0, tel_flt, battery_cfg=CONFIG.battery)
+    assert p_flt == 0.0
+
+    # 离网孤岛禁止外送，限至本地负荷 400kW
+    tel_isl = EMSTelemetry(**{**base.__dict__, "grid_connected": False})
+    p_isl, r_isl = apply_safety_interlocks(800.0, tel_isl, battery_cfg=CONFIG.battery)
+    assert p_isl == pytest.approx(400.0)
+    assert any("孤岛" in x for x in r_isl)
+
+
+def test_modbus_mqtt_write_guards_and_codecs():
+    spec_t = DEFAULT_POINT_MAP["battery_temp_c"]
+    raw_neg = encode_register(-12.5, spec_t)
+    assert decode_register(raw_neg, spec_t) == pytest.approx(-12.5)
+
+    cli = _FakeModbusClient({100: 600, 101: 300, 102: 280, 103: 900, 104: 0})
+    mb_ro = ModbusTCPAdapter(CONFIG.battery, client=cli, write_enabled=False)
+    res_ro = mb_ro.write_power_setpoint("s1", 300.0)
+    assert res_ro.written is False and res_ro.dry_run is True and len(cli.writes) == 0
+
+    mb_rw = ModbusTCPAdapter(CONFIG.battery, client=cli, write_enabled=True)
+    res_rw = mb_rw.write_power_setpoint("s1", 300.0, dry_run=False)
+    assert res_rw.written is True and len(cli.writes) == 1
+
+    mq_cli = _FakeMQTTClient()
+    mq = MQTTAdapter(CONFIG.battery, client=mq_cli, write_enabled=True)
+    mq.on_telemetry_json(json.dumps({"site_id": "s1", "soc": 0.6, "battery_temp_c": 30, "load_kw": 800}))
+    mq.set_heartbeat_age(120.0)
+    res_hb = mq.write_power_setpoint("s1", 500.0, dry_run=False)
+    assert res_hb.applied_kw == 0.0 and any("看门狗" in x for x in res_hb.interlock_reasons)
+
+
+def test_iec104_ocpp_and_openadr_security():
+    f = encode_setpoint_frame(16385, 250.5)
+    assert f["asdu_type"] == "C_SE_NC_1" and f["value"] == 250.5
+
+    prof = build_charging_profile(1, 120.0, duration_s=900)
+    assert prof["action"] == "SetChargingProfile"
+    assert prof["csChargingProfiles"]["chargingSchedule"]["chargingSchedulePeriod"][0]["limit"] == 120000.0  # type: ignore[index]
+
+    xml = (
+        "<oadrEvent><startHour>14</startHour><durationHours>2</durationHours>"
+        "<signalValue>400</signalValue></oadrEvent>"
+    )
+    sig = parse_openadr_event(xml, event_date="2024-07-15")
+    assert sig.start_time == "2024-07-15 14:00" and sig.end_time == "2024-07-15 16:00"
+    assert sig.target_reduction_kw == 400.0
+
+    sig_j = parse_openadr_event(
+        json.dumps({"start_hour": 2, "duration_hours": 3, "target_kw": 300, "dr_type": "valley_filling"}),
+        event_date="2024-07-15",
+    )
+    assert sig_j.start_time == "2024-07-15 02:00" and sig_j.end_time == "2024-07-15 05:00"
+    assert sig_j.dr_type == "valley_filling"
+
+    with pytest.raises(ValueError, match="XXE"):
+        parse_openadr_event('<!DOCTYPE foo [<!ENTITY x "bar">]><r>&x;</r>')
