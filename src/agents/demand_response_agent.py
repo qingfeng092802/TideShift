@@ -25,7 +25,6 @@ from src.utils.logger import get_logger
 
 log = get_logger(__name__)
 
-MIN_MEANINGFUL_RESPONSE_KW = 50.0  # 低于此功率的响应无商业价值，直接拒绝
 _VALID_DR_TYPES = ("peak_shaving", "valley_filling", "reserve")
 
 
@@ -146,8 +145,11 @@ class DemandResponseAgent:
             "base_discharge_during_dr_kwh": round(base_discharge_during_dr, 1),
             "available_energy_kwh": round(avail_kwh, 1),
             "max_soc_power_kw": round(float(max(0.0, max_extra)), 1),
-            "feasible": bool(max_extra >= MIN_MEANINGFUL_RESPONSE_KW),
+            "feasible": bool(max_extra >= self._min_response_kw()),
         }
+
+    def _min_response_kw(self) -> float:
+        return float(self.cfg.price.dr_min_response_kw)
 
     def _simulate_from(
         self,
@@ -157,8 +159,13 @@ class DemandResponseAgent:
         current_temp: float,
         ambient_temp: np.ndarray,
         base_temp_profile: Optional[np.ndarray] = None,
-    ) -> np.ndarray:
-        """从 ``start_idx`` 向前仿真电池温度至日末，覆盖热惯性过冲。"""
+        return_final_temp: bool = False,
+    ):
+        """从 ``start_idx`` 向前仿真电池温度至日末，覆盖热惯性过冲。
+
+        保持返回 ``temp_profile`` 长度为 ``n`` 以兼容外部调用约定；
+        ``return_final_temp=True`` 时额外返回末步执行完成后的电池温度。
+        """
         dt = self.battery_cfg.time_step_hours
         cap = self.battery_cfg.rated_capacity_kwh
         eta_c = self.battery_cfg.charge_efficiency
@@ -181,6 +188,9 @@ class DemandResponseAgent:
             else:
                 soc -= p * dt / (eta_d * cap)
             soc = float(np.clip(soc, 0.0, 1.0))
+        final_temp = float(self.thermal_model.state.temperature_c)
+        if return_final_temp:
+            return temp_profile, final_temp
         return temp_profile
 
     def _apply_dr_power(
@@ -270,9 +280,10 @@ class DemandResponseAgent:
         )
         feasibility["thermal_safety"] = thermal_check
 
+        min_kw = self._min_response_kw()
         if not thermal_check["safe"]:
             safe_power = float(thermal_check["max_safe_power"])
-            if safe_power >= MIN_MEANINGFUL_RESPONSE_KW:
+            if safe_power >= min_kw:
                 original_target = dr_signal.target_reduction_kw
                 dr_signal.target_reduction_kw = safe_power
                 feasibility["thermal_safety"]["note"] = (
@@ -295,7 +306,7 @@ class DemandResponseAgent:
 
         if not energy_check["feasible"]:
             adjusted_target = float(energy_check["max_feasible_reduction"])
-            if adjusted_target < MIN_MEANINGFUL_RESPONSE_KW:
+            if adjusted_target < min_kw:
                 return self._reject(
                     f"用能底线校验失败：净负荷将跌破工艺最低负荷 {energy_check['min_process_load']:.0f}kW",
                     base_arr, thermal_check["estimated_max_temp"], feasibility,
@@ -319,16 +330,16 @@ class DemandResponseAgent:
             "rated_power_kw": pmax,
             "requested_kw": round(float(dr_signal.target_reduction_kw), 1),
             "feasible_kw": round(float(max(0.0, max_response_power)), 1),
-            "feasible": bool(max_response_power >= MIN_MEANINGFUL_RESPONSE_KW),
+            "feasible": bool(max_response_power >= min_kw),
         }
 
-        if max_response_power < MIN_MEANINGFUL_RESPONSE_KW:
+        if max_response_power < min_kw:
             dr_powers = base_arr[dr_indices]
             if is_valley:
                 raw_headroom = float(np.min(pmax + dr_powers))
             else:
                 raw_headroom = float(np.min(pmax - dr_powers))
-            if raw_headroom < MIN_MEANINGFUL_RESPONSE_KW:
+            if raw_headroom < min_kw:
                 msg = (
                     f"功率裕度不足：基础调度已占用额定功率，"
                     f"剩余可响应功率 {max(0.0, raw_headroom):.0f}kW 低于最小阈值"
@@ -340,13 +351,14 @@ class DemandResponseAgent:
         # 5. 生成调整后的功率曲线
         adjusted_power = self._apply_dr_power(base_arr, dr_indices, max_response_power, dr_signal.dr_type)
 
-        # 6. 用实际执行功率重新核验温度（修复“降额后仍报降额前温度”）
-        final_temp_profile = self._simulate_from(
+        # 6. 用实际执行功率重新核验温度（纳入末步结束温度，修复“降额后仍报降额前温度”）
+        final_temp_profile, end_temp = self._simulate_from(
             int(dr_indices[0]), adjusted_power, current_soc, current_battery_temp, amb_arr,
+            return_final_temp=True,
         )
         dr_temps = final_temp_profile[dr_indices]
         max_temp_dr = float(np.max(dr_temps)) if len(dr_temps) > 0 else float(current_battery_temp)
-        post_max_temp = float(np.max(final_temp_profile[int(dr_indices[0]):]))
+        post_max_temp = max(float(np.max(final_temp_profile[int(dr_indices[0]):])), end_temp)
         thermal_check["final_max_temp"] = round(post_max_temp, 1)
         thermal_check["window_max_temp"] = round(max_temp_dr, 1)
 
@@ -377,11 +389,13 @@ class DemandResponseAgent:
                 min_delivery_ratio=price_cfg.dr_min_delivery_ratio,
                 penalty_per_kwh=dr_signal.penalty_per_kwh,
             )
+            # 从 DR 起始时刻切片，使功率序列与 current_soc 严格对齐
+            start_idx = int(dr_indices[0])
             base_deg = self.degradation_model.compute_degradation_from_power(
-                base_arr, initial_soc=current_soc, time_step_hours=self.battery_cfg.time_step_hours
+                base_arr[start_idx:], initial_soc=current_soc, time_step_hours=self.battery_cfg.time_step_hours
             )
             adj_deg = self.degradation_model.compute_degradation_from_power(
-                adjusted_power, initial_soc=current_soc, time_step_hours=self.battery_cfg.time_step_hours
+                adjusted_power[start_idx:], initial_soc=current_soc, time_step_hours=self.battery_cfg.time_step_hours
             )
             deg_diff = float(adj_deg.degradation_cost_yuan - base_deg.degradation_cost_yuan)
             net_rev = cbl_settle.net_dr_settlement_yuan - deg_diff
@@ -441,14 +455,21 @@ class DemandResponseAgent:
         t_limit = float(self.battery_cfg.temp_normal_max)
 
         cand_power = self._apply_dr_power(base_arr, idx_arr, float(target_reduction), dr_type)
-        temp_profile = self._simulate_from(start_idx, cand_power, current_soc, current_temp, amb_arr)
+        temp_profile, end_temp = self._simulate_from(
+            start_idx, cand_power, current_soc, current_temp, amb_arr, return_final_temp=True,
+        )
 
         tail_temps = temp_profile[start_idx:]
         window_max_temp = float(np.max(temp_profile[idx_arr])) if len(idx_arr) > 0 else float(current_temp)
-        max_temp = float(np.max(tail_temps)) if len(tail_temps) > 0 else float(current_temp)
+        max_temp = (
+            max(float(np.max(tail_temps)), end_temp)
+            if len(tail_temps) > 0
+            else max(float(current_temp), end_temp)
+        )
         overshoot_note = ""
         if max_temp > window_max_temp + 0.5:
-            peak_rel = int(np.argmax(tail_temps))
+            tail_ext = np.append(tail_temps, end_temp)
+            peak_rel = int(np.argmax(tail_ext))
             peak_i = start_idx + peak_rel
             overshoot_note = (
                 f"DR窗口后热惯性过冲：全天最高{max_temp:.1f}℃（窗口内{window_max_temp:.1f}℃），"
@@ -458,17 +479,21 @@ class DemandResponseAgent:
         safe = max_temp < t_limit
         max_safe_power = float(self.battery_cfg.rated_power_kw)
         if not safe:
-            # 先确认 0 响应本身是否已超温；若未超温则二分求精确安全上限（10 次迭代 <0.3ms）
-            zero_prof = self._simulate_from(start_idx, base_arr, current_soc, current_temp, amb_arr)
-            if float(np.max(zero_prof[start_idx:])) >= t_limit:
+            # 先确认 0 响应本身是否已超温；若未超温则二分求精确安全上限（12 次迭代 <0.3ms）
+            zero_prof, zero_end = self._simulate_from(
+                start_idx, base_arr, current_soc, current_temp, amb_arr, return_final_temp=True,
+            )
+            if max(float(np.max(zero_prof[start_idx:])), zero_end) >= t_limit:
                 max_safe_power = 0.0
             else:
                 lo, hi = 0.0, float(target_reduction)
                 for _ in range(12):
                     mid = 0.5 * (lo + hi)
                     mp = self._apply_dr_power(base_arr, idx_arr, mid, dr_type)
-                    mt = self._simulate_from(start_idx, mp, current_soc, current_temp, amb_arr)
-                    if float(np.max(mt[start_idx:])) < t_limit:
+                    mt, mt_end = self._simulate_from(
+                        start_idx, mp, current_soc, current_temp, amb_arr, return_final_temp=True,
+                    )
+                    if max(float(np.max(mt[start_idx:])), mt_end) < t_limit:
                         lo = mid
                     else:
                         hi = mid
@@ -533,11 +558,13 @@ class DemandResponseAgent:
         response_energy = float(np.sum(eff_delta) * dt)
         subsidy_revenue = response_energy * float(dr_signal.subsidy_per_kwh)
 
+        # 从 DR 起始时刻切片，使功率序列与 current_soc 严格对齐
+        start_idx = int(idx_arr[0]) if len(idx_arr) > 0 else 0
         base_deg = self.degradation_model.compute_degradation_from_power(
-            base_arr, initial_soc=current_soc, time_step_hours=dt
+            base_arr[start_idx:], initial_soc=current_soc, time_step_hours=dt
         )
         adj_deg = self.degradation_model.compute_degradation_from_power(
-            adj_arr, initial_soc=current_soc, time_step_hours=dt
+            adj_arr[start_idx:], initial_soc=current_soc, time_step_hours=dt
         )
         degradation_cost = float(adj_deg.degradation_cost_yuan - base_deg.degradation_cost_yuan)
 

@@ -88,9 +88,8 @@ class PriceConfig:
 
     # 需求响应补贴
     dr_subsidy_per_kwh: float = 0.8       # 削峰补贴 元/kWh
-    # 最小有效响应功率。DR Agent 内以 MIN_MEANINGFUL_RESPONSE_KW=50 常量引用
-    # （见 demand_response_agent.py）；此字段为配置化预留，后续可让 DR Agent 读取此值。
-    dr_min_response_kw: float = 100.0     # 最小响应功率
+    # 最小有效响应功率（DR Agent 直接读取此配置，低于此值视为无商业价值）
+    dr_min_response_kw: float = 50.0      # 最小响应功率
     # CBL 基线结算参数（仅 DRSignal.settlement_mode="cbl" 时生效，默认保留 delta_power 兼容）
     cbl_top_k: int = 5
     cbl_window_days: int = 10
@@ -283,6 +282,9 @@ def heat_pwl_breakpoints(cfg: BatteryConfig, num_segments: int = 6):
     # 量纲换算：产热 Q(W) = I²R = (P_kW·1000/U)² · R  =>  k_kw = R·(1+reaction_heat)·1e6/U²
     # （原先这里还有一行不带 1e6 的中间量 k，从未被读过——它算的是"P 以 W 为单位"的
     #  系数，而本函数的入参 p_points 是 kW，用错就会把产热少算 100 万倍。删掉以免误用。）
+    # 注：BatteryThermalModel 放电系数为 1 + reaction_heat_coeff (1.05)，充电吸热为
+    # 1 - 0.5 * reaction_heat_coeff (0.975)。MILP 在不额外引入二进制互斥变量的前提下
+    # 统一采用放电侧上界弦线近似，充电侧存在约 7.7%（1.05/0.975 - 1）的安全保守裕度。
     k_kw = cfg.internal_resistance_ohm * (1 + cfg.reaction_heat_coeff) * 1e6 / cfg.nominal_voltage_v ** 2
     p_points = np.linspace(0.0, cfg.rated_power_kw, num_segments + 1)
     q_points = k_kw * p_points ** 2

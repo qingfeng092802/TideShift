@@ -208,14 +208,26 @@ class AppState:
         return _SHARED_BASE_FP or _data_fingerprint(self._base_df)
 
     def available_dates(self):
-        d = self.df["timestamp"].dt.date.unique()
-        return sorted(str(x) for x in d)
+        counts = self.df["timestamp"].dt.date.value_counts()
+        expected = CONFIG.battery.num_steps
+        full = [str(d) for d, c in counts.items() if int(c) == expected]
+        return sorted(full) if full else sorted(str(d) for d in counts.index)
+
+    def incomplete_dates(self):
+        counts = self.df["timestamp"].dt.date.value_counts()
+        expected = CONFIG.battery.num_steps
+        return sorted(f"{d}({int(c)}点)" for d, c in counts.items() if int(c) != expected)
 
     def default_date(self) -> str:
         dates = self.available_dates()
         if not dates:
             return ""
-        return dates[-1] if len(dates) <= 7 else dates[(len(dates) - 1) // 2]
+        mid = len(dates) - 1 if len(dates) <= 7 else (len(dates) - 1) // 2
+        if pd.to_datetime(dates[mid]).weekday() < 5:
+            return dates[mid]
+        # 优先取距中点最近的工作日，避免工商业办公楼默认落在周日
+        wd_idx = [i for i, dt in enumerate(dates) if pd.to_datetime(dt).weekday() < 5]
+        return dates[min(wd_idx, key=lambda i: abs(i - mid))] if wd_idx else dates[mid]
 
     # ---------- 供应商配置（按会话路径隔离） ----------
     def _model_config_path(self):
@@ -1713,8 +1725,12 @@ async def upload(request: Request, file: UploadFile = File(...)):
             _sess().clear_solve_state()
             _sess().selected_date = _sess().default_date()
         dates = _sess().available_dates()
-        return {"ok": True, "msg": f"已加载 {len(udf)} 条数据 · {btype} · {len(dates)}天 · 请点击运行调度",
+        skipped = _sess().incomplete_dates()
+        skip_note = f"（已跳过非完整日: {', '.join(skipped)}）" if skipped else ""
+        msg = f"已加载 {len(udf)} 条数据 · {btype} · {len(dates)}个完整日{skip_note} · 请点击运行调度"
+        return {"ok": True, "msg": msg,
                 "rows": int(len(udf)), "days": len(dates), "dates": dates,
+                "incomplete_dates": skipped,
                 "default_date": _sess().selected_date}
     except HTTPException:
         raise

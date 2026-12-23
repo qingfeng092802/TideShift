@@ -31,7 +31,9 @@ class ForecastResult:
     mape: float                        # 平均绝对百分比误差（物理修正后）
     rmse: float                        # 均方根误差
     physical_correction_applied: bool  # 是否应用了物理修正
-    correction_magnitude_kw: float     # 物理修正幅度 kW（96 点绝对值之和）
+    correction_magnitude_kw: float     # 物理修正幅度（96 点绝对值之和，保留兼容）
+    correction_mean_kw: float = 0.0    # 平均绝对修正功率 kW
+    correction_max_kw: float = 0.0     # 最大绝对修正功率 kW
     mape_without_correction: float = 0.0  # 物理修正前的MAPE（用于计算修正提升）
     baseline_mape: float = 0.0         # 朴素基线MAPE（用于判断模型是否真的有用）
     fallback_reason: str = ""
@@ -81,10 +83,21 @@ class NaiveBaselineForecaster:
         h = hist[hist_dates.isin(recent_days)]
 
         if self.split_weekend:
-            target_weekend = forecast_dt.weekday() >= 5
-            hw = h[(h["timestamp"].dt.weekday >= 5) == target_weekend]
-            if len(hw) > 0:
-                h = hw
+            target_wd = forecast_dt.weekday()
+            target_weekend = target_wd >= 5
+            if target_weekend:
+                # 真实商业建筑周六(半班)与周日(休业)差异极大：周末优先精确匹配同星期几
+                same_wd = h[h["timestamp"].dt.weekday == target_wd]
+                if len(same_wd) > 0:
+                    h = same_wd
+                else:
+                    hw = h[(h["timestamp"].dt.weekday >= 5) == target_weekend]
+                    if len(hw) > 0:
+                        h = hw
+            else:
+                hw = h[(h["timestamp"].dt.weekday >= 5) == target_weekend]
+                if len(hw) > 0:
+                    h = hw
 
         tod = h["timestamp"].dt.hour * 4 + h["timestamp"].dt.minute // 15
         mean_by_tod = h["load_kw"].groupby(tod).mean()
@@ -118,6 +131,8 @@ class LoadForecastAgent:
         self._temp_correction_fitted = False
         self._max_temp_correction = 80.0
         self._baseline_mape = 0.0
+        self._test_mape = 0.0
+        self._train_weekend_rows = 0
         self._insufficient_data = False
         self.exclude_temp_features = False
 
@@ -151,21 +166,22 @@ class LoadForecastAgent:
         df["temp_change"] = df["ambient_temp_c"] - df["ambient_temp_c"].shift(4)
         return df
 
-    def _physical_correction(
+    def _compute_temp_correction(
         self, forecast_load: np.ndarray, ambient_temp: np.ndarray, mode: str = "data_driven"
-    ) -> Tuple[np.ndarray, float]:
-        """温度修正项（data_driven 模式未拟合时显式不修正）。"""
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """计算温度修正后的负荷与逐点修正量数组（data_driven 模式未拟合时显式不修正）。"""
         base_temp = 26.0
         correction = np.zeros_like(forecast_load, dtype=float)
 
         if mode == "data_driven":
             if not (self._temp_correction_fitted and self._temp_slope is not None):
-                return forecast_load, 0.0
+                return forecast_load, correction
             intercept = self._temp_intercept or 0.0
             hot = ambient_temp > base_temp
             cold = ambient_temp < 18.0
             correction[hot] = self._temp_slope * (ambient_temp[hot] - base_temp) + intercept
-            correction[cold] = -self._temp_slope * (18.0 - ambient_temp[cold]) * 0.5
+            # 低温采暖使负荷上升，使用 abs(slope) 避免夏季正斜率取负后反压负荷
+            correction[cold] = abs(self._temp_slope) * (18.0 - ambient_temp[cold]) * 0.5
             correction = np.clip(correction, -self._max_temp_correction, self._max_temp_correction)
         else:
             temp_coeff = (
@@ -178,6 +194,13 @@ class LoadForecastAgent:
             correction[cold] = forecast_load[cold] * 0.02 * (18.0 - ambient_temp[cold])
 
         corrected_load = np.maximum(forecast_load + correction, self.cfg.load.min_process_load_kw)
+        return corrected_load, correction
+
+    def _physical_correction(
+        self, forecast_load: np.ndarray, ambient_temp: np.ndarray, mode: str = "data_driven"
+    ) -> Tuple[np.ndarray, float]:
+        """温度修正项（返回修正后负荷与 96 点绝对值之和）。"""
+        corrected_load, correction = self._compute_temp_correction(forecast_load, ambient_temp, mode=mode)
         return corrected_load, float(np.sum(np.abs(correction)))
 
     def _evaluate_naive_baseline(self, historical_data: pd.DataFrame, test_df: pd.DataFrame) -> float:
@@ -274,6 +297,8 @@ class LoadForecastAgent:
             self._baseline_mape = 0.0
             return None, None
         self._insufficient_data = False
+        self._train_weekend_rows = int((train_df["is_weekend"] == 1).sum()) if "is_weekend" in train_df.columns else 0
+        self._test_mape = 0.0
 
         _xgb_kwargs = {
             "n_estimators": 200,
@@ -296,6 +321,7 @@ class LoadForecastAgent:
             y_test = test_df["load_kw"].to_numpy(dtype=float)
             y_pred = self.model.get_booster().inplace_predict(X_test)
             mape, rmse = _safe_mape_rmse(y_test, y_pred)
+            self._test_mape = float(mape)
             log.info(f"[负荷预测Agent] 测试集 MAPE: {mape:.2f}%, RMSE: {rmse:.1f} kW")
 
             self._baseline_mape = self._evaluate_naive_baseline(historical_data, test_df)
@@ -372,6 +398,30 @@ class LoadForecastAgent:
                     f"滞后特征占 7 天 + 测试集 3 天 + 训练下限 1 天；"
                     f"当前训练样本不足 {MIN_TRAIN_ROWS} 条），已降级为朴素基线预测"
                 ),
+            )
+
+        # 真实数据门禁：1) 预测周末但训练集无周末样本；2) 验证集上 XGBoost 明显输给朴素基线
+        gate_reason = ""
+        if forecast_dt.weekday() >= 5 and self._train_weekend_rows == 0:
+            gate_reason = "训练集不含周末样本，避免用工作日模式外推周末"
+        elif self._baseline_mape > 0 and self._test_mape > self._baseline_mape + 0.3:
+            gate_reason = (
+                f"验证集 XGBoost ({self._test_mape:.2f}%) 未跑赢朴素基线 ({self._baseline_mape:.2f}%)"
+            )
+        if gate_reason:
+            _fc = NaiveBaselineForecaster().predict(hist, forecast_date)
+            _mape, _rmse = _safe_mape_rmse(actual_load, _fc) if actual_load is not None else (0.0, 0.0)
+            log.warning("[负荷预测Agent] 门禁降级为朴素基线：%s (%s)", forecast_date, gate_reason)
+            return ForecastResult(
+                forecast_load_kw=_fc,
+                actual_load_kw=actual_load,
+                mape=round(_mape, 2),
+                rmse=round(_rmse, 1),
+                physical_correction_applied=False,
+                correction_magnitude_kw=0.0,
+                mape_without_correction=round(_mape, 2),
+                baseline_mape=round(_mape, 2),
+                fallback_reason=f"{gate_reason}，已自动回退朴素基线（区分工作日/周六/周日）",
             )
 
         # 防泄漏断言：历史数据最大时间戳必须严格早于预测日零点
@@ -460,11 +510,15 @@ class LoadForecastAgent:
         if actual_load is not None:
             mape_without_correction, _ = _safe_mape_rmse(actual_load, forecast_load)
 
-        correction_magnitude = 0.0
+        correction_magnitude = correction_mean = correction_max = 0.0
         if apply_physical_correction:
-            forecast_load, correction_magnitude = self._physical_correction(
+            forecast_load, corr_arr = self._compute_temp_correction(
                 forecast_load, ambient_temp, mode="data_driven"
             )
+            abs_corr = np.abs(corr_arr)
+            correction_magnitude = float(np.sum(abs_corr))
+            correction_mean = float(np.mean(abs_corr)) if len(abs_corr) else 0.0
+            correction_max = float(np.max(abs_corr)) if len(abs_corr) else 0.0
 
         mape = rmse = baseline_mape = 0.0
         if actual_load is not None:
@@ -478,6 +532,8 @@ class LoadForecastAgent:
             rmse=round(rmse, 1),
             physical_correction_applied=apply_physical_correction,
             correction_magnitude_kw=round(correction_magnitude, 1),
+            correction_mean_kw=round(correction_mean, 1),
+            correction_max_kw=round(correction_max, 1),
             mape_without_correction=round(mape_without_correction, 2),
             baseline_mape=round(baseline_mape, 2),
         )
@@ -504,11 +560,15 @@ class LoadForecastAgent:
                     forecast_load[i] = float(grp.at[i, "load_kw"])
                     ambient_temp[i] = float(grp.at[i, "ambient_temp_c"])
 
-        correction_magnitude = 0.0
+        correction_magnitude = correction_mean = correction_max = 0.0
         if apply_physical_correction:
-            forecast_load, correction_magnitude = self._physical_correction(
+            forecast_load, corr_arr = self._compute_temp_correction(
                 forecast_load, ambient_temp, mode="physical"
             )
+            abs_corr = np.abs(corr_arr)
+            correction_magnitude = float(np.sum(abs_corr))
+            correction_mean = float(np.mean(abs_corr)) if len(abs_corr) else 0.0
+            correction_max = float(np.max(abs_corr)) if len(abs_corr) else 0.0
 
         forecast_day_data = historical_data[
             historical_data["timestamp"].dt.date == forecast_dt.date()
@@ -526,4 +586,6 @@ class LoadForecastAgent:
             rmse=round(rmse, 1),
             physical_correction_applied=apply_physical_correction,
             correction_magnitude_kw=round(correction_magnitude, 1),
+            correction_mean_kw=round(correction_mean, 1),
+            correction_max_kw=round(correction_max, 1),
         )

@@ -23,7 +23,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -134,8 +134,9 @@ class _ProblemInputs:
     dr_subsidy: float
     dr_type: str  # "peak_shaving" | "valley_filling" | ""
     has_dr: bool
-    mutex_steps: List[int]
-    segments: List[Tuple[float, float, float]]
+    dr_baseline_kw: Optional[np.ndarray] = None  # 提供时按增量 max(0, P_net - base) 计 DR 补贴
+    mutex_steps: List[int] = field(default_factory=list)
+    segments: List[Tuple[float, float, float]] = field(default_factory=list)
     optimize_demand: bool = False
     month_to_date_peak_kw: float = 0.0
     demand_mode: str = "none"
@@ -241,6 +242,7 @@ class StorageOptimizationAgent:
         deviation_deadband_ratio: Optional[float] = None,
         carbon_intensity_profile: Optional[np.ndarray] = None,
         carbon_price_yuan_per_kg: Optional[float] = None,
+        dr_baseline_kw: Optional[np.ndarray] = None,
     ) -> ScheduleResult:
         """执行储能日优化调度，返回 ScheduleResult。"""
         inp = self._prepare_inputs(
@@ -269,6 +271,7 @@ class StorageOptimizationAgent:
             deviation_deadband_ratio=deviation_deadband_ratio,
             carbon_intensity_profile=carbon_intensity_profile,
             carbon_price_yuan_per_kg=carbon_price_yuan_per_kg,
+            dr_baseline_kw=dr_baseline_kw,
             time_limit_s=time_limit_s,
             mip_gap=mip_gap,
         )
@@ -340,6 +343,7 @@ class StorageOptimizationAgent:
         deviation_deadband_ratio: Optional[float],
         carbon_intensity_profile: Optional[np.ndarray],
         carbon_price_yuan_per_kg: Optional[float],
+        dr_baseline_kw: Optional[np.ndarray] = None,
         time_limit_s: int,
         mip_gap: float,
     ) -> _ProblemInputs:
@@ -474,6 +478,12 @@ class StorageOptimizationAgent:
                     pmax,
                 )
                 dr_req_kw = pmax * 0.999
+
+        dr_base_arr: Optional[np.ndarray] = None
+        if dr_baseline_kw is not None:
+            dr_base_arr = np.asarray(dr_baseline_kw, dtype=float)
+            if dr_base_arr.shape != (n,) or not np.all(np.isfinite(dr_base_arr)):
+                raise ValueError(f"dr_baseline_kw 须为长度为 {n} 的有限数值序列")
 
         # 按需互斥二进制：仅 DR 窗口、负电价或关闭衰减成本时需要
         if not include_degradation_cost:
@@ -624,6 +634,7 @@ class StorageOptimizationAgent:
             dr_subsidy=dr_subsidy,
             dr_type=dr_type,
             has_dr=has_dr,
+            dr_baseline_kw=dr_base_arr,
             mutex_steps=mutex_steps,
             segments=segments,
             optimize_demand=opt_demand,
@@ -789,6 +800,17 @@ class StorageOptimizationAgent:
             idx_dev_exc = list(range(off, off + n))
             off += n
 
+        # 增量 DR 补贴模式变量（仅 has_dr 且提供 dr_baseline_kw 时分配）
+        use_dr_inc = inp.has_dr and inp.dr_baseline_kw is not None
+        idx_dr_inc: Dict[int, int] = {}
+        idx_dr_w: Dict[int, int] = {}
+        if use_dr_inc:
+            for t in range(inp.dr_start, inp.dr_end):
+                idx_dr_inc[t] = off
+                off += 1
+                idx_dr_w[t] = off
+                off += 1
+
         nvar = off
         col_lb = np.zeros(nvar, dtype=float)
         col_ub = np.full(nvar, inf, dtype=float)
@@ -823,13 +845,23 @@ class StorageOptimizationAgent:
             col_cost[idx_pd] = inp.price * dt
 
         if inp.has_dr:
+            # 无基线默认保持总功率补贴口径；传入 dr_baseline_kw 时按增量 max(0, delta) 计补贴
             for t in range(inp.dr_start, inp.dr_end):
                 if inp.dr_type == "valley_filling":
-                    col_cost[idx_pc[t]] += inp.dr_subsidy * dt
                     col_lb[idx_pc[t]] = inp.dr_req_kw
+                    if not use_dr_inc:
+                        col_cost[idx_pc[t]] += inp.dr_subsidy * dt
                 else:
-                    col_cost[idx_pd[t]] += inp.dr_subsidy * dt
                     col_lb[idx_pd[t]] = inp.dr_req_kw
+                    if not use_dr_inc:
+                        col_cost[idx_pd[t]] += inp.dr_subsidy * dt
+                if use_dr_inc and inp.dr_baseline_kw is not None:
+                    base_t = float(inp.dr_baseline_kw[t])
+                    ub_inc = pmax + max(base_t if inp.dr_type == "valley_filling" else -base_t, 0.0)
+                    col_ub[idx_dr_inc[t]] = ub_inc
+                    col_cost[idx_dr_inc[t]] = inp.dr_subsidy * dt
+                    col_ub[idx_dr_w[t]] = 1.0
+                    integrality[idx_dr_w[t]] = highspy.HighsVarType.kInteger
 
         if include_degradation_cost and not soc_weighted_degradation:
             avg_coeff = float(np.mean(list(cfg.degradation_coeff.values())))
@@ -1013,7 +1045,7 @@ class StorageOptimizationAgent:
                 if use_dem_epigraph and idx_d_new is not None and inp.load_arr is not None:
                     add_row(float(inp.load_arr[t]), inf, [idx_d_new, idx_pc[t], idx_pd[t]], [1.0, -1.0, 1.0])
 
-            # Phase 3.3：辅助服务功率包络与 SOC 余量硬耦合
+            # Phase 3.3：辅助服务功率包络与 SOC 余量硬耦合（步首与步末均不得越界）
             if inp.use_ancillary:
                 c_up = inp.reserve_duration_h / (eta_d * cap)
                 c_dn = inp.reserve_duration_h * eta_c / cap
@@ -1022,6 +1054,22 @@ class StorageOptimizationAgent:
                 add_row(-inf, pmax, [idx_pc[t], idx_pd[t], idx_r_dn[t], idx_r_reg[t]], [1.0, -1.0, 1.0, 1.0])
                 add_row(cfg.soc_min, inf, [idx_soc[t], idx_r_up[t], idx_r_reg[t]], [1.0, -c_up, -c_up * alpha])
                 add_row(-inf, cfg.soc_max, [idx_soc[t], idx_r_dn[t], idx_r_reg[t]], [1.0, c_dn, c_dn * alpha])
+                add_row(cfg.soc_min, inf, [idx_soc[t + 1], idx_r_up[t], idx_r_reg[t]], [1.0, -c_up, -c_up * alpha])
+                add_row(-inf, cfg.soc_max, [idx_soc[t + 1], idx_r_dn[t], idx_r_reg[t]], [1.0, c_dn, c_dn * alpha])
+            # 增量 DR 补贴精确线性化：dr_inc = max(0, delta)
+            if use_dr_inc and t in idx_dr_inc and inp.dr_baseline_kw is not None:
+                base_t = float(inp.dr_baseline_kw[t])
+                big_m = pmax + abs(base_t)
+                di_c = idx_dr_inc[t]
+                dw_c = idx_dr_w[t]
+                if inp.dr_type == "valley_filling":
+                    ub_inc = pmax + max(base_t, 0.0)
+                    add_row(-inf, 0.0, [di_c, dw_c], [1.0, -ub_inc])
+                    add_row(-inf, big_m + base_t, [di_c, idx_pc[t], idx_pd[t], dw_c], [1.0, -1.0, 1.0, big_m])
+                else:
+                    ub_inc = pmax + max(-base_t, 0.0)
+                    add_row(-inf, 0.0, [di_c, dw_c], [1.0, -ub_inc])
+                    add_row(-inf, big_m - base_t, [di_c, idx_pd[t], idx_pc[t], dw_c], [1.0, -1.0, 1.0, big_m])
             # Phase 3.3：现货日前/实时偏差考核死区 epigraph
             if inp.use_deviation and inp.da_commitment_kw is not None:
                 da_t = float(inp.da_commitment_kw[t])
@@ -1215,7 +1263,26 @@ class StorageOptimizationAgent:
             arb_expr = pulp.lpSum([(P_discharge[t] - P_charge[t]) * float(inp.price[t]) * dt for t in range(n)])
         dr_expr: object = 0
         if inp.has_dr:
-            if inp.dr_type == "valley_filling":
+            # 无基线默认保持总功率补贴口径；传入 dr_baseline_kw 时按增量 max(0, delta) 计补贴
+            if inp.dr_baseline_kw is not None:
+                dr_terms = []
+                for t in range(inp.dr_start, inp.dr_end):
+                    base_t = float(inp.dr_baseline_kw[t])
+                    big_m = pmax + abs(base_t)
+                    is_val = inp.dr_type == "valley_filling"
+                    ub_inc = pmax + max(base_t if is_val else -base_t, 0.0)
+                    di = pulp.LpVariable(f"dr_inc_{t}", lowBound=0, upBound=ub_inc)
+                    dw = pulp.LpVariable(f"dr_w_{t}", cat="Binary")
+                    prob += di <= ub_inc * dw
+                    if is_val:
+                        prob += P_charge[t] >= inp.dr_req_kw
+                        prob += di <= P_charge[t] - P_discharge[t] + base_t + big_m * (1 - dw)
+                    else:
+                        prob += P_discharge[t] >= inp.dr_req_kw
+                        prob += di <= P_discharge[t] - P_charge[t] - base_t + big_m * (1 - dw)
+                    dr_terms.append(di * inp.dr_subsidy * dt)
+                dr_expr = pulp.lpSum(dr_terms)
+            elif inp.dr_type == "valley_filling":
                 dr_expr = pulp.lpSum([P_charge[t] * inp.dr_subsidy * dt for t in range(inp.dr_start, inp.dr_end)])
                 for t in range(inp.dr_start, inp.dr_end):
                     prob += P_charge[t] >= inp.dr_req_kw
@@ -1400,6 +1467,8 @@ class StorageOptimizationAgent:
                 prob += P_charge[t] - P_discharge[t] + R_dn[t] + R_reg[t] <= pmax
                 prob += SOC[t] - c_up * (R_up[t] + alpha * R_reg[t]) >= cfg.soc_min
                 prob += SOC[t] + c_dn * (R_dn[t] + alpha * R_reg[t]) <= cfg.soc_max
+                prob += SOC[t + 1] - c_up * (R_up[t] + alpha * R_reg[t]) >= cfg.soc_min
+                prob += SOC[t + 1] + c_dn * (R_dn[t] + alpha * R_reg[t]) <= cfg.soc_max
             if inp.use_deviation and inp.da_commitment_kw is not None:
                 da_t = float(inp.da_commitment_kw[t])
                 db_t = inp.deviation_deadband_ratio * abs(da_t)
@@ -1490,12 +1559,19 @@ class StorageOptimizationAgent:
 
         dr_rev = 0.0
         if inp.has_dr:
-            seg = (
-                charge_power[inp.dr_start:inp.dr_end]
-                if inp.dr_type == "valley_filling"
-                else discharge_power[inp.dr_start:inp.dr_end]
-            )
-            dr_rev = float(np.sum(seg) * dt * inp.dr_subsidy)
+            if inp.dr_baseline_kw is not None:
+                base_seg = inp.dr_baseline_kw[inp.dr_start:inp.dr_end]
+                net_seg = net_power[inp.dr_start:inp.dr_end]
+                raw_delta = (base_seg - net_seg) if inp.dr_type == "valley_filling" else (net_seg - base_seg)
+                eff_seg = np.maximum(0.0, raw_delta)
+            else:
+                # 默认无基线口径：按 DR 窗内总同向功率计补贴
+                eff_seg = (
+                    charge_power[inp.dr_start:inp.dr_end]
+                    if inp.dr_type == "valley_filling"
+                    else discharge_power[inp.dr_start:inp.dr_end]
+                )
+            dr_rev = float(np.sum(eff_seg) * dt * inp.dr_subsidy)
 
         pv_used_kwh = 0.0
         pv_curtailed_kwh = 0.0

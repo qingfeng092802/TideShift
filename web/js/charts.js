@@ -290,7 +290,7 @@ function chartSched24(el, d, highlightRange = null) {
 
   const opt = {
     ...chartOption(),
-    grid: { left: 60, right: 44, top: 30, bottom: 28 },
+    grid: { left: 12, right: 16, top: 30, bottom: 16, containLabel: true },
     xAxis: axis({
       type: "category",
       data: hours,
@@ -396,7 +396,7 @@ function chartWaterfall(el, wf, withText = false) {
   });
   return mountChart(el, {
     ...chartOption(),
-    grid: { left: 52, right: 16, top: withText ? 30 : 20, bottom: 26 },
+    grid: { left: 12, right: 12, top: withText ? 30 : 20, bottom: 12, containLabel: true },
     xAxis: axis({ type: "category", data: [...wf.x] }),
     yAxis: axis({ type: "value", name: withText ? "元" : "", nameTextStyle: { color: p.label3, fontSize: 10.5 } }),
     tooltip: glassTooltip({
@@ -481,7 +481,7 @@ function chartPowerSoc(el, d, prevNetPower = null) {
 
   return mountChart(el, {
     ...chartOption(),
-    grid: { left: 60, right: baseline ? 22 : 44, top: 20, bottom: 28 },
+    grid: { left: 12, right: 16, top: 20, bottom: 16, containLabel: true },
     xAxis: axis({ type: "category", data: hours, axisLabel: { ...AX_TEXT(), interval } }),
     yAxis: baseline ? axis({
       type: "value", min: -yLim, max: yLim, interval: yLim / 2,
@@ -518,6 +518,17 @@ function chartPowerSoc(el, d, prevNetPower = null) {
   });
 }
 
+/* 联动双图共享同一左边界（防裁切且 dx=0 像素级垂直对齐） */
+function thermalGridLeft(d) {
+  const s = (d && d.eng && d.eng.series) || {};
+  const dis = s.discharge_power || [];
+  const chg = s.charge_power || [];
+  const net = dis.map((v, i) => Math.abs(v - (chg[i] || 0)));
+  const yLim = _niceSymLimit(Math.max(500, ...net));
+  const labels = [fmtPowerTick(-yLim, yLim), fmtPowerTick(-yLim / 2, yLim), "100°C"];
+  return Math.max(68, ...labels.map((t) => t.length * 8 + 20));
+}
+
 /* ========== 图5：热管理电芯温度 vs 环境温度（ΔT 淡红温升阴影带 + 45°C 红线） ========== */
 function chartTemp(el, d, scope) {
   const p = chartPalette();
@@ -532,9 +543,10 @@ function chartTemp(el, d, scope) {
   const yMin = Math.min(20, Math.floor((Math.min(...ambRaw, 22) - 2) / 5) * 5);
   const interval = _hourTickInterval(fHours.length);
 
+  const leftPad = thermalGridLeft(d);
   return mountChart(el, {
     ...chartOption(),
-    grid: { left: 64, right: 48, top: 20, bottom: 26, containLabel: false },
+    grid: { left: leftPad, right: 48, top: 20, bottom: 26, containLabel: false },
     xAxis: axis({ type: "category", data: fHours, boundaryGap: true, axisLabel: { ...AX_TEXT(), interval } }),
     yAxis: axis({
       type: "value", min: yMin, max: yMax, splitNumber: 3,
@@ -626,7 +638,8 @@ function chartTemp(el, d, scope) {
 function chartLoad(el, d, withPhysZone = false, seriesKey = "eng") {
   const p = chartPalette();
   const s = d[seriesKey] ? d[seriesKey].series : d.series;
-  const interval = Math.max(0, Math.floor(s.hours.length / 7) - 1);
+  const fHours = fmtHours(s.hours);
+  const interval = _hourTickInterval(fHours.length);
   const series = [
     {
       name: "预测负荷", type: "line", data: s.load_forecast, smooth: 0.38, symbol: "none",
@@ -653,9 +666,9 @@ function chartLoad(el, d, withPhysZone = false, seriesKey = "eng") {
   }
   return mountChart(el, {
     ...chartOption(),
-    grid: { left: 52, right: 24, top: 32, bottom: 28 },
+    grid: { left: 12, right: 14, top: 32, bottom: 12, containLabel: true },
     legend: { top: 0, textStyle: { color: p.text, fontSize: 11 } },
-    xAxis: axis({ type: "category", data: s.hours, axisLabel: { ...AX_TEXT(), interval } }),
+    xAxis: axis({ type: "category", data: fHours, axisLabel: { ...AX_TEXT(), interval } }),
     yAxis: axis({ type: "value", name: "kW", nameTextStyle: { color: p.label3, fontSize: 10.5 } }),
     series,
   });
@@ -675,9 +688,10 @@ function chartPowerDual(el, d, scope) {
   const yLim = _niceSymLimit(maxAbs);
   const interval = _hourTickInterval(fHours.length);
 
+  const leftPad = thermalGridLeft(d);
   return mountChart(el, {
     ...chartOption(),
-    grid: { left: 64, right: 48, top: 18, bottom: 26, containLabel: false },
+    grid: { left: leftPad, right: 48, top: 18, bottom: 26, containLabel: false },
     xAxis: axis({ type: "category", data: fHours, boundaryGap: true, axisLabel: { ...AX_TEXT(), interval } }),
     yAxis: [
       axis({
@@ -735,7 +749,7 @@ function chartHBar(el, names, values, opts = {}) {
   const colors = opts.colors || names.map((_, i) => ({ color: p.discharge, opacity: 0.92 - i * 0.12 }));
   return mountChart(el, {
     ...chartOption(),
-    grid: { left: 96, right: 44, top: opts.title ? 32 : 12, bottom: 22 },
+    grid: { left: 12, right: 40, top: opts.title ? 32 : 12, bottom: 12, containLabel: true },
     xAxis: axis({ type: "value", show: opts.showX !== false, max: opts.max, splitLine: { show: false }, axisLabel: { show: !!opts.showX, ...AX_TEXT() } }),
     yAxis: axis({ type: "category", data: names, inverse: true, axisLabel: { ...AX_TEXT(), fontSize: 11 } }),
     series: [{
@@ -759,7 +773,7 @@ function chartHist(el, hist) {
   const p = chartPalette();
   return mountChart(el, {
     ...chartOption(),
-    grid: { left: 44, right: 14, top: 28, bottom: 28 },
+    grid: { left: 12, right: 12, top: 28, bottom: 12, containLabel: true },
     xAxis: axis({ type: "category", data: hist.map((h) => h.mid), axisLabel: { ...AX_TEXT(), interval: 3 } }),
     yAxis: axis({ type: "value", name: "频次", nameTextStyle: { color: p.label3, fontSize: 10.5 } }),
     series: [{ type: "bar", data: hist.map((h) => h.count), barWidth: "82%", itemStyle: { color: p.charge, opacity: 0.85, borderRadius: [4, 4, 0, 0] } }],
@@ -778,10 +792,10 @@ function chartProfile(el, prof) {
   const interval = Math.max(0, Math.floor(prof.hours.length / 6) - 1);
   return mountChart(el, {
     ...chartOption(),
-    grid: { left: 52, right: 24, top: 32, bottom: 28 },
+    grid: { left: 12, right: 14, top: 44, bottom: 12, containLabel: true },
     legend: { top: 0, textStyle: { color: p.text, fontSize: 11 } },
     xAxis: axis({ type: "category", data: prof.hours, axisLabel: { ...AX_TEXT(), interval } }),
-    yAxis: axis({ type: "value", name: "kW", nameTextStyle: { color: p.label3, fontSize: 10.5 } }),
+    yAxis: axis({ type: "value", name: "kW", nameGap: 10, nameTextStyle: { color: p.label3, fontSize: 10.5 } }),
     series: [
       { name: "工作日", type: "line", data: prof.weekday, smooth: 0.4, symbol: "none", lineStyle: { color: p.discharge, width: 2 }, itemStyle: { color: p.discharge } },
       { name: "周末", type: "line", data: prof.weekend, smooth: 0.4, symbol: "none", lineStyle: { color: p.charge, width: 2 }, itemStyle: { color: p.charge } },
@@ -825,16 +839,33 @@ function chartGantt(el, details) {
       },
       splitLine: { show: false },
     }),
-    series: items.map((it, i) => ({
-      type: "bar", barWidth: 22, barMaxWidth: 26,
-      data: [[it.start, i]],
-      itemStyle: { color: it.accepted ? p.discharge : p.temp, opacity: 0.88, borderRadius: 7 },
-      tooltip: {
-        formatter: () => ttHeader(it.name, it.accepted ? "接受" : "拒绝")
-          + ttRow("目标功率", `${it.target} kW`, p.label3)
-          + ttRow("实际功率", `${it.actual} kW`, it.accepted ? p.discharge : p.temp)
-          + ttRow("完成率", `${it.rate.toFixed(0)}%`, p.accent),
+    series: [{
+      type: "custom",
+      renderItem: (params, api) => {
+        const yIdx = api.value(0);
+        const startVal = api.value(1);
+        const endVal = api.value(2);
+        const startCoord = api.coord([startVal, yIdx]);
+        const endCoord = api.coord([endVal, yIdx]);
+        const h = 22;
+        const w = Math.max(4, endCoord[0] - startCoord[0]);
+        const it = items[params.dataIndex];
+        return {
+          type: "rect",
+          shape: { x: startCoord[0], y: startCoord[1] - h / 2, width: w, height: h, r: 7 },
+          style: { fill: it.accepted ? p.discharge : p.temp, opacity: 0.9 },
+        };
       },
-    })),
+      data: items.map((it, i) => [i, it.start, it.end]),
+      tooltip: {
+        formatter: (pr) => {
+          const it = items[pr.dataIndex];
+          return ttHeader(it.name, it.accepted ? "接受" : "拒绝")
+            + ttRow("目标功率", `${it.target} kW`, p.label3)
+            + ttRow("实际功率", `${it.actual} kW`, it.accepted ? p.discharge : p.temp)
+            + ttRow("完成率", `${it.rate.toFixed(0)}%`, p.accent);
+        },
+      },
+    }],
   });
 }

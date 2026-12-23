@@ -67,23 +67,53 @@ def _synthesize_ambient_temp(timestamp: pd.Series) -> pd.Series:
             + 3 * np.sin((hour - 6) * np.pi / 12)).round(1)
 
 
+def _infer_dt_hours(timestamps: pd.Series, default: float = 0.25) -> float:
+    """按排序后的正时间差中位数推算采样步长（小时），异常或单点时回退 default。"""
+    if len(timestamps) < 2:
+        return default
+    diffs_s = timestamps.sort_values().diff().dt.total_seconds()
+    pos_diffs = diffs_s[diffs_s > 0]
+    if pos_diffs.empty:
+        return default
+    dt_h = float(pos_diffs.median()) / 3600.0
+    if not np.isfinite(dt_h) or dt_h <= 0.0:
+        return default
+    return dt_h
+
+
+def _clean_timeseries(
+    df: pd.DataFrame, numeric_cols: list[str], interp_limit: int = 4
+) -> pd.DataFrame:
+    """按时间戳排序去重、强转数值列并对短缺口做线性插值。"""
+    out = df.sort_values("timestamp").drop_duplicates(subset=["timestamp"], keep="last").reset_index(drop=True)
+    for col in numeric_cols:
+        if col in out.columns:
+            ser = pd.to_numeric(out[col], errors="coerce")
+            if ser.notna().sum() >= 2 and ser.isna().any():
+                ser = ser.interpolate(method="linear", limit=interp_limit, limit_area="inside")
+            out[col] = ser
+    return out
+
+
 def adapt_uploaded_data(raw_df: pd.DataFrame) -> pd.DataFrame:
     """把三种支持的上传格式统一为: timestamp, load_kw, price_yuan_per_kwh, ambient_temp_c。"""
     raw_df = raw_df.rename(columns={str(c).strip(): c for c in raw_df.columns})
 
-    # ---- 1. 中国工业负荷：consumption(Wh/15min) -> load_kw ----
+    # ---- 1. 中国工业负荷：consumption(Wh/step) -> load_kw ----
     if "consumption" in raw_df.columns and "load_kw" not in raw_df.columns:
         result = pd.DataFrame()
         ts = pd.to_datetime(raw_df["timestamp"], utc=True, errors="coerce")
         valid = ts.notna()
         result["timestamp"] = ts[valid].dt.tz_convert("Asia/Shanghai").dt.tz_localize(None)
-        cons = pd.to_numeric(raw_df.loc[valid, "consumption"], errors="coerce")
-        result["load_kw"] = (cons / 1000.0 * 4.0).round(1)
+        result["load_kw"] = pd.to_numeric(raw_df.loc[valid, "consumption"], errors="coerce")
+        result = _clean_timeseries(result, ["load_kw"])
+        dt_h = _infer_dt_hours(result["timestamp"])
+        result["load_kw"] = (result["load_kw"] / 1000.0 / dt_h).round(1)
         result["price_yuan_per_kwh"] = vectorized_default_prices(result["timestamp"])
         result["ambient_temp_c"] = _synthesize_ambient_temp(result["timestamp"])
         return result.reset_index(drop=True)
 
-    # ---- 2. NREL ComStock：15min kWh -> kW（按 models_used 归一化到单栋建筑）----
+    # ---- 2. NREL ComStock：kWh/step -> kW（按 models_used 归一化到单栋建筑）----
     if "out.electricity.total.energy_consumption.kwh" in raw_df.columns:
         result = pd.DataFrame()
         ts = pd.to_datetime(raw_df["timestamp"], errors="coerce")
@@ -99,12 +129,15 @@ def adapt_uploaded_data(raw_df: pd.DataFrame) -> pd.DataFrame:
             raise ValueError("NREL ComStock 数据中 models_used 含负值或非数值")
         models = models.replace(0, 1.0)
         energy = pd.to_numeric(raw_df.loc[valid, "out.electricity.total.energy_consumption.kwh"], errors="coerce")
-        result["load_kw"] = (energy / models * 4.0).round(1)
+        result["_energy_norm"] = energy / models
+        result = _clean_timeseries(result, ["_energy_norm"])
+        dt_h = _infer_dt_hours(result["timestamp"])
+        result["load_kw"] = (result.pop("_energy_norm") / dt_h).round(1)
         result["price_yuan_per_kwh"] = vectorized_default_prices(result["timestamp"])
         result["ambient_temp_c"] = _synthesize_ambient_temp(result["timestamp"])
         return result.reset_index(drop=True)
 
-    # ---- 3. 标准格式：列名归一化 + 按需补全 ----
+    # ---- 3. 标准格式：列名归一化 + 清洗 + 按需补全 ----
     _lookup = {str(c).strip().lower(): c for c in raw_df.columns}
     _renames = {}
     for _target, _alias in UPLOAD_COL_ALIASES.items():
@@ -120,6 +153,8 @@ def adapt_uploaded_data(raw_df: pd.DataFrame) -> pd.DataFrame:
 
     result["timestamp"] = pd.to_datetime(result["timestamp"], errors="coerce")
     result = result.dropna(subset=["timestamp"]).reset_index(drop=True)
+    numeric_cols = [c for c in UPLOAD_COL_ALIASES if c != "timestamp"]
+    result = _clean_timeseries(result, numeric_cols)
 
     if "price_yuan_per_kwh" not in result.columns:
         result["price_yuan_per_kwh"] = vectorized_default_prices(result["timestamp"])

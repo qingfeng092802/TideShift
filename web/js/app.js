@@ -20,12 +20,6 @@ const NAV_GROUPS = [
   { label: "运维与系统", ids: ["traces", "settings"] },
 ];
 
-/* 侧栏收起状态同步（Flex 布局下直接切换 collapsed，保留兼容空操作） */
-function syncSidebarTrack() {
-  const sb = $("#sidebar");
-  if (sb) $("#app").classList.toggle("sb-closed", sb.classList.contains("collapsed"));
-}
-
 // 思维链节点：正文全程只用 textContent。它是模型原文，一旦走 renderMarkdown/innerHTML
 // 就等于把"往页面里写标记"的能力交回了模型手上。
 // 唯一的 innerHTML 是 summary，内容 = 自家图标注册表的 SVG + 写死的中文，不含模型字节。
@@ -82,15 +76,17 @@ const App = {
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden) this.pollProgress();
     });
-    // 窄屏首屏死锁修复——窄屏初始化强制收起 sidebar（否则 fixed 侧栏+遮罩挡住收起按钮）
-    if (window.matchMedia("(max-width: 900px)").matches) {
-      $("#sidebar").classList.add("collapsed");
-      syncSidebarTrack();
+    // 窄屏首屏与运行时缩窗均自动收起 sidebar（避免 fixed 侧栏盖住主内容）
+    const narrowMQ = window.matchMedia("(max-width: 900px)");
+    if (narrowMQ.matches) $("#sidebar").classList.add("collapsed");
+    if (narrowMQ.addEventListener) {
+      narrowMQ.addEventListener("change", (e) => {
+        if (e.matches) $("#sidebar").classList.add("collapsed");
+      });
     }
     // 外观偏好：侧边栏默认收起（桌面端也生效）
     if (localStorage.getItem("sb_default") === "1") {
       $("#sidebar").classList.add("collapsed");
-      syncSidebarTrack();
     }
     // 窄屏下点击遮罩区域（侧栏与收起按钮之外）即收起侧栏
     document.addEventListener("click", (e) => {
@@ -99,9 +95,9 @@ const App = {
           && !$("#sidebar").contains(e.target)
           && !$("#btn-sidebar").contains(e.target)) {
         $("#sidebar").classList.add("collapsed");
-        syncSidebarTrack();
       }
     });
+    this.setChatOpen(document.body.classList.contains("chat-open"), { persist: false });
     // v4.0 Apple HIG：直达内容，移除强制全屏 #welcome 阻塞；演示数据下改为可关闭单行引导条
     this.bindWelcome();
     this.syncDemoBanner();
@@ -156,8 +152,7 @@ const App = {
       if (e.key === "Escape") {
         this.dismissWelcome();
         if (document.body.classList.contains("chat-open")) {
-          document.body.classList.remove("chat-open");
-          localStorage.setItem("chatPanelCollapsed", "1");
+          this.setChatOpen(false);
         }
         return;
       }
@@ -165,10 +160,8 @@ const App = {
       if (tag === "input" || tag === "textarea" || tag === "select" || (e.target && e.target.isContentEditable)) return;
       if (e.key === "[") {
         $("#sidebar").classList.toggle("collapsed");
-        syncSidebarTrack();
       } else if (e.key === "]") {
-        const open = document.body.classList.toggle("chat-open");
-        localStorage.setItem("chatPanelCollapsed", open ? "0" : "1");
+        this.setChatOpen(!document.body.classList.contains("chat-open"));
       }
     });
     const dUp = $("#demo-upload");
@@ -183,32 +176,38 @@ const App = {
     });
   },
 
+  setChatOpen(open, opts) {
+    const next = Boolean(open);
+    document.body.classList.toggle("chat-open", next);
+    const btn = $("#btn-chat");
+    if (btn) {
+      btn.classList.toggle("active", next);
+      btn.setAttribute("aria-expanded", String(next));
+    }
+    if (!opts || opts.persist !== false) {
+      localStorage.setItem("chatPanelCollapsed", next ? "0" : "1");
+    }
+  },
+
   bindGlobal() {
-    // 侧栏折叠 / 对话面板开合会改变图表容器宽度。有 ResizeObserver 时
-    // charts.js 的 observer 会在布局真正落定后自己 resize，这里不再猜延时；
-    // 无 ResizeObserver 的老浏览器才退回"等 CSS 过渡结束"的兜底。
-    const afterLayout = () => { if (!hasChartObserver()) setTimeout(reflowCharts, 300); };
+    // 侧栏折叠会改变主区宽度；无 ResizeObserver 的老浏览器退回定时 reflowCharts。
+    // AI 抽屉为浮动覆盖层，不再触发无意义的图表重绘。
+    const afterSidebarLayout = () => { if (!hasChartObserver()) setTimeout(reflowCharts, 300); };
     $("#btn-sidebar").addEventListener("click", () => {
       $("#sidebar").classList.toggle("collapsed");
-      syncSidebarTrack();
-      afterLayout();
+      afterSidebarLayout();
     });
-    // 主滚动区滚动超过 52px 后平滑淡入顶栏紧凑标题（SwiftUI navigationTitle 行为）
     const stage = $("#stage");
     if (stage) {
       stage.addEventListener("scroll", () => {
         stage.classList.toggle("scrolled", stage.scrollTop > 52);
       }, { passive: true });
     }
-    // 顶栏 macOS 胶囊分段控件联动
-    $$("#top-segmented .seg-btn").forEach((b) => {
-      b.addEventListener("click", () => this.showPage(b.dataset.seg));
-    });
     $("#btn-chat").addEventListener("click", () => {
-      const open = document.body.classList.toggle("chat-open");
-      localStorage.setItem("chatPanelCollapsed", open ? "0" : "1");
-      afterLayout();
+      this.setChatOpen(!document.body.classList.contains("chat-open"));
     });
+    const backdrop = $("#drawer-backdrop");
+    if (backdrop) backdrop.addEventListener("click", () => this.setChatOpen(false));
     // 快捷提问胶囊
     $$("#quick-prompts .qp-chip").forEach((chip) => {
       chip.addEventListener("click", () => {
@@ -218,11 +217,7 @@ const App = {
         this.sendChat();
       });
     });
-    $("#btn-chat-close").addEventListener("click", () => {
-      document.body.classList.remove("chat-open");
-      localStorage.setItem("chatPanelCollapsed", "1");
-      afterLayout();
-    });
+    $("#btn-chat-close").addEventListener("click", () => this.setChatOpen(false));
     $("#btn-theme").addEventListener("click", () => this.setTheme(State.theme === "dark" ? "light" : "dark"));
     // 对话（中文 IME 选词回车防误发）
     $("#chat-form").addEventListener("submit", (e) => { e.preventDefault(); this.sendChat(); });
@@ -361,18 +356,12 @@ const App = {
     State.page = id;
     const label = NAV.find((n) => n.id === id).label;
     $$("#nav .nav-item").forEach((b) => b.classList.toggle("active", b.dataset.page === id));
-    $$("#top-segmented .seg-btn").forEach((b) => {
-      const act = b.dataset.seg === id;
-      b.classList.toggle("active", act);
-      b.setAttribute("aria-selected", String(act));
-    });
     const ct = $("#compact-title");
     if (ct) ct.textContent = label;
     const stage = $("#stage");
     if (stage) {
       stage.scrollTop = 0;
       stage.classList.remove("scrolled");
-      stage.classList.toggle("hide-compact-on-wide", ["dashboard", "scheduling", "thermal"].includes(id));
     }
     $$(".page").forEach((s) => { s.style.display = "none"; });
     this.disposeCharts();

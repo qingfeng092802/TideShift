@@ -512,10 +512,10 @@ function renderScheduling(root, d) {
     </div>
 
     <div class="kpi-grid" style="margin-top:20px;">
-      <div class="kpi-card" style="min-height:112px;"><div class="kpi-label">日套利收益</div><div class="kpi-value num">${fmtMoney(k.arb)}</div></div>
-      <div class="kpi-card" style="min-height:112px;"><div class="kpi-label">充电量</div><div class="kpi-value num" style="color:var(--energy-charge);">${fmtNum(k.charge)}<span class="kpi-unit">kWh</span></div><div class="kpi-sub num">额定功率 ${k.rated_power} kW</div></div>
-      <div class="kpi-card" style="min-height:112px;"><div class="kpi-label">放电量</div><div class="kpi-value num" style="color:var(--energy-discharge);">${fmtNum(k.discharge)}<span class="kpi-unit">kWh</span></div><div class="kpi-sub num">峰值功率 ${k.peak_discharge.toFixed(0)} kW</div></div>
-      <div class="kpi-card" style="min-height:112px;"><div class="kpi-label">往返效率</div><div class="kpi-value num">${k.rt_eff.toFixed(1)}<span class="kpi-unit">%</span></div><div class="kpi-sub num" title="放电=${k.discharge.toFixed(0)}kWh, 有效充电=${k.effective_charge.toFixed(0)}kWh(含初始储能释放${k.released.toFixed(0)}kWh)">含初始储能释放 ${k.released.toFixed(0)} kWh</div></div>
+      <div class="kpi-card"><div class="kpi-label">日套利收益</div><div class="kpi-value num">${fmtMoney(k.arb)}</div></div>
+      <div class="kpi-card"><div class="kpi-label">充电量</div><div class="kpi-value num" style="color:var(--energy-charge);">${fmtNum(k.charge)}<span class="kpi-unit">kWh</span></div><div class="kpi-sub num">额定功率 ${k.rated_power} kW</div></div>
+      <div class="kpi-card"><div class="kpi-label">放电量</div><div class="kpi-value num" style="color:var(--energy-discharge);">${fmtNum(k.discharge)}<span class="kpi-unit">kWh</span></div><div class="kpi-sub num">峰值功率 ${k.peak_discharge.toFixed(0)} kW</div></div>
+      <div class="kpi-card"><div class="kpi-label">往返效率</div><div class="kpi-value num">${k.rt_eff.toFixed(1)}<span class="kpi-unit">%</span></div><div class="kpi-sub num" title="放电=${k.discharge.toFixed(0)}kWh, 有效充电=${k.effective_charge.toFixed(0)}kWh(含初始储能释放${k.released.toFixed(0)}kWh)">含初始储能释放 ${k.released.toFixed(0)} kWh</div></div>
     </div>
 
     <div class="kpi-grid price-4" style="margin-top:6px;">
@@ -720,7 +720,7 @@ function renderScheduling(root, d) {
       }
       mountChart(chartEl, {
         ...chartOption(),
-        grid: { left: 56, right: 24, top: 32, bottom: 26 },
+        grid: { left: 12, right: 16, top: 32, bottom: 12, containLabel: true },
         legend: { top: 0, textStyle: { color: p.text, fontSize: 10 } },
         xAxis: axis({ type: "category", data: hrs, axisLabel: { ...AX_TEXT(), interval: 11 } }),
         yAxis: axis({ type: "value", name: "kW", nameTextStyle: { color: p.title, fontSize: 9.5 } }),
@@ -763,10 +763,10 @@ function renderScheduling(root, d) {
       const hrs = (r.net_power_kw || []).map((_, i) => `${String(Math.floor(i / 4)).padStart(2, "0")}:${String((i % 4) * 15).padStart(2, "0")}`);
       mountChart(chartEl, {
         ...chartOption(),
-        grid: { left: 52, right: 20, top: 30, bottom: 26 },
+        grid: { left: 12, right: 16, top: 44, bottom: 12, containLabel: true },
         legend: { top: 0, textStyle: { color: p.text, fontSize: 10 } },
         xAxis: axis({ type: "category", data: hrs, axisLabel: { ...AX_TEXT(), interval: 11 } }),
-        yAxis: axis({ type: "value", name: "kW", nameTextStyle: { color: p.title, fontSize: 9.5 } }),
+        yAxis: axis({ type: "value", name: "kW", nameGap: 10, nameTextStyle: { color: p.title, fontSize: 9.5 } }),
         series: [
           { name: "电池净功率", type: "line", data: r.net_power_kw, symbol: "none", itemStyle: { color: p.discharge }, lineStyle: { color: p.discharge, width: 1.8 } },
           { name: "二次调频", type: "bar", stack: "res", data: r.reserve_reg_kw, itemStyle: { color: "#0f766e", opacity: 0.65 } },
@@ -792,7 +792,7 @@ function renderScheduling(root, d) {
       const p = chartPalette();
       mountChart(chartEl, {
         ...chartOption(),
-        grid: { left: 66, right: 24, top: 30, bottom: 40 },
+        grid: { left: 12, right: 16, top: 30, bottom: 26, containLabel: true },
         legend: { top: 0, textStyle: { color: p.text, fontSize: 10 } },
         xAxis: axis({ type: "value", name: "碳排(kg)", nameLocation: "middle", nameGap: 24, scale: true, nameTextStyle: { color: p.title, fontSize: 9.5 } }),
         yAxis: axis({ type: "value", name: "经济成本(元)", scale: true, nameTextStyle: { color: p.title, fontSize: 9.5 } }),
@@ -822,14 +822,17 @@ function renderForecast(root, d) {
   const k = d.kpis;
   const physStr = (k.phys_imp >= 0 ? "+" : "") + k.phys_imp.toFixed(1) + "%";
   root.innerHTML = `
-    <div class="page-title">负荷预测</div>
-    <div class="page-subtitle">XGBoost时序预测 · 传热学温度物理修正 · 96点15分钟粒度</div>
-
-    <div style="display:flex;gap:10px;margin-top:14px;">
-      <button class="btn" id="btn-refc">${ico("refresh")} 重新预测</button>
-      <button class="btn" id="btn-mccfg">${ico("gear")} 模型配置</button>
+    <div class="page-header">
+      <div>
+        <h1 class="large-title">负荷预测</h1>
+        <div class="page-subtitle">XGBoost时序预测 · 传热学温度物理修正 · 96点15分钟粒度</div>
+      </div>
+      <div class="page-header-actions">
+        <button class="btn" id="btn-refc">${ico("refresh")} 重新预测</button>
+        <button class="btn" id="btn-mccfg">${ico("gear")} 模型配置</button>
+      </div>
     </div>
-    <div class="ai-expander" id="fc-mccfg" style="display:none;margin-top:12px;">
+    <div class="ai-expander" id="fc-mccfg" style="display:none;margin-bottom:16px;">
       <div class="head">${ico("bars")} XGBoost模型配置<span class="chev-inline">${ico("chevron")}</span></div>
       <div class="body">
         <div class="grid grid-2" style="gap:12px 18px;">
@@ -844,14 +847,16 @@ function renderForecast(root, d) {
       </div>
     </div>
 
-    <div class="kpi-grid" style="margin-top:16px;">
-      <div class="kpi-card"><div class="kpi-value tone-blue">${k.mape.toFixed(1)}%</div>
-        <div class="kpi-label"><span class="term-tip" title="MAPE（平均绝对百分比误差）：预测值与真实值偏差的平均百分比，越低越准。10%以内对调度决策已经足够可靠。">预测MAPE</span></div></div>
-      <div class="kpi-card"><div class="kpi-value tone-blue">${fmtNum(k.peak)}kW</div><div class="kpi-label">峰值负荷</div>
-        ${k.is_custom ? `<div style="font-size:9px;color:var(--warning);margin-top:3px;">${ico("warn")} 基于上传数据</div>` : ""}</div>
-      <div class="kpi-card"><div class="kpi-value tone-blue">${fmtNum(k.valley)}kW</div><div class="kpi-label">谷值负荷</div></div>
-      <div class="kpi-card"><div class="kpi-value tone-warn">${physStr}</div>
-        <div class="kpi-label"><span class="term-tip" title="引入传热学温度修正后，预测误差相对纯AI拟合下降的百分比。">物理修正增益</span></div></div>
+    <div class="kpi-grid">
+      <div class="kpi-card"><div class="kpi-label"><span class="term-tip" title="MAPE（平均绝对百分比误差）：预测值与真实值偏差的平均百分比，越低越准。10%以内对调度决策已经足够可靠。">预测 MAPE</span></div>
+        <div class="kpi-value tone-blue num">${k.mape.toFixed(1)}<span class="kpi-unit">%</span></div></div>
+      <div class="kpi-card"><div class="kpi-label">峰值负荷</div>
+        <div class="kpi-value tone-blue num">${fmtNum(k.peak)}<span class="kpi-unit">kW</span></div>
+        ${k.is_custom ? `<div class="kpi-sub" style="color:var(--energy-discharge);">${ico("warn")} 基于上传数据</div>` : ""}</div>
+      <div class="kpi-card"><div class="kpi-label">谷值负荷</div>
+        <div class="kpi-value tone-blue num">${fmtNum(k.valley)}<span class="kpi-unit">kW</span></div></div>
+      <div class="kpi-card"><div class="kpi-label"><span class="term-tip" title="引入传热学温度修正后，预测误差相对纯AI拟合下降的百分比。">物理修正增益</span></div>
+        <div class="kpi-value tone-warn num">${physStr}</div></div>
     </div>
 
     <div class="section-title">次日96点负荷预测曲线</div>
@@ -976,17 +981,17 @@ function renderThermal(root, d) {
     </div>
 
     <div class="kpi-grid">
-      <div class="kpi-card" style="min-height:128px;">
+      <div class="kpi-card">
         <div class="kpi-label"><span>日净收益</span><span class="num" style="font-size:11px;color:var(--label-3)">NET PROFIT</span></div>
         <div class="kpi-value num" style="color:var(--accent-text);">${fmtMoney(r.net_revenue_yuan)}</div>
         <div class="kpi-delta num"><span>套利 ${fmtMoney(r.arbitrage_revenue_yuan)} + DR ${fmtMoney(r.dr_subsidy_yuan)}</span><span class="delta-neg">-${fmtMoney(r.degradation_cost_yuan)}</span></div>
       </div>
-      <div class="kpi-card" style="min-height:128px;">
+      <div class="kpi-card">
         <div class="kpi-label"><span>日衰减成本</span><span class="num" style="font-size:11px;color:var(--label-3)">EFC</span></div>
         <div class="kpi-value num" style="color:var(--energy-thermal);">${fmtMoney(r.degradation_cost_yuan)}</div>
         <div class="kpi-delta num"><span>等效循环</span><span>${r.equivalent_cycles.toFixed(3)} 次</span></div>
       </div>
-      <div class="kpi-card" style="min-height:128px;flex-direction:row;align-items:center;gap:14px;">
+      <div class="kpi-card" style="flex-direction:row;align-items:center;gap:14px;">
         ${socRing(cur.soc)}
         <div style="min-width:0;">
           <div class="kpi-label">当前 SOC</div>
@@ -994,7 +999,7 @@ function renderThermal(root, d) {
           <div class="kpi-sub num">窗口 ${d.soc_range[0]}% – ${d.soc_range[1]}%</div>
         </div>
       </div>
-      <div class="kpi-card" style="min-height:128px;">
+      <div class="kpi-card">
         <div class="kpi-label"><span>最高电芯温度</span><span class="status-pill ${tInfo.pill}">${tInfo.label}</span></div>
         <div class="kpi-value num">${tempVal.toFixed(1)}<span class="kpi-unit">°C</span></div>
         <div class="kpi-bar-mini"><div class="kpi-bar-fill" style="width:${tempPct.toFixed(1)}%;background:${tInfo.bar}"></div></div>
@@ -1143,7 +1148,7 @@ function renderThermal(root, d) {
       const hrs = (r.rc1.temp_c || []).map((_, i) => `${String(Math.floor(i / 4)).padStart(2, "0")}:${String((i % 4) * 15).padStart(2, "0")}`);
       mountChart(chartEl, {
         ...chartOption(),
-        grid: { left: 48, right: 48, top: 30, bottom: 26 },
+        grid: { left: 12, right: 16, top: 30, bottom: 12, containLabel: true },
         legend: { top: 0, textStyle: { color: p.text, fontSize: 10 } },
         xAxis: axis({ type: "category", data: hrs, axisLabel: { ...AX_TEXT(), interval: 11 } }),
         yAxis: [
@@ -1248,10 +1253,10 @@ function renderDemandResponse(root, d) {
     </div>
 
     <div class="kpi-grid" style="margin-top:14px;">
-      <div class="kpi-card"><div class="kpi-value tone-blue">${d.kpis.total}</div><div class="kpi-label">今日DR事件</div></div>
-      <div class="kpi-card"><div class="kpi-value tone-orange">${fmtMoney(d.kpis.subsidy)}</div><div class="kpi-label">累计补贴</div></div>
-      <div class="kpi-card"><div class="kpi-value tone-blue">${fmtNum(d.kpis.energy)}kWh</div><div class="kpi-label">响应电量</div></div>
-      <div class="kpi-card"><div class="kpi-value tone-red">${d.kpis.rejected}</div><div class="kpi-label">拒绝次数</div></div>
+      <div class="kpi-card"><div class="kpi-label">今日 DR 事件</div><div class="kpi-value tone-blue num">${d.kpis.total}</div></div>
+      <div class="kpi-card"><div class="kpi-label">累计补贴</div><div class="kpi-value tone-orange num">${fmtMoney(d.kpis.subsidy)}</div></div>
+      <div class="kpi-card"><div class="kpi-label">响应电量</div><div class="kpi-value tone-blue num">${fmtNum(d.kpis.energy)}<span class="kpi-unit">kWh</span></div></div>
+      <div class="kpi-card"><div class="kpi-label">拒绝次数</div><div class="kpi-value tone-red num">${d.kpis.rejected}</div></div>
     </div>
 
     <div class="section-title">今日DR事件时间轴</div>
@@ -1368,7 +1373,7 @@ function renderDemandResponse(root, d) {
       const names = envSites.map((s) => s.site_id);
       mountChart(chartEl, {
         ...chartOption(),
-        grid: { left: 54, right: 24, top: 30, bottom: 26 },
+        grid: { left: 12, right: 16, top: 30, bottom: 12, containLabel: true },
         legend: { top: 0, textStyle: { color: p.text, fontSize: 10 } },
         xAxis: axis({ type: "category", data: names }),
         yAxis: axis({ type: "value", name: "kW", nameTextStyle: { color: p.title, fontSize: 9.5 } }),
@@ -1432,6 +1437,12 @@ const FMT_SHORT = {
 const fmtShort = (f) => FMT_SHORT[f] || f;
 const fmtPath = (f) => { const m = /\(([^)]+)\)/.exec(String(f || "")); return m ? m[1] : ""; };
   root.innerHTML = `
+    <div class="page-header">
+      <div>
+        <h1 class="large-title">系统设置</h1>
+        <div class="page-subtitle">管理自定义模型供应商、调度参数、外观主题与 RBAC 账户</div>
+      </div>
+    </div>
     <div class="settings-layout">
       <aside class="set-nav">
         <div class="set-nav-title">设置</div>
@@ -1456,18 +1467,27 @@ const fmtPath = (f) => { const m = /\(([^)]+)\)/.exec(String(f || "")); return m
 
           <div class="mp-grid3">
             <div class="mp-col">
-              <div class="panel-title">编辑供应商<span class="chev">${ico("chevron")}</span></div>
-              <div class="field"><label>名称</label><input type="text" id="mp-name" value="${esc(edit.name || "")}" placeholder="如：智谱 GLM"></div>
-              <div class="field" style="margin-top:10px;"><label>Base URL</label><input type="text" id="mp-base" value="${esc(edit.base_url || "")}" placeholder="https://api.example.com/v1"></div>
-              <div class="mp-duo" style="margin-top:10px;">
-                <div class="field"><label>API Key</label>
-                  <div class="pw-wrap"><input type="password" id="mp-key" value="" placeholder="${edit.has_key ? "留空保持不变" : "输入 API Key"}"><button type="button" class="pw-eye" id="mp-eye" title="显示/隐藏">${ico("eye")}</button></div>
-                  <div class="field-hint" id="mp-key-hint">${edit.has_key ? "已配置 " + esc(edit.api_key_masked || "****") : "尚未配置"}</div></div>
-                <div class="field"><label>格式</label>
-                  <select id="mp-fmt">${fmtOptions.map((f) => `<option value="${esc(f)}" title="${esc(f)}" ${f === edit.api_format ? "selected" : ""}>${esc(fmtShort(f))}</option>`).join("")}</select>
-                  <div class="field-hint">${esc(fmtPath(edit.api_format) || "接口路径随所选格式")}</div></div>
+              <div class="panel-card">
+                <div class="panel-title">基础信息<span class="chev">${ico("chevron")}</span></div>
+                <div class="field"><label>名称</label><input type="text" id="mp-name" value="${esc(edit.name || "")}" placeholder="如：智谱 GLM"></div>
+                <div class="field" style="margin-top:10px;"><label>Base URL</label><input type="text" id="mp-base" value="${esc(edit.base_url || "")}" placeholder="https://api.example.com/v1"></div>
+                <div class="mp-duo" style="margin-top:10px;">
+                  <div class="field"><label>API Key</label>
+                    <div class="pw-wrap"><input type="password" id="mp-key" value="" placeholder="${edit.has_key ? "留空保持不变" : "输入 API Key"}"><button type="button" class="pw-eye" id="mp-eye" title="显示/隐藏">${ico("eye")}</button></div>
+                    <div class="field-hint" id="mp-key-hint">${edit.has_key ? "已配置 " + esc(edit.api_key_masked || "****") : "尚未配置"}</div></div>
+                  <div class="field"><label>格式</label>
+                    <select id="mp-fmt">${fmtOptions.map((f) => `<option value="${esc(f)}" title="${esc(f)}" ${f === edit.api_format ? "selected" : ""}>${esc(fmtShort(f))}</option>`).join("")}</select>
+                    <div class="field-hint">${esc(fmtPath(edit.api_format) || "接口路径随所选格式")}</div></div>
+                </div>
+                <div class="field" style="margin-top:10px;"><label>超时 (秒) (5-180)</label><input type="number" id="lp-timeout" min="5" max="180" step="5" value="${lp.timeout}"></div>
               </div>
-              <div class="field" style="margin-top:10px;"><label>超时 (秒) (5-180)</label><input type="number" id="lp-timeout" min="5" max="180" step="5" value="${lp.timeout}"></div>
+              <div class="panel-card">
+                <div class="mp-actions" style="margin-top:0;">
+                  <button class="btn" id="mp-test">${ico("plug")} 测试连接</button>
+                  <button class="btn btn-primary" id="mp-set-active">设为当前使用</button>
+                  <button class="btn" id="mp-save">${ico("save")} 保存修改</button>
+                </div>
+              </div>
             </div>
 
             <div class="mp-col">
@@ -1482,34 +1502,23 @@ const fmtPath = (f) => { const m = /\(([^)]+)\)/.exec(String(f || "")); return m
                       <label class="switch"><input type="checkbox" data-model="${esc(m)}" ${enabled ? "checked" : ""}><span class="track"></span></label></div>`;
                   }).join("")}
                 </div>
-                <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;">
-                  <input type="text" id="mp-new-model" placeholder="如：glm-4.7" style="flex:1 1 110px;min-width:0;background:var(--bg-input);border:1px solid var(--border);color:var(--text-1);border-radius:8px;padding:7px 11px;font-size:12.5px;outline:none;">
+                <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;align-items:center;">
+                  <input type="text" id="mp-new-model" class="input" placeholder="如：glm-4.7" style="flex:1 1 120px;min-width:0;">
                   <button class="btn btn-sm" id="mp-add-model">${ico("plus")} 添加模型</button>
                 </div>
               </div>
               <div class="panel-card">
-                <div class="mp-actions" style="margin-top:0;">
-                  <button class="btn" id="mp-test">${ico("plug")} 测试连接</button>
-                  <button class="btn btn-primary" id="mp-set-active">设为当前使用</button>
-                  <button class="btn" id="mp-save">${ico("save")} 保存修改</button>
-                </div>
-              </div>
-            </div>
-
-            <div class="mp-col">
-              <div class="panel-card">
-                <div class="panel-title">操作参数<span class="chev">${ico("chevron")}</span></div>
-                <div style="display:flex;align-items:center;justify-content:space-between;padding:4px 0;">
-                  <span style="font-size:12.5px;color:var(--text-2);">${ico("thermometer")} Temperature <b class="num" id="lp-tv2">${lp.temperature}</b></span>
+                <div class="panel-title">推理与流式参数<span class="chev">${ico("chevron")}</span></div>
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding:4px 0 8px;">
+                  <div>
+                    <div style="font-size:13px;color:var(--label-1);font-weight:500;">流式输出</div>
+                    <div class="caption" style="margin-top:2px;">开启后对话逐字返回；关闭则整段返回</div>
+                  </div>
                   <label class="switch"><input type="checkbox" id="lp-stream" ${lp.stream ? "checked" : ""}><span class="track"></span></label>
                 </div>
-                <div class="caption" style="margin-top:6px;">开关 = 流式输出（开启后对话逐字返回；关闭则整段返回）</div>
-              </div>
-              <div class="panel-card">
-                <div class="panel-title">推理参数<span class="chev">${ico("chevron")}</span></div>
-                <div class="field"><label>温度 Temperature <b id="lp-tv">${lp.temperature}</b></label>
+                <div class="field" style="margin-top:6px;"><label>温度 Temperature <b id="lp-tv">${lp.temperature}</b></label>
                   <input type="range" id="lp-temp" min="0" max="1" step="0.05" value="${lp.temperature}"></div>
-                <div class="field" style="margin-top:10px;"><label>最大 Tokens (128-8192)</label><input type="number" id="lp-tok" min="128" max="8192" step="128" value="${lp.max_tokens}"></div>
+                <div class="field"><label>最大 Tokens (128-8192)</label><input type="number" id="lp-tok" min="128" max="8192" step="128" value="${lp.max_tokens}"></div>
                 <div style="display:flex;justify-content:flex-end;margin-top:14px;">
                   <button class="btn btn-sm" id="lp-save">${ico("save")} 保存推理参数</button>
                 </div>
@@ -1542,7 +1551,7 @@ const fmtPath = (f) => { const m = /\(([^)]+)\)/.exec(String(f || "")); return m
         <div class="panel-title">${ico("battery")} 电池参数</div>
         <div class="bat-grid">
           <div class="field"><label>最低SOC (%) <b id="v-p-socmin">${p.soc_min}</b></label>
-            <input type="range" id="p-socmin" min="10" max="40" value="${p.soc_min}"></div>
+            <input type="range" id="p-socmin" min="5" max="40" value="${p.soc_min}"></div>
           <div class="field"><label>最高SOC (%) <b id="v-p-socmax">${p.soc_max}</b></label>
             <input type="range" id="p-socmax" min="70" max="100" value="${p.soc_max}"></div>
           <div class="field"><label>额定功率 (kW) <b id="v-p-power">${p.rated_power}</b></label>
@@ -1739,8 +1748,6 @@ const fmtPath = (f) => { const m = /\(([^)]+)\)/.exec(String(f || "")); return m
   });
   $("#lp-temp", root).addEventListener("input", (e) => {
     $("#lp-tv", root).textContent = e.target.value;
-    const tv2 = $("#lp-tv2", root);
-    if (tv2) tv2.textContent = e.target.value;
   });
   /* API Key 显示/隐藏切换 */
   $("#mp-eye", root).addEventListener("click", () => {
@@ -1857,22 +1864,22 @@ const fmtPath = (f) => { const m = /\(([^)]+)\)/.exec(String(f || "")); return m
     await API.post("/api/params", { orchestrator: "Python", clear_cache: true });
     State.boot.params.orchestrator = "Python"; App.renderPage("settings", true);
   });
-  // v3.0 角色与账户管理卡片
+  // 角色与账户管理卡片（挂载到右侧 .set-body 内，避免跨到左侧二级导航下方）
   const roleBox = document.createElement("div");
   roleBox.className = "panel-card";
-  roleBox.style.marginTop = "16px";
-  roleBox.innerHTML = `<div class="panel-title">${ico("shield")} 当前会话与 RBAC 账户（v3.0）</div>`
+  roleBox.style.marginTop = "18px";
+  roleBox.innerHTML = `<div class="panel-title">${ico("shield")} 当前会话与 RBAC 账户</div>`
     + `<div style="font-size:12.5px;color:var(--text-2);margin-bottom:8px;">当前登录：<b>${esc(State.boot.username || "admin")}</b> · 角色：<span class="status-tag st-ok">${esc(State.boot.role || "admin")}</span></div>`
     + (isAdmin
       ? `<div style="font-size:12px;color:var(--text-3);margin-bottom:8px;">已注册账户：${userList.map((u) => `<code>${esc(u.username)}</code>(${esc(u.role)})`).join("、") || "仅主管理员"}</div>`
         + `<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:12.5px;">`
-        + `<input id="u-name" class="input" placeholder="用户名" style="width:110px;">`
-        + `<input id="u-pwd" class="input" type="password" placeholder="口令(≥8位)" style="width:120px;">`
-        + `<select id="u-role" class="input" style="width:105px;"><option value="viewer">viewer</option><option value="operator">operator</option><option value="admin">admin</option></select>`
+        + `<input id="u-name" class="input" placeholder="用户名" style="width:130px;">`
+        + `<input id="u-pwd" class="input" type="password" placeholder="口令(≥8位)" style="width:136px;">`
+        + `<select id="u-role" class="input" style="width:116px;"><option value="viewer">viewer</option><option value="operator">operator</option><option value="admin">admin</option></select>`
         + `<button class="btn btn-sm" id="u-add">${ico("plus")} 添加/更新</button>`
         + `<span id="u-msg" style="color:var(--text-3);"></span></div>`
       : `<div style="font-size:12px;color:var(--text-3);">非管理员角色仅可查看与按权限操作，供应商与多用户管理受 RBAC 保护。</div>`);
-  root.appendChild(roleBox);
+  (root.querySelector(".set-body") || root).appendChild(roleBox);
   const uAdd = $("#u-add", root);
   if (uAdd) uAdd.addEventListener("click", async () => {
     const msg = $("#u-msg", root);
@@ -2011,7 +2018,7 @@ async function renderTraces(root) {
           <td class="num">${esc(String(r.started_at || "").replace("T", " ").slice(0, 19))}</td>
           <td>${esc(TRACE_KIND[r.kind] || r.kind)}</td>
           <td style="text-align:center;">${_traceTag(r.status)}</td>
-          <td class="r num">${_fmtMs(r.duration_ms)}</td>
+          <td class="r num" style="white-space:nowrap;">${_fmtMs(r.duration_ms)}</td>
           <td class="r num">${Number(r.n_spans) || 0}</td>
           <td class="r num" style="color:${r.errors ? "var(--danger)" : "var(--text-3)"};">${Number(r.errors) || 0}</td>
           <td>${esc(r.slowest_span || "—")}${r.slowest_span ? ` <span class="num" style="color:var(--text-3);">(${_fmtMs(r.slowest_ms)})</span>` : ""}</td>
@@ -2200,7 +2207,7 @@ async function renderTraces(root) {
       const band = (r.p90_load_kw || []).map((v, i) => Math.max(0, Number(v) - Number(r.p10_load_kw[i] || 0)));
       mountChart(chartEl, {
         ...chartOption(),
-        grid: { left: 52, right: 20, top: 28, bottom: 26 },
+        grid: { left: 12, right: 16, top: 28, bottom: 12, containLabel: true },
         legend: { top: 0, textStyle: { color: p.text, fontSize: 10 } },
         xAxis: axis({ type: "category", data: hrs, axisLabel: { ...AX_TEXT(), interval: 11 } }),
         yAxis: axis({ type: "value", name: "kW", nameTextStyle: { color: p.title, fontSize: 9.5 } }),
@@ -2296,7 +2303,7 @@ async function renderTraces(root) {
         <tbody>${spans.length ? spans.map((s) => `
           <tr><td>${esc(s.name)}</td>
             <td style="text-align:center;">${_traceTag(s.status)}</td>
-            <td class="r num">${_fmtMs(s.dur_ms)}</td>
+            <td class="r num" style="white-space:nowrap;">${_fmtMs(s.dur_ms)}</td>
             <td><div style="height:8px;border-radius:4px;background:var(--accent);
               width:${Math.max(2, Math.round((Number(s.dur_ms) || 0) / maxDur * 100))}%;"></div></td>
             <td style="font-size:11.5px;">${_traceAttrs(s.attrs)}</td></tr>`).join("")
@@ -2340,7 +2347,7 @@ function renderSizingAndBilling(root) {
           </select>
         </label>
         <label>基本电费口径
-          <select id="v31-mode" class="input" style="width:110px;margin-left:4px;">
+          <select id="v31-mode" class="input" style="width:auto;min-width:132px;margin-left:4px;">
             <option value="contract" selected>合同最大需量</option>
             <option value="actual">实际最大需量</option>
             <option value="capacity">变压器容量</option>
@@ -2370,6 +2377,8 @@ function renderSizingAndBilling(root) {
     const chartEl = $("#v31-sizing-chart", root);
     const sensWrap = $("#v31-sens-wrap", root);
     sBtn.disabled = true;
+    const bar = $("#solve-bar");
+    if (bar) bar.style.width = "30%";
     out.textContent = "正在多线程并发评估容量网格…";
     try {
       const r = await API.post("/api/sizing/run", {
@@ -2394,7 +2403,7 @@ function renderSizingAndBilling(root) {
         : "";
       const rows = (r.candidates || []).map((c, idx) => (
         `<tr style="${idx === 0 ? "background:var(--accent-soft);" : ""}">`
-        + `<td class="num">${c.power_mw}MW / ${c.energy_mwh}MWh</td>`
+        + `<td class="num" style="white-space:nowrap;">${c.power_mw}MW / ${c.energy_mwh}MWh</td>`
         + `<td class="r num">${fmtY(c.capex_yuan)}</td>`
         + `<td class="r num">${fmtY(c.year1_net_cashflow_yuan)}</td>`
         + `<td class="r num">${c.annual_eq_cycles.toFixed(0)}</td>`
@@ -2413,7 +2422,7 @@ function renderSizingAndBilling(root) {
         const yrs = b.cashflows.map((_, i) => `Y${i}`);
         mountChart(chartEl, {
           ...chartOption(),
-          grid: { left: 72, right: 86, top: 32, bottom: 26 },
+          grid: { left: 16, right: 20, top: 32, bottom: 12, containLabel: true },
           legend: { top: 0, textStyle: { color: p.text, fontSize: 10 } },
           xAxis: axis({ type: "category", data: yrs }),
           yAxis: [
@@ -2444,6 +2453,7 @@ function renderSizingAndBilling(root) {
       out.textContent = "选型失败：" + (e.message || "未知错误");
     } finally {
       sBtn.disabled = false;
+      if (bar) { bar.style.width = "100%"; setTimeout(() => { bar.style.width = "0%"; }, 240); }
     }
   });
 

@@ -79,8 +79,10 @@ def test_revenue_uses_same_model_as_report(agent):
     check = agent._check_dr_revenue(dr_indices, dr, base, adjusted, 0.5)
 
     model = BatteryDegradationModel(CONFIG.battery)
-    base_deg = model.compute_degradation_from_power(base, initial_soc=0.5)
-    adj_deg = model.compute_degradation_from_power(adjusted, initial_soc=0.5)
+    # 与 _check_dr_revenue 保持严格一致：从 DR 起始时刻切片，使功率序列与 current_soc 对齐
+    start_idx = int(dr_indices[0])
+    base_deg = model.compute_degradation_from_power(base[start_idx:], initial_soc=0.5)
+    adj_deg = model.compute_degradation_from_power(adjusted[start_idx:], initial_soc=0.5)
     expected = adj_deg.degradation_cost_yuan - base_deg.degradation_cost_yuan
 
     assert check["estimated_degradation"] == pytest.approx(round(expected, 2), abs=1e-9), (

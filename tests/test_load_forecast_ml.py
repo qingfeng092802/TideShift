@@ -175,3 +175,30 @@ def test_safe_mape_handles_zero_actual_load():
     assert np.isfinite(mape) and np.isfinite(rmse)
     mape_zero, rmse_zero = _safe_mape_rmse(np.zeros(4), np.ones(4))
     assert np.isfinite(mape_zero) and np.isfinite(rmse_zero)
+
+
+def test_weekend_falls_back_when_training_has_no_weekend_rows():
+    """真实公开数据回归：训练集全为工作日时预测周六必须门禁回退，禁止工作日模式外推周末。"""
+    # 仅构造连续工作日（2024-07-01 周一 至 2024-07-12 周五）+ 目标周六 07-13
+    ts = pd.date_range(start="2024-07-01 00:00", end="2024-07-13 23:45", freq="15min")
+    df = pd.DataFrame({
+        "timestamp": ts,
+        "load_kw": np.where(ts.weekday >= 5, 500.0, 900.0),
+        "price_yuan_per_kwh": 0.65,
+        "ambient_temp_c": 26.0,
+    })
+    # 去掉 07-06/07-07 模拟 lag 后训练集无任何周末样本（仅 07-08..07-12 五个工作日）
+    agent = LoadForecastAgent(CONFIG, xgb_params={"n_estimators": 20, "max_depth": 3})
+    agent.train(df[df["timestamp"] < "2024-07-13"], test_days=0)
+    agent._train_weekend_rows = 0
+    res = agent.predict(df, "2024-07-13")
+    assert res.fallback_reason and "周末" in res.fallback_reason
+
+
+def test_naive_baseline_prefers_same_weekend_day():
+    """真实公开数据回归：周六半班(600kW)与周日休业(400kW)差异大，周末应优先匹配同星期几。"""
+    ts = pd.date_range(start="2018-01-06 00:00", end="2018-01-13 23:45", freq="15min")
+    loads = np.where(ts.weekday == 5, 600.0, np.where(ts.weekday == 6, 400.0, 900.0))
+    df = pd.DataFrame({"timestamp": ts, "load_kw": loads, "price_yuan_per_kwh": 0.65, "ambient_temp_c": 10.0})
+    pred_sat = NaiveBaselineForecaster().predict(df, "2018-01-13")
+    assert np.allclose(pred_sat, 600.0), f"周六应匹配上周六(600kW)，实际均值 {pred_sat.mean():.1f}"
