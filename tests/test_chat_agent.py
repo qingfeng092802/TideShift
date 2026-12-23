@@ -257,8 +257,9 @@ def test_astream_yields_only_model_deltas():
             self.additional_kwargs = {"reasoning_content": reasoning} if reasoning else {}
 
     class FakeExecutor:
-        async def astream(self, _inp, stream_mode=None):
+        async def astream(self, _inp, stream_mode=None, config=None):
             assert stream_mode == "messages", "端点依赖 messages 模式，改这里要一起改"
+            assert config and config.get("recursion_limit") == LLMAgent._max_steps
             yield Chunk("📊 能效报表：净收益 1567.82 元", "tool"), {}
             yield Chunk("", "ai", "先取报表再换算"), {}
             yield Chunk("今日", "ai"), {}

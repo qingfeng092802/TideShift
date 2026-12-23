@@ -40,6 +40,7 @@ from datetime import datetime
 from typing import Literal, Optional
 
 import auth as auth_mod  # JWT / Fernet / PBKDF2 见 backend/auth.py
+import errors as errors_mod  # 统一脱敏异常见 backend/errors.py
 import numpy as np
 import pandas as pd
 from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
@@ -637,13 +638,10 @@ def start_solve(force_recompute: bool = False):
                                    "label": "✅ 全部智能体执行完毕", "done": True, "warning": warn})
             _log.info("求解完成 key=%s 用时=%.2fs", ck[:8], time.time() - t0)
         except Exception as e:
-            import traceback
             _log.error("求解失败 key=%s: %s", ck[:8], e, exc_info=True)
             with s.lock:
                 if s.solve_epoch == epoch:
-                    s.progress.update({"running": False, "done": True,
-                                       "error": f"{type(e).__name__}: {e}",
-                                       "trace": traceback.format_exc()[-1500:]})
+                    s.progress.update(errors_mod.solve_error_payload(e))
                 elif s.progress.get("running"):
                     s.progress.update({"running": False, "done": True})
         finally:
@@ -846,7 +844,7 @@ except auth_mod.AuthConfigError as _auth_cfg_err:
 # /api/* 统一 JWT 认证（静态资源与登录、系统信息、存活/就绪探针豁免）
 _AUTH_EXEMPT = {"/api/auth/login", "/api/system-info", "/api/healthz", "/api/readyz"}
 # must_change=true 期间仅放行改密接口（此前只回传标志不做拦截，默认口令可直调全部 /api/*）
-_MUST_CHANGE_ALLOW = {"/api/auth/change-password"}
+_MUST_CHANGE_ALLOW = {"/api/auth/change-password", "/api/auth/logout"}
 # 自动文档路径——它们不在 /api/* 前缀下，必须显式纳入鉴权判定，否则未认证
 # 就能拿到全部端点签名（ENERGY_ENABLE_DOCS=1 时才真正挂载，见上面的开关）。
 _DOCS_PATHS = {"/docs", "/redoc", "/openapi.json", "/docs/oauth2-redirect"}
@@ -1011,6 +1009,15 @@ async def _jwt_auth_middleware(request: Request, call_next):
         if fp and fp != auth_mod.ua_fingerprint(request.headers.get("user-agent", "")):
             return JSONResponse({"detail": "登录环境已变化，请重新登录"}, status_code=401)
         sub = payload.get("sub", "")
+        # token_version 主动吊销校验：改密 / 登出 / 删改账户后旧 token 立即 401
+        if "tv" in payload:
+            cur_tv = AUTH.token_version_of(sub)
+            try:
+                tok_tv = int(payload["tv"])
+            except (TypeError, ValueError):
+                tok_tv = -1
+            if cur_tv is None or tok_tv != cur_tv:
+                return JSONResponse({"detail": "会话已失效，请重新登录"}, status_code=401)
         raw_role = payload.get("role")
         if raw_role:
             role = str(raw_role).strip().lower()
@@ -1735,7 +1742,11 @@ async def upload(request: Request, file: UploadFile = File(...)):
     except HTTPException:
         raise
     except Exception as e:
-        return JSONResponse({"ok": False, "msg": f"解析失败: {e}"}, status_code=400)
+        _log.warning("上传数据解析失败: %s", e, exc_info=True)
+        return JSONResponse(
+            {"ok": False, "msg": errors_mod.public_error_message(e, "数据解析失败，请检查 CSV 格式与字段")},
+            status_code=400,
+        )
 
 
 @app.delete("/api/upload", dependencies=[Depends(require_permission("upload_data"))])
@@ -2111,12 +2122,20 @@ def test_provider(req: ProviderTestReq):
             resp.read()
         return {"ok": True, "msg": f"连接成功（{time.time()-t0:.1f}s · {model}）"}
     except Exception as e:
-        detail = getattr(e, "read", lambda: b"")()
-        try:
-            detail = detail.decode("utf-8")[:160]
-        except Exception:
-            detail = ""
-        return {"ok": False, "msg": f"失败：{e} {detail}".strip()}
+        _log.warning("供应商连通性测试失败: %s", e)
+        if errors_mod.debug_enabled():
+            detail = getattr(e, "read", lambda: b"")()
+            try:
+                detail = detail.decode("utf-8")[:160]
+            except Exception:
+                detail = ""
+            return {"ok": False, "msg": f"失败：{e} {detail}".strip()}
+        code = getattr(e, "code", None)
+        if isinstance(code, int):
+            return {"ok": False, "msg": f"连接失败：远端返回 HTTP {code}"}
+        if isinstance(e, TimeoutError):
+            return {"ok": False, "msg": "连接超时，请检查 Base URL 与网络连通性"}
+        return {"ok": False, "msg": "连接失败，请检查 Base URL、API Key 与网络设置"}
 
 
 # ---------------- AI 解释 ----------------
@@ -2363,15 +2382,24 @@ def auth_login(req: LoginReq, request: Request):
         return JSONResponse({"ok": False, "detail": "用户名或密码错误"}, status_code=401)
     _login_record_success(gate_key)
     role = AUTH.role_of(req.username) or "viewer"
-    # token 绑定 User-Agent 指纹（sha256 前 16 hex），降低 XSS 窃取后的可用性
+    # token 绑定 User-Agent 指纹与 token_version（登出/改密/删改账户后立即失效）
     token = auth_mod.jwt_encode({
         "sub": req.username,
         "role": role,
+        "tv": AUTH.token_version_of(req.username) or 1,
         "ua_fp": auth_mod.ua_fingerprint(request.headers.get("user-agent", "")),
     })
     return {"ok": True, "token": token, "expires_in": 12 * 3600,
             "must_change": _user_must_change(req.username),
             "username": req.username, "role": role}
+
+
+@app.post("/api/auth/logout")
+def auth_logout(request: Request):
+    """主动登出：递增当前用户 token_version，立即吊销此前签发的 JWT。"""
+    target_user = str(getattr(request.state, "user", "") or AUTH.username)
+    AUTH.bump_token_version(target_user)
+    return {"ok": True, "msg": "已退出登录"}
 
 
 class ChangePwdReq(BaseModel):
@@ -2398,6 +2426,9 @@ def auth_change_password(req: ChangePwdReq, request: Request):
         # env 模式下口令由环境变量托管，应用内改密无意义——给出可执行的改法而不是 500
         # from e：保留原始异常链，排障时能看到是"哪种认证模式不支持改密"。
         raise HTTPException(400, str(e)) from e
+    except Exception as e:
+        _log.error("修改口令失败: %s", e, exc_info=True)
+        raise HTTPException(500, errors_mod.public_error_message(e, "修改口令失败，请查看服务端日志")) from e
     return {"ok": True, "msg": "口令已更新，请使用新口令重新登录"}
 
 

@@ -1208,10 +1208,14 @@ function mountThermalCharts(root, d) {
    ============================================================ */
 function renderDemandResponse(root, d) {
   root.innerHTML = `
-    <div class="page-title">需求响应管理</div>
-    <div class="page-subtitle">电网DR信号实时接入 · 三重可行性校验</div>
+    <div class="page-header">
+      <div>
+        <h1 class="large-title">需求响应管理</h1>
+        <div class="page-subtitle">电网DR信号实时接入 · 三重可行性校验</div>
+      </div>
+    </div>
 
-    <div class="chart-card" style="margin-top:16px;padding-bottom:12px;">
+    <div class="chart-card" style="padding-bottom:12px;">
       <div class="subtabs" style="margin-bottom:0;">
         <button class="subtab active" data-t="manual">${ico("bolt")} 手动触发</button>
         <button class="subtab" data-t="hist">${ico("clipboard")} 历史记录</button>
@@ -1951,8 +1955,12 @@ function _traceLevelNote(level) {
 async function renderTraces(root) {
   const seq = ++_traceSeq;
   root.innerHTML = `
-    <div class="page-title">运行追溯</div>
-    <div class="page-subtitle">每次求解 / 对话 / 解释 / 寻优的事件序列 · 只读</div>
+    <div class="page-header">
+      <div>
+        <h1 class="large-title">运行追溯</h1>
+        <div class="page-subtitle">每次求解 / 对话 / 解释 / 寻优的事件序列 · 只读</div>
+      </div>
+    </div>
     <div class="empty-state"><div class="ico">${ico("clock")}</div><div class="t">加载中…</div></div>`;
   let data;
   try {
@@ -1961,7 +1969,11 @@ async function renderTraces(root) {
     if (seq !== _traceSeq) return;
     if (e && e.status === 401) return;
     root.innerHTML = `
-      <div class="page-title">运行追溯</div>
+      <div class="page-header">
+        <div>
+          <h1 class="large-title">运行追溯</h1>
+        </div>
+      </div>
       <div class="empty-state"><div class="ico">${ico("warn")}</div><div class="t">追溯接口读取失败</div>
         <div class="d">${esc(e.message || "未知错误")}</div>
         <div style="margin-top:10px;"><button class="btn btn-sm" id="tr-retry">重试</button></div></div>`;
@@ -1977,10 +1989,14 @@ async function renderTraces(root) {
 
   const activeTraceTab = (State.routeQuery && State.routeQuery.tab === "ops") ? "ops" : "trace";
   root.innerHTML = `
-    <div class="page-title">运行追溯</div>
-    <div class="page-subtitle">链路事件瀑布与进阶运维校验 · 二级渐进披露</div>
+    <div class="page-header">
+      <div>
+        <h1 class="large-title">运行追溯</h1>
+        <div class="page-subtitle">链路事件瀑布与进阶运维校验 · 二级渐进披露</div>
+      </div>
+    </div>
 
-    <div class="subtabs" id="tr-subtabs" style="margin-top:14px;">
+    <div class="subtabs" id="tr-subtabs">
       <button class="subtab ${activeTraceTab === "trace" ? "active" : ""}" data-t="trace">${ico("receipt")} 链路追溯</button>
       <button class="subtab ${activeTraceTab === "ops" ? "active" : ""}" data-t="ops">${ico("bars")} 运维校验与寻优（v2.2–v3.0）</button>
     </div>
@@ -2316,8 +2332,12 @@ function renderSizingAndBilling(root) {
   const months = Array.from(new Set((State.boot.dates || []).map((d) => String(d).slice(0, 7)))).sort();
   const defMonth = months[0] || "2024-07";
   root.innerHTML = `
-    <div class="page-title">选型与对账</div>
-    <div class="page-subtitle">全年并发容量选型（MW/MWh · 保修吞吐耦合 · NPV/IRR/LCOS）与月度 Bid-to-Bill 守恒对账单</div>
+    <div class="page-header">
+      <div>
+        <h1 class="large-title">选型与对账</h1>
+        <div class="page-subtitle">全年并发容量选型（MW/MWh · 保修吞吐耦合 · NPV/IRR/LCOS）与月度 Bid-to-Bill 守恒对账单</div>
+      </div>
+    </div>
 
     <div class="section-title">${ico("money")} 规划期容量选型与 ROI 评估（v3.1）</div>
     <div class="panel-card" id="v31-sizing-card">

@@ -337,23 +337,31 @@ class LangGraphCoordinator:
             "enable_explanation": enable_explanation,
             "llm_credentials": llm_credentials,
         }
+        run_cfg = {"recursion_limit": 25}
         if progress_cb is None:
-            final_state = self.graph.invoke(initial_state)
+            final_state = self.graph.invoke(initial_state, config=run_cfg)
         else:
             final_state = None
-            for mode, payload in self.graph.stream(initial_state, stream_mode=["updates", "values"]):
-                if mode == "updates":
-                    for _node in (payload or {}):
-                        if _node == "__end__":
-                            continue
-                        try:
-                            progress_cb(_node)
-                        except Exception:
-                            pass
-                else:
-                    final_state = payload
+            try:
+                for mode, payload in self.graph.stream(
+                    initial_state, config=run_cfg, stream_mode=["updates", "values"]
+                ):
+                    if mode == "updates":
+                        for _node in (payload or {}):
+                            if _node == "__end__":
+                                continue
+                            try:
+                                progress_cb(_node)
+                            except Exception as _cb_err:
+                                log.debug("progress_cb 异常（已忽略）: %s", _cb_err)
+                    else:
+                        final_state = payload
+            except (TypeError, NotImplementedError) as _stream_err:
+                # 仅在图运行时不支持 stream 模式时回退 invoke，业务异常直接透传避免静默重跑
+                log.debug("graph.stream 不支持，回退 invoke: %s", _stream_err)
+                final_state = self.graph.invoke(initial_state, config=run_cfg)
             if final_state is None:
-                final_state = self.graph.invoke(initial_state)
+                final_state = self.graph.invoke(initial_state, config=run_cfg)
         self._last_state = final_state
         return final_state["report"]
 

@@ -18,6 +18,8 @@ import hmac
 import json
 import os
 import secrets
+import tempfile
+import threading
 import time
 from typing import Optional
 
@@ -82,13 +84,21 @@ def env_password() -> str:
 
 
 def _atomic_write(path: str, data: bytes):
-    d = os.path.dirname(path)
-    if d:
-        os.makedirs(d, exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "wb") as f:
-        f.write(data)
-    os.replace(tmp, path)
+    d = os.path.dirname(path) or "."
+    os.makedirs(d, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".auth-", suffix=".tmp", dir=d)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
     if not _harden_permissions(path):
         log.warning("无法把 %s 的访问权限收敛到当前用户（Windows 下应装/可用 icacls）。"
                     "该文件目前依赖所在目录的 ACL 保护。", path)
@@ -278,15 +288,20 @@ class AuthStore:
         用途：运维命令（重置口令 / 离线巡检）不该在过程中顺手造出一份随机口令——
         那会在控制台打印一个"看起来也像口令"的值，与真正的重置结果混淆。
         """
+        self._lock = threading.RLock()
+        self._env_token_versions: dict[str, int] = {}
         self.mode = auth_mode()
         self.path = os.path.join(_config_dir(), "auth.json")
-        if self.mode == "env":
-            self._state = self._load_env()
-        elif not auto_create and not os.path.exists(self.path):
-            # 无文件且不自动创建：给一份空壳，交由调用方显式 set_password 落盘
-            self._state = {"username": "admin", "salt": "", "hash": "", "must_change": False}
-        else:
-            self._state = self._load()
+        with self._lock:
+            if self.mode == "env":
+                self._state = self._load_env()
+            elif not auto_create and not os.path.exists(self.path):
+                # 无文件且不自动创建：给一份空壳，交由调用方显式 set_password 落盘
+                self._state = {
+                    "username": "admin", "salt": "", "hash": "", "must_change": False, "token_version": 1
+                }
+            else:
+                self._state = self._load()
 
     # ---------- env 模式 ----------
     def _load_env(self) -> dict:
@@ -407,11 +422,13 @@ class AuthStore:
         return d
 
     def _save(self):
-        _atomic_write(self.path, json.dumps(self._state, ensure_ascii=False, indent=2).encode())
+        with self._lock:
+            _atomic_write(self.path, json.dumps(self._state, ensure_ascii=False, indent=2).encode())
 
     @property
     def username(self) -> str:
-        return self._state.get("username", "admin")
+        with self._lock:
+            return self._state.get("username", "admin")
 
     def _users_map(self) -> dict:
         users = self._state.get("users")
@@ -421,27 +438,69 @@ class AuthStore:
         uname = (username or "").strip()
         if not uname:
             return None
-        if uname == self.username:
+        with self._lock:
+            if uname == self._state.get("username", "admin"):
+                return {
+                    "username": self._state.get("username", "admin"),
+                    "salt": self._state.get("salt", ""),
+                    "hash": self._state.get("hash", ""),
+                    "must_change": bool(self._state.get("must_change")),
+                    "role": "admin",
+                    "token_version": int(self._state.get("token_version", 1) or 1),
+                }
+            rec = self._users_map().get(uname)
+            if not isinstance(rec, dict):
+                return None
+            role = str(rec.get("role") or "viewer").strip().lower()
+            if role not in _VALID_ROLES:
+                role = "viewer"
             return {
-                "username": self.username,
-                "salt": self._state.get("salt", ""),
-                "hash": self._state.get("hash", ""),
-                "must_change": bool(self._state.get("must_change")),
-                "role": "admin",
+                "username": uname,
+                "salt": str(rec.get("salt") or ""),
+                "hash": str(rec.get("hash") or ""),
+                "must_change": bool(rec.get("must_change")),
+                "role": role,
+                "token_version": int(rec.get("token_version", 1) or 1),
             }
-        rec = self._users_map().get(uname)
-        if not isinstance(rec, dict):
+
+    def token_version_of(self, username: Optional[str]) -> Optional[int]:
+        """返回账户当前 token_version；账户不存在时返回 None（用于 JWT 立即吊销）。"""
+        uname = (username or "").strip()
+        if not uname:
             return None
-        role = str(rec.get("role") or "viewer").strip().lower()
-        if role not in _VALID_ROLES:
-            role = "viewer"
-        return {
-            "username": uname,
-            "salt": str(rec.get("salt") or ""),
-            "hash": str(rec.get("hash") or ""),
-            "must_change": bool(rec.get("must_change")),
-            "role": role,
-        }
+        with self._lock:
+            if self.password_managed_by_env:
+                if uname != self._state.get("username", "admin"):
+                    return None
+                return int(self._env_token_versions.get(uname, 1))
+            rec = self._user_record(uname)
+            return int(rec["token_version"]) if rec is not None else None
+
+    def bump_token_version(self, username: str) -> int:
+        """递增指定账户的 token_version 并持久化，使此前签发的 JWT 立即失效。"""
+        uname = (username or "").strip()
+        with self._lock:
+            if self.password_managed_by_env:
+                if uname != self._state.get("username", "admin"):
+                    return 0
+                new_tv = int(self._env_token_versions.get(uname, 1)) + 1
+                self._env_token_versions[uname] = new_tv
+                return new_tv
+            if uname == self._state.get("username", "admin"):
+                new_tv = int(self._state.get("token_version", 1) or 1) + 1
+                self._state["token_version"] = new_tv
+                self._save()
+                return new_tv
+            users = dict(self._users_map())
+            if uname not in users or not isinstance(users[uname], dict):
+                return 0
+            rec = dict(users[uname])
+            new_tv = int(rec.get("token_version", 1) or 1) + 1
+            rec["token_version"] = new_tv
+            users[uname] = rec
+            self._state["users"] = users
+            self._save()
+            return new_tv
 
     def role_of(self, username: Optional[str]) -> str:
         """返回账户角色；未知账户返回空串（由 RBAC fail-closed 拒绝）。"""
@@ -497,42 +556,48 @@ class AuthStore:
             raise AuthModeError(
                 "当前为 env 认证模式：口令由环境变量 ADMIN_INITIAL_PASSWORD 管理，"
                 "应用内改密不会生效。请修改该环境变量后重启服务。")
-        target = (username or self.username).strip()
         salt = secrets.token_bytes(16)
         pwd_hash = _hash_password(new_password, salt)
-        if target == self.username:
-            self._state.update({"salt": salt.hex(), "hash": pwd_hash, "must_change": False})
+        with self._lock:
+            target = (username or self._state.get("username", "admin")).strip()
+            if target == self._state.get("username", "admin"):
+                new_tv = int(self._state.get("token_version", 1) or 1) + 1
+                self._state.update({
+                    "salt": salt.hex(), "hash": pwd_hash, "must_change": False, "token_version": new_tv
+                })
+                self._save()
+                self._remove_initial_pwd_file()
+                return
+            users = dict(self._users_map())
+            if target not in users:
+                raise KeyError(f"用户不存在：{target}")
+            rec = dict(users[target])
+            new_tv = int(rec.get("token_version", 1) or 1) + 1
+            rec.update({"salt": salt.hex(), "hash": pwd_hash, "must_change": False, "token_version": new_tv})
+            users[target] = rec
+            self._state["users"] = users
             self._save()
-            self._remove_initial_pwd_file()
-            return
-        users = dict(self._users_map())
-        if target not in users:
-            raise KeyError(f"用户不存在：{target}")
-        rec = dict(users[target])
-        rec.update({"salt": salt.hex(), "hash": pwd_hash, "must_change": False})
-        users[target] = rec
-        self._state["users"] = users
-        self._save()
 
     def list_users(self) -> list:
         """返回脱敏后的账户清单（不含 salt / hash）。"""
-        out = [{
-            "username": self.username,
-            "role": "admin",
-            "must_change": bool(self._state.get("must_change")),
-            "primary": True,
-        }]
-        if not self.password_managed_by_env:
-            for uname in sorted(self._users_map()):
-                rec = self._user_record(uname)
-                if rec is not None:
-                    out.append({
-                        "username": uname,
-                        "role": rec["role"],
-                        "must_change": rec["must_change"],
-                        "primary": False,
-                    })
-        return out
+        with self._lock:
+            out = [{
+                "username": self._state.get("username", "admin"),
+                "role": "admin",
+                "must_change": bool(self._state.get("must_change")),
+                "primary": True,
+            }]
+            if not self.password_managed_by_env:
+                for uname in sorted(self._users_map()):
+                    rec = self._user_record(uname)
+                    if rec is not None:
+                        out.append({
+                            "username": uname,
+                            "role": rec["role"],
+                            "must_change": rec["must_change"],
+                            "primary": False,
+                        })
+            return out
 
     def upsert_user(self, username: str, password: str, role: str, must_change: bool = False) -> dict:
         """新增或更新 RBAC 子账号（仅 persistent 模式）。"""
@@ -541,23 +606,27 @@ class AuthStore:
         uname = (username or "").strip()
         if not uname or len(uname) > 64:
             raise ValueError("用户名长度须在 1~64 之间")
-        if uname == self.username:
-            raise ValueError("主管理员账号请使用改密接口修改，不可在此覆盖角色")
         r = (role or "").strip().lower()
         if r not in _VALID_ROLES:
             raise ValueError(f"非法角色 {role!r}，可选：{_VALID_ROLES}")
         if len(password or "") < 8:
             raise ValueError("口令至少 8 位")
         salt = secrets.token_bytes(16)
-        users = dict(self._users_map())
-        users[uname] = {
-            "salt": salt.hex(),
-            "hash": _hash_password(password, salt),
-            "role": r,
-            "must_change": bool(must_change),
-        }
-        self._state["users"] = users
-        self._save()
+        with self._lock:
+            if uname == self._state.get("username", "admin"):
+                raise ValueError("主管理员账号请使用改密接口修改，不可在此覆盖角色")
+            users = dict(self._users_map())
+            prev = users.get(uname)
+            prev_tv = int(prev.get("token_version", 1) or 1) if isinstance(prev, dict) else 0
+            users[uname] = {
+                "salt": salt.hex(),
+                "hash": _hash_password(password, salt),
+                "role": r,
+                "must_change": bool(must_change),
+                "token_version": prev_tv + 1,
+            }
+            self._state["users"] = users
+            self._save()
         return {"username": uname, "role": r, "must_change": bool(must_change), "primary": False}
 
     def delete_user(self, username: str) -> bool:
@@ -565,12 +634,13 @@ class AuthStore:
         if self.password_managed_by_env:
             raise AuthModeError("当前为 env 认证模式，不支持应用内管理多用户。")
         uname = (username or "").strip()
-        if uname == self.username:
-            raise ValueError("禁止删除主管理员账号")
-        users = dict(self._users_map())
-        if uname not in users:
-            return False
-        users.pop(uname)
-        self._state["users"] = users
-        self._save()
-        return True
+        with self._lock:
+            if uname == self._state.get("username", "admin"):
+                raise ValueError("禁止删除主管理员账号")
+            users = dict(self._users_map())
+            if uname not in users:
+                return False
+            users.pop(uname)
+            self._state["users"] = users
+            self._save()
+            return True

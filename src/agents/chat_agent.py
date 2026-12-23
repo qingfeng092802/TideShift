@@ -598,6 +598,7 @@ class LLMAgent:
 
     # 供 API 层透传的模式标识（"rule" | "llm"）
     mode = "llm"
+    _max_steps = 12
 
     def __init__(self, tools: SchedulingTools, api_key: str, base_url: Optional[str] = None,
                  model: str = "gpt-4o-mini", params: Optional[Dict[str, Any]] = None):
@@ -728,7 +729,9 @@ class LLMAgent:
     def respond(self, user_input: str) -> str:
         try:
             result = self.executor.invoke(
-                {"messages": [{"role": "user", "content": user_input}]})
+                {"messages": [{"role": "user", "content": user_input}]},
+                config={"recursion_limit": self._max_steps},
+            )
             return result["messages"][-1].content
         except Exception as e:
             return f"LLM调用出错：{str(e)[:200]}\n你可以检查API Key是否正确，或切换到规则模式。"
@@ -747,6 +750,7 @@ class LLMAgent:
         """
         async for chunk, _meta in self.executor.astream(
             {"messages": [{"role": "user", "content": user_input}]},
+            config={"recursion_limit": self._max_steps},
             stream_mode="messages",
         ):
             if _is_tool_chunk(chunk):
