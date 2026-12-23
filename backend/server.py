@@ -3096,6 +3096,144 @@ def export_bill(
     )
 
 
+# ================= v3.2 收益叠加与碳感知 Pareto =================
+class MarketStackReq(BaseModel):
+    date: Optional[str] = None
+    reg_base: float = Field(default=0.12, ge=0.0, le=5.0)
+    up_base: float = Field(default=0.06, ge=0.0, le=5.0)
+    down_base: float = Field(default=0.04, ge=0.0, le=5.0)
+    reserve_duration_h: float = Field(default=0.5, gt=0.0, le=4.0)
+    enable_carbon: bool = False
+    carbon_price_yuan_per_kg: float = Field(default=0.5, ge=0.0, le=50.0)
+
+
+@app.post("/api/market/stack", dependencies=[Depends(require_permission("trigger_solve"))])
+def market_stack(req: MarketStackReq, request: Request):
+    from src.agents.storage_optimization_agent import StorageOptimizationAgent
+    from src.models.market_profiles import generate_ancillary_prices, generate_carbon_intensity_profile
+
+    s = _sess()
+    with s.lock:
+        date = req.date or s.selected_date or s.default_date()
+        df = s.df.copy()
+        p = dict(s.params)
+    target_date = pd.to_datetime(date).date()
+    day = df[df["timestamp"].dt.date == target_date].sort_values("timestamp")
+    if len(day) < 4:
+        raise HTTPException(400, f"日期 {date} 数据不足（{len(day)} 点）")
+
+    prices = day["price_yuan_per_kwh"].to_numpy(dtype=float)
+    ambients = day["ambient_temp_c"].to_numpy(dtype=float)
+    loads = day["load_kw"].to_numpy(dtype=float)
+    anc_prices = generate_ancillary_prices(
+        day["timestamp"], reg_base=req.reg_base, up_base=req.up_base, down_base=req.down_base,
+    )
+    carbon_int = generate_carbon_intensity_profile(day["timestamp"])
+    cfg = replace(
+        CONFIG,
+        battery=replace(
+            CONFIG.battery,
+            soc_min=p["soc_min"] / 100.0,
+            soc_max=p["soc_max"] / 100.0,
+            rated_power_kw=p["rated_power"],
+            num_steps=len(day),
+        ),
+        ancillary=replace(CONFIG.ancillary, reserve_duration_h=req.reserve_duration_h),
+    )
+    opt = StorageOptimizationAgent(cfg)
+    t0 = time.perf_counter()
+    base_res = opt.optimize(
+        price_profile=prices, ambient_temp_profile=ambients, load_profile_kw=loads,
+        carbon_intensity_profile=carbon_int,
+    )
+    stack_res = opt.optimize(
+        price_profile=prices,
+        ambient_temp_profile=ambients,
+        load_profile_kw=loads,
+        enable_ancillary=True,
+        ancillary_prices=anc_prices,
+        carbon_intensity_profile=carbon_int,
+        carbon_price_yuan_per_kg=req.carbon_price_yuan_per_kg if req.enable_carbon else 0.0,
+    )
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    dt = cfg.battery.time_step_hours
+    r_up = stack_res.reserve_up_kw if stack_res.reserve_up_kw is not None else np.zeros(len(day))
+    r_dn = stack_res.reserve_down_kw if stack_res.reserve_down_kw is not None else np.zeros(len(day))
+    r_reg = stack_res.reserve_reg_kw if stack_res.reserve_reg_kw is not None else np.zeros(len(day))
+    reg_rev = float(np.sum(r_reg * anc_prices["reg"] * dt))
+    up_rev = float(np.sum(r_up * anc_prices["up"] * dt))
+    dn_rev = float(np.sum(r_dn * anc_prices["down"] * dt))
+    _audit_safe(str(getattr(request.state, "user", "session")), "market_stack", {
+        "date": date, "net_gain": round(stack_res.net_revenue_yuan - base_res.net_revenue_yuan, 2),
+    })
+    return {
+        "ok": True,
+        "date": date,
+        "solve_ms": round(elapsed_ms, 1),
+        "base_net_yuan": base_res.net_revenue_yuan,
+        "stacked_net_yuan": stack_res.net_revenue_yuan,
+        "uplift_yuan": round(stack_res.net_revenue_yuan - base_res.net_revenue_yuan, 2),
+        "arbitrage_yuan": stack_res.arbitrage_revenue_yuan,
+        "ancillary_yuan": stack_res.ancillary_revenue_yuan,
+        "reg_rev_yuan": round(reg_rev, 2),
+        "up_rev_yuan": round(up_rev, 2),
+        "down_rev_yuan": round(dn_rev, 2),
+        "degradation_yuan": stack_res.degradation_cost_yuan,
+        "reg_deg_yuan": stack_res.expected_reg_deg_yuan,
+        "carbon_emission_kg": stack_res.carbon_emission_kg,
+        "base_carbon_kg": base_res.carbon_emission_kg,
+        "net_power_kw": [round(float(x), 1) for x in stack_res.net_power_kw],
+        "reserve_up_kw": [round(float(x), 1) for x in r_up],
+        "reserve_down_kw": [round(float(x), 1) for x in r_dn],
+        "reserve_reg_kw": [round(float(x), 1) for x in r_reg],
+    }
+
+
+class CarbonParetoReq(BaseModel):
+    date: Optional[str] = None
+    lambdas: list[float] = Field(default_factory=lambda: [0.0, 0.2, 0.5, 1.0, 2.0, 5.0])
+
+
+@app.post("/api/carbon/pareto", dependencies=[Depends(require_permission("trigger_solve"))])
+def carbon_pareto(req: CarbonParetoReq):
+    from src.agents.storage_optimization_agent import StorageOptimizationAgent, compute_carbon_pareto
+    from src.models.market_profiles import generate_carbon_intensity_profile
+
+    if not (2 <= len(req.lambdas) <= 10):
+        raise HTTPException(422, "lambdas 长度须在 2~10 之间")
+    s = _sess()
+    with s.lock:
+        date = req.date or s.selected_date or s.default_date()
+        df = s.df.copy()
+        p = dict(s.params)
+    target_date = pd.to_datetime(date).date()
+    day = df[df["timestamp"].dt.date == target_date].sort_values("timestamp")
+    if len(day) < 4:
+        raise HTTPException(400, f"日期 {date} 数据不足（{len(day)} 点）")
+
+    cfg = replace(
+        CONFIG,
+        battery=replace(
+            CONFIG.battery,
+            soc_min=p["soc_min"] / 100.0,
+            soc_max=p["soc_max"] / 100.0,
+            rated_power_kw=p["rated_power"],
+            num_steps=len(day),
+        ),
+    )
+    opt = StorageOptimizationAgent(cfg)
+    pts = compute_carbon_pareto(
+        opt,
+        price_profile=day["price_yuan_per_kwh"].to_numpy(dtype=float),
+        carbon_intensity_profile=generate_carbon_intensity_profile(day["timestamp"]),
+        ambient_temp_profile=day["ambient_temp_c"].to_numpy(dtype=float),
+        load_profile_kw=day["load_kw"].to_numpy(dtype=float),
+        lambdas=req.lambdas,
+        mip_gap=0.005,
+    )
+    return {"ok": True, "date": date, "points": pts}
+
+
 # 静态前端
 # 显式白名单静态文件扩展名——此前整个 web 目录无条件挂载，一旦部署时
 # 误将 config/、.solve_cache/ 等敏感目录放入 web/，任意文件可被 GET 拉取。

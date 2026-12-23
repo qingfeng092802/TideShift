@@ -86,6 +86,7 @@ def reconcile_month_bill(
     dr_penalty_yuan: float = 0.0,
     ancillary_net_yuan: float = 0.0,
     hvac_cost_yuan: float = 0.0,
+    enable_ancillary: bool = False,
     max_workers: int = 8,
 ) -> MonthlyBillReport:
     """并发求解某月全部日期并生成严格闭合的 Bid-to-Bill 月度对账单。"""
@@ -110,11 +111,18 @@ def reconcile_month_bill(
         prices = g["price_yuan_per_kwh"].to_numpy(dtype=float)
         amb = g["ambient_temp_c"].to_numpy(dtype=float)
         opt = StorageOptimizationAgent(c)
+        anc_prices = None
+        if enable_ancillary:
+            from src.models.market_profiles import generate_ancillary_prices
+
+            anc_prices = generate_ancillary_prices(g["timestamp"])
         res = opt.optimize(
             price_profile=prices,
             ambient_temp_profile=amb,
             load_profile_kw=loads if optimize_demand else None,
             optimize_demand=optimize_demand,
+            enable_ancillary=enable_ancillary,
+            ancillary_prices=anc_prices,
         )
         return d, loads, prices, res
 
@@ -126,6 +134,7 @@ def reconcile_month_bill(
     no_stor_energy = 0.0
     with_stor_imp = 0.0
     exp_rev = 0.0
+    anc_auto = 0.0
     deg_total = 0.0
     no_stor_peak = 0.0
     with_stor_peak = 0.0
@@ -137,7 +146,8 @@ def reconcile_month_bill(
         day_base = float(np.sum(loads * prices * dt))
         day_imp = float(np.sum(g_imp * prices * dt))
         day_exp = float(np.sum(g_exp * 0.0 * dt))
-        day_deg = float(res.degradation_cost_yuan)
+        day_deg = float(res.degradation_cost_yuan) + float(res.expected_reg_deg_yuan)
+        anc_auto += float(res.ancillary_revenue_yuan) - float(res.deviation_penalty_yuan)
         p_no = float(np.max(loads))
         p_with = float(np.max(g_imp))
 
@@ -169,7 +179,7 @@ def reconcile_month_bill(
     bc_no = basic_charge(no_stor_peak, cfg=c.demand).charge_yuan
     bc_with = basic_charge(with_stor_peak, cfg=c.demand).charge_yuan
     dr_net = float(dr_subsidy_yuan) - float(dr_penalty_yuan)
-    anc_net = float(ancillary_net_yuan)
+    anc_net = float(ancillary_net_yuan) + anc_auto
     hvac_cost = float(hvac_cost_yuan)
 
     total_no = no_stor_energy + bc_no

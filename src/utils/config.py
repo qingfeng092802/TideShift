@@ -187,6 +187,27 @@ class WarrantyConfig:
 
 
 @dataclass(frozen=True)
+class AncillaryMarketConfig:
+    """辅助服务与现货偏差考核配置（Phase 3.3 收益叠加，默认关闭）。"""
+    enable_ancillary: bool = False
+    reg_price_yuan_per_kw_h: float = 0.0
+    up_reserve_price_yuan_per_kw_h: float = 0.0
+    down_reserve_price_yuan_per_kw_h: float = 0.0
+    reserve_duration_h: float = 0.5
+    reg_throughput_alpha: float = 0.5
+    reg_expected_deg_factor: float = 0.15
+    deviation_deadband_ratio: float = 0.05
+    deviation_penalty_yuan_per_kwh: float = 0.0
+
+
+@dataclass(frozen=True)
+class CarbonConfig:
+    """碳感知双目标优化配置（Phase 3.3，默认内部碳价 0 关闭）。"""
+    carbon_price_yuan_per_kg: float = 0.0
+    default_intensity_kg_per_kwh: float = 0.53
+
+
+@dataclass(frozen=True)
 class SystemConfig:
     """系统总配置"""
     battery: BatteryConfig = field(default_factory=BatteryConfig)
@@ -196,6 +217,8 @@ class SystemConfig:
     pv: PVConfig = field(default_factory=PVConfig)
     transformer: TransformerConfig = field(default_factory=TransformerConfig)
     warranty: WarrantyConfig = field(default_factory=WarrantyConfig)
+    ancillary: AncillaryMarketConfig = field(default_factory=AncillaryMarketConfig)
+    carbon: CarbonConfig = field(default_factory=CarbonConfig)
     deferrable_loads: Tuple[DeferrableLoadConfig, ...] = ()
 
     # 环境温度（夏季典型日，96点）

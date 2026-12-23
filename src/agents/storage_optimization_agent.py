@@ -94,16 +94,29 @@ class ScheduleResult:
     grid_import_kw: Optional[np.ndarray] = None
     grid_export_kw: Optional[np.ndarray] = None
     deferrable_schedule_kw: Optional[np.ndarray] = None
+    # Phase 3.3：辅助服务收益叠加、现货偏差考核与碳感知输出（默认关闭）
+    ancillary_revenue_yuan: float = 0.0
+    expected_reg_deg_yuan: float = 0.0
+    deviation_penalty_yuan: float = 0.0
+    carbon_cost_yuan: float = 0.0
+    carbon_emission_kg: float = 0.0
+    reserve_up_kw: Optional[np.ndarray] = None
+    reserve_down_kw: Optional[np.ndarray] = None
+    reserve_reg_kw: Optional[np.ndarray] = None
 
 
 @dataclass
 class _SolveExtras:
-    """Phase 3.1 微网附加解（未启用时全部为 None）。"""
+    """Phase 3.1/3.3 附加解（未启用时全部为 None）。"""
     grid_import_kw: Optional[np.ndarray] = None
     grid_export_kw: Optional[np.ndarray] = None
     pv_curtail_kw: Optional[np.ndarray] = None
     deferrable_kw: Optional[np.ndarray] = None
     deferrable_unserved_kwh: float = 0.0
+    r_up_kw: Optional[np.ndarray] = None
+    r_dn_kw: Optional[np.ndarray] = None
+    r_reg_kw: Optional[np.ndarray] = None
+    dev_exc_kw: Optional[np.ndarray] = None
 
 
 @dataclass
@@ -141,6 +154,20 @@ class _ProblemInputs:
     export_limit_kw: float = 0.0
     curtail_penalty: float = 0.0
     grid_mutex_steps: Tuple[int, ...] = ()
+    # Phase 3.3：收益叠加、偏差考核与碳感知
+    use_ancillary: bool = False
+    anc_up_price: Optional[np.ndarray] = None
+    anc_dn_price: Optional[np.ndarray] = None
+    anc_reg_price: Optional[np.ndarray] = None
+    reserve_duration_h: float = 0.5
+    reg_throughput_alpha: float = 0.5
+    reg_expected_deg_factor: float = 0.15
+    use_deviation: bool = False
+    da_commitment_kw: Optional[np.ndarray] = None
+    deviation_deadband_ratio: float = 0.05
+    deviation_penalty_yuan_per_kwh: float = 0.0
+    carbon_intensity: Optional[np.ndarray] = None
+    carbon_price_yuan_per_kg: float = 0.0
 
 
 def _fixed_soc_decomp(
@@ -207,6 +234,13 @@ class StorageOptimizationAgent:
         allow_export: Optional[bool] = None,
         export_limit_kw: Optional[float] = None,
         curtail_penalty_yuan_per_kwh: Optional[float] = None,
+        enable_ancillary: Optional[bool] = None,
+        ancillary_prices: Optional[Dict[str, np.ndarray]] = None,
+        da_commitment_kw: Optional[np.ndarray] = None,
+        deviation_penalty_yuan_per_kwh: Optional[float] = None,
+        deviation_deadband_ratio: Optional[float] = None,
+        carbon_intensity_profile: Optional[np.ndarray] = None,
+        carbon_price_yuan_per_kg: Optional[float] = None,
     ) -> ScheduleResult:
         """执行储能日优化调度，返回 ScheduleResult。"""
         inp = self._prepare_inputs(
@@ -228,6 +262,13 @@ class StorageOptimizationAgent:
             allow_export=allow_export,
             export_limit_kw=export_limit_kw,
             curtail_penalty_yuan_per_kwh=curtail_penalty_yuan_per_kwh,
+            enable_ancillary=enable_ancillary,
+            ancillary_prices=ancillary_prices,
+            da_commitment_kw=da_commitment_kw,
+            deviation_penalty_yuan_per_kwh=deviation_penalty_yuan_per_kwh,
+            deviation_deadband_ratio=deviation_deadband_ratio,
+            carbon_intensity_profile=carbon_intensity_profile,
+            carbon_price_yuan_per_kg=carbon_price_yuan_per_kg,
             time_limit_s=time_limit_s,
             mip_gap=mip_gap,
         )
@@ -292,6 +333,13 @@ class StorageOptimizationAgent:
         allow_export: Optional[bool],
         export_limit_kw: Optional[float],
         curtail_penalty_yuan_per_kwh: Optional[float],
+        enable_ancillary: Optional[bool],
+        ancillary_prices: Optional[Dict[str, np.ndarray]],
+        da_commitment_kw: Optional[np.ndarray],
+        deviation_penalty_yuan_per_kwh: Optional[float],
+        deviation_deadband_ratio: Optional[float],
+        carbon_intensity_profile: Optional[np.ndarray],
+        carbon_price_yuan_per_kg: Optional[float],
         time_limit_s: int,
         mip_gap: float,
     ) -> _ProblemInputs:
@@ -338,6 +386,8 @@ class StorageOptimizationAgent:
             and transformer_limit_kw is None
             and not self.cfg.transformer.enable_dynamic_capacity
             and not (allow_export if allow_export is not None else self.cfg.pv.allow_export)
+            and not (enable_ancillary if enable_ancillary is not None else self.cfg.ancillary.enable_ancillary)
+            and carbon_intensity_profile is None
             and (demand_cap_kw is None) != (load_profile_kw is None)
         ):
             raise ValueError(
@@ -500,7 +550,66 @@ class StorageOptimizationAgent:
             else:
                 exp_price_arr = np.full(n, float(pv_cfg.feed_in_tariff_yuan_per_kwh), dtype=float)
             if eff_exp_lim > 0.0:
-                grid_mutex = tuple(t for t in range(n) if exp_price_arr[t] >= price[t] - 1e-9)
+                grid_mutex = tuple(
+                    t for t in range(n) if exp_price_arr[t] >= price[t] - 1e-9 or price[t] < 0.0
+                )
+
+        # Phase 3.3：辅助服务、现货偏差考核与碳感知校验
+        anc_cfg = self.cfg.ancillary
+        use_anc = bool(anc_cfg.enable_ancillary if enable_ancillary is None else enable_ancillary)
+        anc_up = anc_dn = anc_reg = None
+        if use_anc:
+            def _norm_anc(key: str, default_val: float) -> np.ndarray:
+                raw = ancillary_prices.get(key) if ancillary_prices is not None else None
+                if raw is None:
+                    return np.full(n, float(default_val), dtype=float)
+                a = np.asarray(raw, dtype=float)
+                if a.ndim != 1 or a.size != n or not np.isfinite(a).all() or np.any(a < 0.0):
+                    raise ValueError(f"ancillary_prices[{key!r}] 须为长度 {n} 的非负有限数组")
+                return a
+
+            anc_up = _norm_anc("up", anc_cfg.up_reserve_price_yuan_per_kw_h)
+            anc_dn = _norm_anc("down", anc_cfg.down_reserve_price_yuan_per_kw_h)
+            anc_reg = _norm_anc("reg", anc_cfg.reg_price_yuan_per_kw_h)
+
+        dev_pen = float(
+            anc_cfg.deviation_penalty_yuan_per_kwh
+            if deviation_penalty_yuan_per_kwh is None
+            else deviation_penalty_yuan_per_kwh
+        )
+        dev_db = float(
+            anc_cfg.deviation_deadband_ratio
+            if deviation_deadband_ratio is None
+            else deviation_deadband_ratio
+        )
+        if not math.isfinite(dev_pen) or dev_pen < 0.0:
+            raise ValueError(f"deviation_penalty_yuan_per_kwh 须非负，收到 {dev_pen!r}")
+        if not math.isfinite(dev_db) or dev_db < 0.0:
+            raise ValueError(f"deviation_deadband_ratio 须非负，收到 {dev_db!r}")
+        da_arr: Optional[np.ndarray] = None
+        use_dev = False
+        if da_commitment_kw is not None:
+            da_tmp = np.asarray(da_commitment_kw, dtype=float)
+            if da_tmp.ndim != 1 or da_tmp.size != n or not np.isfinite(da_tmp).all():
+                raise ValueError(f"da_commitment_kw 须为长度 {n} 的有限一维数组")
+            if dev_pen > 0.0:
+                da_arr = da_tmp
+                use_dev = True
+
+        c_cfg = self.cfg.carbon
+        c_price = float(
+            c_cfg.carbon_price_yuan_per_kg
+            if carbon_price_yuan_per_kg is None
+            else carbon_price_yuan_per_kg
+        )
+        if not math.isfinite(c_price) or c_price < 0.0:
+            raise ValueError(f"carbon_price_yuan_per_kg 须非负，收到 {c_price!r}")
+        c_int: Optional[np.ndarray] = None
+        if carbon_intensity_profile is not None:
+            ci = np.asarray(carbon_intensity_profile, dtype=float)
+            if ci.ndim != 1 or ci.size != n or not np.isfinite(ci).all() or np.any(ci < 0.0):
+                raise ValueError(f"carbon_intensity_profile 须为长度 {n} 的非负有限一维数组")
+            c_int = ci
 
         return _ProblemInputs(
             price=price,
@@ -534,6 +643,19 @@ class StorageOptimizationAgent:
             export_limit_kw=eff_exp_lim,
             curtail_penalty=curt_pen,
             grid_mutex_steps=grid_mutex,
+            use_ancillary=use_anc,
+            anc_up_price=anc_up,
+            anc_dn_price=anc_dn,
+            anc_reg_price=anc_reg,
+            reserve_duration_h=float(anc_cfg.reserve_duration_h),
+            reg_throughput_alpha=float(anc_cfg.reg_throughput_alpha),
+            reg_expected_deg_factor=float(anc_cfg.reg_expected_deg_factor),
+            use_deviation=use_dev,
+            da_commitment_kw=da_arr,
+            deviation_deadband_ratio=dev_db,
+            deviation_penalty_yuan_per_kwh=dev_pen,
+            carbon_intensity=c_int,
+            carbon_price_yuan_per_kg=c_price,
         )
 
     # ------------------------------------------------------------------ #
@@ -651,6 +773,22 @@ class StorageOptimizationAgent:
                 idx_z_grid[t] = off
                 off += 1
 
+        # Phase 3.3：辅助服务备用变量与现货偏差 epigraph 变量（均连续，0 新增二进制）
+        idx_r_up: List[int] = []
+        idx_r_dn: List[int] = []
+        idx_r_reg: List[int] = []
+        if inp.use_ancillary:
+            idx_r_up = list(range(off, off + n))
+            off += n
+            idx_r_dn = list(range(off, off + n))
+            off += n
+            idx_r_reg = list(range(off, off + n))
+            off += n
+        idx_dev_exc: List[int] = []
+        if inp.use_deviation:
+            idx_dev_exc = list(range(off, off + n))
+            off += n
+
         nvar = off
         col_lb = np.zeros(nvar, dtype=float)
         col_ub = np.full(nvar, inf, dtype=float)
@@ -697,6 +835,33 @@ class StorageOptimizationAgent:
             avg_coeff = float(np.mean(list(cfg.degradation_coeff.values())))
             col_cost[idx_pc] -= dt * eta_c * avg_coeff * unit_cost
             col_cost[idx_pd] -= (dt / eta_d) * avg_coeff * unit_cost
+
+        # Phase 3.3：辅助服务目标、现货偏差惩罚与碳感知成本
+        avg_deg_coeff = float(np.mean(list(cfg.degradation_coeff.values())))
+        reg_deg_per_kw = (
+            inp.reg_expected_deg_factor * dt * avg_deg_coeff * unit_cost
+            if include_degradation_cost
+            else 0.0
+        )
+        if inp.use_ancillary:
+            col_ub[idx_r_up] = pmax
+            col_ub[idx_r_dn] = pmax
+            col_ub[idx_r_reg] = pmax
+            if inp.anc_up_price is not None:
+                col_cost[idx_r_up] = inp.anc_up_price * dt
+            if inp.anc_dn_price is not None:
+                col_cost[idx_r_dn] = inp.anc_dn_price * dt
+            if inp.anc_reg_price is not None:
+                col_cost[idx_r_reg] = inp.anc_reg_price * dt - reg_deg_per_kw
+        if inp.use_deviation:
+            col_cost[idx_dev_exc] = -inp.deviation_penalty_yuan_per_kwh * dt
+        if inp.carbon_price_yuan_per_kg > 0.0 and inp.carbon_intensity is not None:
+            c_term = inp.carbon_price_yuan_per_kg * inp.carbon_intensity * dt
+            if inp.use_microgrid:
+                col_cost[idx_g_imp] -= c_term
+            else:
+                col_cost[idx_pc] -= c_term
+                col_cost[idx_pd] += c_term
 
         col_lb[idx_soc] = cfg.soc_min
         col_ub[idx_soc] = cfg.soc_max
@@ -848,6 +1013,22 @@ class StorageOptimizationAgent:
                 if use_dem_epigraph and idx_d_new is not None and inp.load_arr is not None:
                     add_row(float(inp.load_arr[t]), inf, [idx_d_new, idx_pc[t], idx_pd[t]], [1.0, -1.0, 1.0])
 
+            # Phase 3.3：辅助服务功率包络与 SOC 余量硬耦合
+            if inp.use_ancillary:
+                c_up = inp.reserve_duration_h / (eta_d * cap)
+                c_dn = inp.reserve_duration_h * eta_c / cap
+                alpha = inp.reg_throughput_alpha
+                add_row(-inf, pmax, [idx_pd[t], idx_pc[t], idx_r_up[t], idx_r_reg[t]], [1.0, -1.0, 1.0, 1.0])
+                add_row(-inf, pmax, [idx_pc[t], idx_pd[t], idx_r_dn[t], idx_r_reg[t]], [1.0, -1.0, 1.0, 1.0])
+                add_row(cfg.soc_min, inf, [idx_soc[t], idx_r_up[t], idx_r_reg[t]], [1.0, -c_up, -c_up * alpha])
+                add_row(-inf, cfg.soc_max, [idx_soc[t], idx_r_dn[t], idx_r_reg[t]], [1.0, c_dn, c_dn * alpha])
+            # Phase 3.3：现货日前/实时偏差考核死区 epigraph
+            if inp.use_deviation and inp.da_commitment_kw is not None:
+                da_t = float(inp.da_commitment_kw[t])
+                db_t = inp.deviation_deadband_ratio * abs(da_t)
+                add_row(-inf, da_t + db_t, [idx_pd[t], idx_pc[t], idx_dev_exc[t]], [1.0, -1.0, -1.0])
+                add_row(-inf, -da_t + db_t, [idx_pc[t], idx_pd[t], idx_dev_exc[t]], [1.0, -1.0, -1.0])
+
         if inp.use_microgrid:
             for k, dl in enumerate(inp.deferrable_loads):
                 c_dl = list(idx_p_def[k].values())
@@ -960,6 +1141,12 @@ class StorageOptimizationAgent:
                 deferrable_kw=def_kw,
                 deferrable_unserved_kwh=float(unserved),
             )
+        if inp.use_ancillary:
+            extras.r_up_kw = np.maximum(sol[idx_r_up], 0.0)
+            extras.r_dn_kw = np.maximum(sol[idx_r_dn], 0.0)
+            extras.r_reg_kw = np.maximum(sol[idx_r_reg], 0.0)
+        if inp.use_deviation:
+            extras.dev_exc_kw = np.maximum(sol[idx_dev_exc], 0.0)
         return charge_p, discharge_p, soc_val, float(deg_obj), status_str, time_limit_hit, extras
 
     # ------------------------------------------------------------------ #
@@ -1097,7 +1284,49 @@ class StorageOptimizationAgent:
                 o_mtd = max(0.0, inp.month_to_date_peak_kw - inp.demand_band_kw)
                 dem_expr = inp.demand_weight * inp.demand_over_mult * inp.demand_price * (o_new_var - o_mtd)
 
-        prob += arb_expr + dr_expr - deg_expr - dem_expr
+        # Phase 3.3：PuLP 同源辅助服务 / 偏差考核 / 碳感知
+        anc_expr: object = 0
+        R_up: List[Any] = []
+        R_dn: List[Any] = []
+        R_reg: List[Any] = []
+        avg_deg_coeff = float(np.mean(list(cfg.degradation_coeff.values())))
+        reg_deg_per_kw = (
+            inp.reg_expected_deg_factor * dt * avg_deg_coeff * unit_cost
+            if include_degradation_cost
+            else 0.0
+        )
+        if inp.use_ancillary:
+            R_up = [pulp.LpVariable(f"R_up_{t}", lowBound=0, upBound=pmax) for t in range(n)]
+            R_dn = [pulp.LpVariable(f"R_dn_{t}", lowBound=0, upBound=pmax) for t in range(n)]
+            R_reg = [pulp.LpVariable(f"R_reg_{t}", lowBound=0, upBound=pmax) for t in range(n)]
+            p_up = inp.anc_up_price if inp.anc_up_price is not None else np.zeros(n)
+            p_dn = inp.anc_dn_price if inp.anc_dn_price is not None else np.zeros(n)
+            p_reg = inp.anc_reg_price if inp.anc_reg_price is not None else np.zeros(n)
+            anc_expr = pulp.lpSum([
+                R_up[t] * float(p_up[t]) * dt
+                + R_dn[t] * float(p_dn[t]) * dt
+                + R_reg[t] * (float(p_reg[t]) * dt - reg_deg_per_kw)
+                for t in range(n)
+            ])
+        dev_expr: object = 0
+        dev_exc: List[Any] = []
+        if inp.use_deviation:
+            dev_exc = [pulp.LpVariable(f"dev_exc_{t}", lowBound=0) for t in range(n)]
+            dev_expr = pulp.lpSum([dev_exc[t] * inp.deviation_penalty_yuan_per_kwh * dt for t in range(n)])
+        carbon_expr: object = 0
+        if inp.carbon_price_yuan_per_kg > 0.0 and inp.carbon_intensity is not None:
+            if inp.use_microgrid:
+                carbon_expr = pulp.lpSum([
+                    mg_g_imp[t] * float(inp.carbon_intensity[t]) * inp.carbon_price_yuan_per_kg * dt
+                    for t in range(n)
+                ])
+            else:
+                carbon_expr = pulp.lpSum([
+                    (P_charge[t] - P_discharge[t]) * float(inp.carbon_intensity[t]) * inp.carbon_price_yuan_per_kg * dt
+                    for t in range(n)
+                ])
+
+        prob += arb_expr + dr_expr + anc_expr - deg_expr - dem_expr - dev_expr - carbon_expr
         prob += SOC[0] == inp.initial_soc
         if inp.terminal_soc is not None:
             prob += SOC[n] == inp.terminal_soc
@@ -1163,6 +1392,19 @@ class StorageOptimizationAgent:
                     prob += float(inp.load_arr[t]) + P_charge[t] - P_discharge[t] <= inp.demand_cap_kw
                 if d_new_var is not None and inp.load_arr is not None:
                     prob += d_new_var >= float(inp.load_arr[t]) + P_charge[t] - P_discharge[t]
+            if inp.use_ancillary:
+                c_up = inp.reserve_duration_h / (eta_d * cap)
+                c_dn = inp.reserve_duration_h * eta_c / cap
+                alpha = inp.reg_throughput_alpha
+                prob += P_discharge[t] - P_charge[t] + R_up[t] + R_reg[t] <= pmax
+                prob += P_charge[t] - P_discharge[t] + R_dn[t] + R_reg[t] <= pmax
+                prob += SOC[t] - c_up * (R_up[t] + alpha * R_reg[t]) >= cfg.soc_min
+                prob += SOC[t] + c_dn * (R_dn[t] + alpha * R_reg[t]) <= cfg.soc_max
+            if inp.use_deviation and inp.da_commitment_kw is not None:
+                da_t = float(inp.da_commitment_kw[t])
+                db_t = inp.deviation_deadband_ratio * abs(da_t)
+                prob += P_discharge[t] - P_charge[t] - dev_exc[t] <= da_t + db_t
+                prob += P_charge[t] - P_discharge[t] - dev_exc[t] <= -da_t + db_t
 
         time_limit_hit = False
         try:
@@ -1202,6 +1444,12 @@ class StorageOptimizationAgent:
                 deferrable_kw=def_kw,
                 deferrable_unserved_kwh=float(unserved),
             )
+        if inp.use_ancillary:
+            extras.r_up_kw = np.maximum(np.array([pulp.value(R_up[t]) or 0.0 for t in range(n)]), 0.0)
+            extras.r_dn_kw = np.maximum(np.array([pulp.value(R_dn[t]) or 0.0 for t in range(n)]), 0.0)
+            extras.r_reg_kw = np.maximum(np.array([pulp.value(R_reg[t]) or 0.0 for t in range(n)]), 0.0)
+        if inp.use_deviation:
+            extras.dev_exc_kw = np.maximum(np.array([pulp.value(dev_exc[t]) or 0.0 for t in range(n)]), 0.0)
         return charge_p, discharge_p, soc_val, deg_obj, status_str, time_limit_hit, extras
 
     # ------------------------------------------------------------------ #
@@ -1290,7 +1538,42 @@ class StorageOptimizationAgent:
                 if inp.optimize_demand and inp.load_arr is not None
                 else 0.0
             )
-        net_rev = arbitrage_rev + dr_rev - degradation_cost_actual - demand_delta
+        # Phase 3.3：辅助服务收入、偏差罚金与碳核算
+        anc_rev = 0.0
+        reg_deg_yuan = 0.0
+        dev_pen_yuan = 0.0
+        r_up_out: Optional[np.ndarray] = None
+        r_dn_out: Optional[np.ndarray] = None
+        r_reg_out: Optional[np.ndarray] = None
+        if inp.use_ancillary and extras is not None and extras.r_up_kw is not None:
+            r_up_out = extras.r_up_kw
+            r_dn_out = extras.r_dn_kw if extras.r_dn_kw is not None else np.zeros_like(r_up_out)
+            r_reg_out = extras.r_reg_kw if extras.r_reg_kw is not None else np.zeros_like(r_up_out)
+            p_up = inp.anc_up_price if inp.anc_up_price is not None else np.zeros_like(inp.price)
+            p_dn = inp.anc_dn_price if inp.anc_dn_price is not None else np.zeros_like(inp.price)
+            p_reg = inp.anc_reg_price if inp.anc_reg_price is not None else np.zeros_like(inp.price)
+            anc_rev = float(np.sum((r_up_out * p_up + r_dn_out * p_dn + r_reg_out * p_reg) * dt))
+            unit_cost = self.battery_cfg.total_battery_cost / (2.0 * cap * self.battery_cfg.cycle_life)
+            avg_c = float(np.mean(list(self.battery_cfg.degradation_coeff.values())))
+            reg_deg_yuan = float(np.sum(r_reg_out) * inp.reg_expected_deg_factor * dt * avg_c * unit_cost)
+        if inp.use_deviation and extras is not None and extras.dev_exc_kw is not None:
+            dev_pen_yuan = float(np.sum(extras.dev_exc_kw) * inp.deviation_penalty_yuan_per_kwh * dt)
+        carbon_kg = 0.0
+        carbon_cost = 0.0
+        if inp.carbon_intensity is not None:
+            if inp.use_microgrid and g_imp_out is not None:
+                carbon_kg = float(np.sum(g_imp_out * inp.carbon_intensity * dt))
+            elif inp.load_arr is not None:
+                carbon_kg = float(np.sum(np.maximum(0.0, inp.load_arr - net_power) * inp.carbon_intensity * dt))
+            else:
+                carbon_kg = float(np.sum((-net_power) * inp.carbon_intensity * dt))
+            carbon_cost = carbon_kg * inp.carbon_price_yuan_per_kg
+
+        net_rev = (
+            arbitrage_rev + dr_rev + anc_rev
+            - degradation_cost_actual - reg_deg_yuan
+            - demand_delta - dev_pen_yuan
+        )
 
         soc_recomputed, violations = self._replay_soc(charge_power, discharge_power, inp.initial_soc)
         balance_err = float(np.max(np.abs(soc_recomputed - soc_values)) * cap)
@@ -1329,6 +1612,14 @@ class StorageOptimizationAgent:
             grid_import_kw=g_imp_out,
             grid_export_kw=g_exp_out,
             deferrable_schedule_kw=def_sched_out,
+            ancillary_revenue_yuan=round(anc_rev, 2),
+            expected_reg_deg_yuan=round(reg_deg_yuan, 2),
+            deviation_penalty_yuan=round(dev_pen_yuan, 2),
+            carbon_cost_yuan=round(carbon_cost, 2),
+            carbon_emission_kg=round(carbon_kg, 2),
+            reserve_up_kw=r_up_out,
+            reserve_down_kw=r_dn_out,
+            reserve_reg_kw=r_reg_out,
         )
 
     # ------------------------------------------------------------------ #
@@ -1480,3 +1771,43 @@ class StorageOptimizationAgent:
             energy_balance_error_kwh=round(balance_err, 4),
             soc_violation_steps=int(violations),
         )
+
+
+def compute_carbon_pareto(
+    agent: StorageOptimizationAgent,
+    *,
+    price_profile: np.ndarray,
+    carbon_intensity_profile: np.ndarray,
+    ambient_temp_profile: Optional[np.ndarray] = None,
+    load_profile_kw: Optional[np.ndarray] = None,
+    lambdas: Sequence[float] = (0.0, 0.2, 0.5, 1.0, 2.0, 5.0),
+    mip_gap: float = 0.0,
+) -> List[Dict[str, float]]:
+    """扫描内部碳价 lambda 生成「纯经济成本 vs 碳排」Pareto 前沿。"""
+    pts: List[Dict[str, float]] = []
+    dt = agent.battery_cfg.time_step_hours
+    base_load_bill = (
+        float(np.sum(np.asarray(load_profile_kw, dtype=float) * np.asarray(price_profile, dtype=float) * dt))
+        if load_profile_kw is not None
+        else 0.0
+    )
+    for lam in lambdas:
+        lam_f = max(0.0, float(lam))
+        res = agent.optimize(
+            price_profile=price_profile,
+            ambient_temp_profile=ambient_temp_profile,
+            load_profile_kw=load_profile_kw,
+            carbon_intensity_profile=carbon_intensity_profile,
+            carbon_price_yuan_per_kg=lam_f,
+            mip_gap=mip_gap,
+        )
+        # 纯经济成本（不含碳惩罚）随 lambda 增大非减、碳排非增
+        econ_cost = base_load_bill - res.net_revenue_yuan
+        pts.append({
+            "lambda_carbon": round(lam_f, 4),
+            "carbon_emission_kg": round(res.carbon_emission_kg, 2),
+            "econ_cost_yuan": round(econ_cost, 2),
+            "net_revenue_yuan": round(res.net_revenue_yuan, 2),
+            "arbitrage_revenue_yuan": round(res.arbitrage_revenue_yuan, 2),
+        })
+    return pts

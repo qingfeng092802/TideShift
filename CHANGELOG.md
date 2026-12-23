@@ -3,6 +3,23 @@
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本（SemVer）。
 唯一版本号来源：`src/__init__.py` 的 `__version__`。
 
+## [3.2.0] - 2026-12-23
+
+完成 `v3.0` 升级方案 **Phase 3.3**：现货市场偏差考核、辅助服务收益叠加（二次调频 + 上/下旋转备用）、负电价电网互斥与碳感知双目标 Pareto。
+
+### 新增（Added）
+
+- `src/utils/config.py` 新增 `AncillaryMarketConfig` 与 `CarbonConfig`（默认全关闭保零回归）。
+- 新建 `src/models/market_profiles.py`：提供典型分时边际碳排放因子、调频/备用容量价格曲线与负电价检测。
+- `src/agents/storage_optimization_agent.py`（`highspy` 主路径与 `PuLP` 回退路径同源）：
+  - 收益叠加连续变量 `R_up` / `R_dn` / `R_reg`，硬耦合功率包络与 SOC 持续时间余量，计入调频预期吞吐衰减成本；
+  - 现货日前/实时偏差考核死区 epigraph 罚金；
+  - 负电价时段自动启用电网买卖电互斥二进制 `grid_mutex_steps`；
+  - 内部碳价双目标标量化与 `compute_carbon_pareto()` 前沿扫描。
+- `src/engine/billing_reconciler.py` 支持 `enable_ancillary=True` 自动汇总辅助服务净收益与调频衰减并保持守恒残差 `< 0.01 元`。
+- `backend/server.py` 新增 `POST /api/market/stack` 与 `POST /api/carbon/pareto`；`web/js/pages.js`「充放电调度」页新增「收益叠加与碳感知 Pareto（v3.2）」卡片与双 ECharts 图。
+- 同步升级 `src/__init__.py`、`web/index.html`、`README.md`、`README.en.md` 至 `3.2.0`。
+
 ## [3.1.0] - 2026-12-22
 
 完成 `v3.0` 升级方案 **Phase 3.2**：规划期容量选型与全周期财务评估、保修寿命/SOH 折减耦合、月度 `Bid-to-Bill` 守恒对账单与 Excel 导出。

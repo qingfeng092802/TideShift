@@ -365,6 +365,25 @@ function renderScheduling(root, d) {
       </div>
       <div id="v30-mg-chart" style="width:100%;height:260px;margin-top:10px;display:none;"></div>
     </div>
+
+    <div class="section-title" style="margin-top:20px;">${ico("bars")} 收益叠加与碳感知 Pareto（v3.2）</div>
+    <div class="panel-card" id="v32-mkt-card">
+      <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;font-size:12.5px;">
+        <label>调频报价(元/kW·h) <input id="v32-reg" type="number" min="0" max="5" step="0.02" value="0.12" class="input" style="width:76px;margin-left:4px;"></label>
+        <label>上/下备用 <input id="v32-up" type="number" min="0" max="5" step="0.02" value="0.06" class="input" style="width:66px;margin-left:4px;"> / <input id="v32-dn" type="number" min="0" max="5" step="0.02" value="0.04" class="input" style="width:66px;"></label>
+        <label style="display:flex;align-items:center;gap:4px;cursor:pointer;"><input type="checkbox" id="v32-c-on"> 计入碳价(0.5元/kg)</label>
+        <button class="btn btn-sm" id="v32-stack-run">${ico("play")} 运行收益叠加</button>
+        <button class="btn btn-sm" id="v32-pareto-run">${ico("trend")} 计算碳排 Pareto</button>
+        <span id="v32-mkt-badge" class="status-tag st-ok" style="display:none;"></span>
+      </div>
+      <div id="v32-mkt-out" style="margin-top:10px;font-size:12.5px;color:var(--text-2);">
+        同一凸 LP 内耦合能量套利、二次调频与上/下旋转备用的功率与 SOC 余量（0 新增二进制），支持成本–碳排双目标前沿。
+      </div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px;margin-top:10px;">
+        <div id="v32-stack-chart" style="width:100%;height:230px;display:none;"></div>
+        <div id="v32-pareto-chart" style="width:100%;height:230px;display:none;"></div>
+      </div>
+    </div>
   `;
   bindOpBar(root, false);
   $("#btn-reopt", root).addEventListener("click", () => App.runSolve({ force: true }));
@@ -449,6 +468,86 @@ function renderScheduling(root, d) {
       out.textContent = "联合优化失败：" + (e.message || "未知错误");
     } finally {
       mgBtn.disabled = false;
+    }
+  });
+  const stBtn = $("#v32-stack-run", root);
+  if (stBtn) stBtn.addEventListener("click", async () => {
+    const out = $("#v32-mkt-out", root);
+    const badge = $("#v32-mkt-badge", root);
+    const chartEl = $("#v32-stack-chart", root);
+    stBtn.disabled = true;
+    out.textContent = "正在执行套利 + 调频 + 备用收益叠加…";
+    try {
+      const r = await API.post("/api/market/stack", {
+        reg_base: Number($("#v32-reg", root).value) || 0,
+        up_base: Number($("#v32-up", root).value) || 0,
+        down_base: Number($("#v32-dn", root).value) || 0,
+        enable_carbon: $("#v32-c-on", root).checked,
+      });
+      const fmtM = (v) => (v < 0 ? "-¥" : "¥") + Math.abs(Number(v || 0)).toLocaleString("zh-CN", { maximumFractionDigits: 0 });
+      badge.style.display = "inline-flex";
+      badge.className = "status-tag st-ok";
+      badge.textContent = `较纯套利 ${r.uplift_yuan >= 0 ? "+" : ""}${fmtM(r.uplift_yuan)} · ${r.solve_ms}ms`;
+      out.innerHTML = `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;">`
+        + `<div><span style="color:var(--text-3);">叠加净收益</span><br><b class="num" style="color:var(--accent);">${fmtM(r.stacked_net_yuan)}</b></div>`
+        + `<div><span style="color:var(--text-3);">套利 / 纯套利基线</span><br><b class="num">${fmtM(r.arbitrage_yuan)} / ${fmtM(r.base_net_yuan)}</b></div>`
+        + `<div><span style="color:var(--text-3);">调频 / 上 / 下备用</span><br><b class="num">${fmtM(r.reg_rev_yuan)} / ${fmtM(r.up_rev_yuan)} / ${fmtM(r.down_rev_yuan)}</b></div>`
+        + `<div><span style="color:var(--text-3);">衰减(常规/调频预留)</span><br><b class="num">${fmtM(r.degradation_yuan)} / ${fmtM(r.reg_deg_yuan)}</b></div>`
+        + `<div><span style="color:var(--text-3);">日碳排(前 → 后)</span><br><b class="num">${Number(r.base_carbon_kg).toLocaleString("zh-CN", { maximumFractionDigits: 0 })} → ${Number(r.carbon_emission_kg).toLocaleString("zh-CN", { maximumFractionDigits: 0 })} kg</b></div>`
+        + `</div>`;
+      chartEl.style.display = "block";
+      const p = chartPalette();
+      const hrs = (r.net_power_kw || []).map((_, i) => `${String(Math.floor(i / 4)).padStart(2, "0")}:${String((i % 4) * 15).padStart(2, "0")}`);
+      mountChart(chartEl, {
+        ...chartOption(),
+        grid: { left: 52, right: 20, top: 30, bottom: 26 },
+        legend: { top: 0, textStyle: { color: p.text, fontSize: 10 } },
+        xAxis: axis({ type: "category", data: hrs, axisLabel: { ...AX_TEXT(), interval: 11 } }),
+        yAxis: axis({ type: "value", name: "kW", nameTextStyle: { color: p.title, fontSize: 9.5 } }),
+        series: [
+          { name: "电池净功率", type: "line", data: r.net_power_kw, symbol: "none", itemStyle: { color: p.discharge }, lineStyle: { color: p.discharge, width: 1.8 } },
+          { name: "二次调频", type: "bar", stack: "res", data: r.reserve_reg_kw, itemStyle: { color: "#0f766e", opacity: 0.65 } },
+          { name: "上旋转备用", type: "bar", stack: "res", data: r.reserve_up_kw, itemStyle: { color: "#d97706", opacity: 0.55 } },
+          { name: "下旋转备用", type: "bar", stack: "res", data: r.reserve_down_kw, itemStyle: { color: p.charge, opacity: 0.45 } },
+        ],
+      });
+      toast("收益叠加优化完成", "ok");
+    } catch (e) {
+      out.textContent = "收益叠加失败：" + (e.message || "未知错误");
+    } finally {
+      stBtn.disabled = false;
+    }
+  });
+  const prBtn = $("#v32-pareto-run", root);
+  if (prBtn) prBtn.addEventListener("click", async () => {
+    const chartEl = $("#v32-pareto-chart", root);
+    prBtn.disabled = true;
+    try {
+      const r = await API.post("/api/carbon/pareto", {});
+      const pts = r.points || [];
+      chartEl.style.display = "block";
+      const p = chartPalette();
+      mountChart(chartEl, {
+        ...chartOption(),
+        grid: { left: 66, right: 24, top: 30, bottom: 40 },
+        legend: { top: 0, textStyle: { color: p.text, fontSize: 10 } },
+        xAxis: axis({ type: "value", name: "碳排(kg)", nameLocation: "middle", nameGap: 24, scale: true, nameTextStyle: { color: p.title, fontSize: 9.5 } }),
+        yAxis: axis({ type: "value", name: "经济成本(元)", scale: true, nameTextStyle: { color: p.title, fontSize: 9.5 } }),
+        series: [{
+          name: "成本-碳排 Pareto 前沿",
+          type: "line",
+          data: pts.map((pt) => [pt.carbon_emission_kg, pt.econ_cost_yuan]),
+          symbol: "circle",
+          symbolSize: 7,
+          itemStyle: { color: "#0f766e" },
+          lineStyle: { color: "#0f766e", width: 2 },
+        }],
+      });
+      toast("碳排 Pareto 前沿计算完成", "ok");
+    } catch (e) {
+      toast("Pareto 计算失败：" + (e.message || "未知错误"), "err");
+    } finally {
+      prBtn.disabled = false;
     }
   });
 }
