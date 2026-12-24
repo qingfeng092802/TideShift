@@ -109,11 +109,7 @@ def build_router(srv: Any) -> APIRouter:
 
     @router.get("/api/progress", dependencies=[Depends(srv.require_permission("read_dashboard"))])
     def get_progress():
-        with srv._sess().lock:
-            out = dict(srv._sess().progress)
-            out["solved"] = srv._sess().viz is not None
-            out.pop("trace", None)
-            return out
+        return srv._sess().get_progress_snapshot()
 
 
     @router.get("/api/page/dashboard", dependencies=[Depends(srv.require_permission("read_dashboard"))])
@@ -250,16 +246,40 @@ def build_router(srv: Any) -> APIRouter:
             time_str = pd.to_datetime(sig.start_time).strftime("%H:%M") if sig else "-"
             event_type = "削峰响应（电网指令）" if sig and sig.dr_type == "peak_shaving" else "填谷响应"
             target_kw = sig.target_reduction_kw if sig else 0
+            raw_reason = str(getattr(dr, "reason", "") or "").strip()
             if dr.accepted:
                 dt_rise = dr.max_temp_during_dr_c - np.mean(viz["ambient_temp"])
                 log_rows.append({"time": time_str, "type": event_type,
-                                 "action": f"要求放电{target_kw:.0f}kW → 实际{dr.response_power_kw:.0f}kW",
-                                 "thermal": f"✅ 通过（温升{dt_rise:.1f}℃）",
+                                 "action": f"要求放电{target_kw:.0f}kW -> 实际{dr.response_power_kw:.0f}kW",
+                                 "thermal": f"通过（温升{dt_rise:.1f}℃）",
+                                 "reason": raw_reason,
+                                 "reject_category": None,
                                  "status": "执行", "net": f"+{dr.net_dr_revenue_yuan:.0f}元"})
             else:
+                _fc = getattr(dr, "feasibility_check", None) or {}
+                _thermal_fc = _fc.get("thermal_safety") if isinstance(_fc, dict) else None
+                _is_thermal_rej = (
+                    "热安全" in raw_reason
+                    or "超温" in raw_reason
+                    or (isinstance(_thermal_fc, dict) and _thermal_fc.get("safe") is False and "温度" in raw_reason)
+                )
+                if _is_thermal_rej:
+                    rej_cat = "thermal"
+                    thermal_txt = f"超温驳回（预计 {dr.max_temp_during_dr_c:.1f}℃）"
+                elif "功率裕度" in raw_reason or "额定功率" in raw_reason or "剩余可响应功率" in raw_reason:
+                    rej_cat = "power_margin"
+                    thermal_txt = "功率裕度不足驳回"
+                elif "SOC" in raw_reason.upper():
+                    rej_cat = "soc"
+                    thermal_txt = "SOC 不足驳回"
+                else:
+                    rej_cat = "other"
+                    thermal_txt = f"驳回（{raw_reason}）" if raw_reason else "驳回"
                 log_rows.append({"time": time_str, "type": event_type,
                                  "action": f"要求放电{target_kw:.0f}kW",
-                                 "thermal": f"❌ 驳回（预计超温{dr.max_temp_during_dr_c:.1f}℃）",
+                                 "thermal": thermal_txt,
+                                 "reason": raw_reason,
+                                 "reject_category": rej_cat,
                                  "status": "拒绝", "net": "0元"})
         # 删除硬编码虚构日志"15:45 削峰响应 800kW 驳回"——默认 DR 事件中
         # 并不存在该事件，此前无条件混进生产返回值且前端无标注，属于展示编造内容。

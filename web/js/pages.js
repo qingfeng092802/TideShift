@@ -50,15 +50,29 @@ function opBarHTML(withExport) {
     ${withExport ? `<span class="op-spacer"></span><a class="btn" id="op-export" download>${ico("download")} 导出调度结果CSV</a>` : `<span class="op-spacer"></span>`}
   </div>`;
 }
-/* 页内 subtab 切换逻辑收敛为单一辅助函数——热管理页与需求响应页此前各自复制了一份相同实现 */
+/* 页内 subtab 切换逻辑收敛为单一辅助函数，并双向同步 URL hash ?tab= 参数（TS-14） */
 function bindSubTabs(root) {
-  $$(".subtab", root).forEach((b) => b.addEventListener("click", () => {
-    $$(".subtab", root).forEach((x) => x.classList.remove("active"));
-    $$(".tabpane", root).forEach((x) => x.classList.remove("active"));
-    b.classList.add("active");
-    $(`.tabpane[data-t="${b.dataset.t}"]`, root).classList.add("active");
+  const tabs = $$(".subtab", root);
+  const panes = $$(".tabpane", root);
+  const activate = (tabKey, syncUrl) => {
+    const target = tabs.find((x) => x.dataset.t === tabKey) || tabs[0];
+    if (!target) return;
+    tabs.forEach((x) => x.classList.toggle("active", x === target));
+    panes.forEach((p) => p.classList.toggle("active", p.dataset.t === target.dataset.t));
+    if (syncUrl && State.page && target.dataset.t) {
+      const isFirst = target === tabs[0];
+      const nextHash = isFirst ? `#/${State.page}` : `#/${State.page}?tab=${encodeURIComponent(target.dataset.t)}`;
+      if (location.hash !== nextHash) {
+        history.replaceState(null, "", location.pathname + location.search + nextHash);
+      }
+      State.routeQuery = isFirst ? {} : { ...(State.routeQuery || {}), tab: target.dataset.t };
+    }
     reflowCharts();
-  }));
+  };
+  tabs.forEach((b) => b.addEventListener("click", () => activate(b.dataset.t, true)));
+  if (State.routeQuery && State.routeQuery.tab) {
+    activate(State.routeQuery.tab, false);
+  }
 }
 
 function bindOpBar(root, withExport) {  $("#op-date", root).addEventListener("change", (e) => { State.boot.selected_date = e.target.value; });
@@ -413,6 +427,9 @@ function renderScheduling(root, d) {
   const k = d.kpis;
   const p = (State.boot && State.boot.params) || {};
   const includeThermal = p.include_thermal !== false;
+  const includeDeg = p.include_degradation !== false;
+  const useMl = p.use_ml_forecast !== false;
+  const enableDr = p.enable_dr !== false;
   const prev = State.prevSched || null;
   const hasPrev = Boolean(prev && Array.isArray(prev.netPower) && prev.netPower.length === d.series.hours.length);
   const curNet = d.compare.opt.net_revenue_yuan !== undefined ? d.compare.opt.net_revenue_yuan
@@ -449,32 +466,39 @@ function renderScheduling(root, d) {
         </div>
 
         <div class="control-group">
-          <div class="control-row"><span>SOC 下限</span><span class="control-val num" id="v-socmin">${d.soc_range[0]}%</span></div>
-          <input class="apple-range" type="range" id="sp-socmin" min="5" max="40" value="${d.soc_range[0]}" />
+          <div class="control-row"><label for="sp-socmin">SOC 下限</label><span class="control-val num" id="v-socmin">${d.soc_range[0]}%</span></div>
+          <input class="apple-range" type="range" id="sp-socmin" aria-label="SOC 下限" min="5" max="40" value="${d.soc_range[0]}" />
         </div>
 
         <div class="control-group">
-          <div class="control-row"><span>SOC 上限</span><span class="control-val num" id="v-socmax">${d.soc_range[1]}%</span></div>
-          <input class="apple-range" type="range" id="sp-socmax" min="65" max="100" value="${d.soc_range[1]}" />
+          <div class="control-row"><label for="sp-socmax">SOC 上限</label><span class="control-val num" id="v-socmax">${d.soc_range[1]}%</span></div>
+          <input class="apple-range" type="range" id="sp-socmax" aria-label="SOC 上限" min="65" max="100" value="${d.soc_range[1]}" />
         </div>
 
         <div class="control-group">
-          <div class="control-row"><span>最大充放功率</span><span class="control-val num" id="v-power">${k.rated_power} kW</span></div>
-          <input class="apple-range" type="range" id="sp-power" min="500" max="${pMaxBound}" step="50" value="${k.rated_power}" />
+          <div class="control-row"><label for="sp-power">最大充放功率</label><span class="control-val num" id="v-power">${k.rated_power} kW</span></div>
+          <input class="apple-range" type="range" id="sp-power" aria-label="最大充放功率" min="500" max="${pMaxBound}" step="50" value="${k.rated_power}" />
         </div>
 
-        <div class="control-group">
-          <div class="control-row" style="margin-bottom:0;">
+        <div class="control-group" style="border-bottom:none;padding-bottom:6px;">
+          <div class="control-row" style="margin-bottom:8px;">
             <div>
               <div style="font-weight:500;">启用 RC 热安全约束</div>
               <div style="font-size:12px;color:var(--label-2);">45°C 上限 · 防止高温衰减</div>
             </div>
             <button class="apple-switch ${includeThermal ? "on" : ""}" id="sp-thermal" type="button" role="switch" aria-checked="${includeThermal}" aria-label="启用 RC 热安全约束"></button>
           </div>
+          <div class="sched-flags">
+            <label class="check"><input type="checkbox" id="sp-deg" ${includeDeg ? "checked" : ""}>寿命衰减成本</label>
+            <label class="check"><input type="checkbox" id="sp-ml" ${useMl ? "checked" : ""}>XGBoost 预测</label>
+            <label class="check"><input type="checkbox" id="sp-dr" ${enableDr ? "checked" : ""}>需求响应</label>
+          </div>
         </div>
 
-        <div style="margin-top:16px;display:flex;gap:10px;">
+        <div style="margin-top:12px;display:flex;gap:8px;align-items:center;">
           <button class="pill-btn primary" id="sp-apply" type="button" style="flex:1;justify-content:center;">应用并重算</button>
+          <button class="pill-btn subtle" id="sp-save-default" type="button" title="保存当前参数为默认配置">${ico("save")}<span>设为默认</span></button>
+          <button class="icon-btn" id="sp-reset-default" type="button" title="恢复默认配置" aria-label="恢复默认配置">${ico("refresh")}</button>
         </div>
       </div>
 
@@ -559,8 +583,8 @@ function renderScheduling(root, d) {
     <div class="section-title">${ico("bars")} 收益叠加与碳感知 Pareto</div>
     <div class="panel-card" id="v32-mkt-card">
       <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;font-size:12.5px;">
-        <label>调频报价(元/kW·h) <input id="v32-reg" type="number" min="0" max="5" step="0.02" value="0.12" class="input" style="width:76px;margin-left:4px;"></label>
-        <label>上/下备用 <input id="v32-up" type="number" min="0" max="5" step="0.02" value="0.06" class="input" style="width:66px;margin-left:4px;"> / <input id="v32-dn" type="number" min="0" max="5" step="0.02" value="0.04" class="input" style="width:66px;"></label>
+        <label for="v32-reg">调频报价(元/kW·h) <input id="v32-reg" aria-label="调频报价" type="number" min="0" max="5" step="0.02" value="0.12" class="input" style="width:76px;margin-left:4px;"></label>
+        <span style="display:inline-flex;align-items:center;gap:4px;"><label for="v32-up">上备用</label><input id="v32-up" aria-label="上备用报价" type="number" min="0" max="5" step="0.02" value="0.06" class="input" style="width:66px;"> / <label for="v32-dn">下备用</label><input id="v32-dn" aria-label="下备用报价" type="number" min="0" max="5" step="0.02" value="0.04" class="input" style="width:66px;"></span>
         <label style="display:flex;align-items:center;gap:4px;cursor:pointer;"><input type="checkbox" id="v32-c-on"> 计入碳价(0.5元/kg)</label>
         <button class="btn btn-sm" id="v32-stack-run">${ico("play")} 运行收益叠加</button>
         <button class="btn btn-sm" id="v32-pareto-run">${ico("trend")} 计算碳排 Pareto</button>
@@ -616,22 +640,30 @@ function renderScheduling(root, d) {
     swTherm.setAttribute("aria-checked", String(thermalEnabled));
   });
 
-  const applyParamsAndSolve = async () => {
+  const collectSchedPayload = () => {
     const sMin = Number(rngMin.value);
     const sMax = Number(rngMax.value);
-    if (sMin >= sMax) { toast("SOC 下限必须小于上限", "err"); return; }
-    const payload = {
-      soc_min: sMin, soc_max: sMax,
+    if (sMin >= sMax) { toast("SOC 下限必须小于上限", "err"); return null; }
+    return {
+      soc_min: sMin,
+      soc_max: sMax,
       rated_power: Number(rngPow.value),
       include_thermal: thermalEnabled,
+      include_degradation: $("#sp-deg", root).checked,
+      use_ml_forecast: $("#sp-ml", root).checked,
+      enable_dr: $("#sp-dr", root).checked,
       clear_cache: true,
     };
+  };
+  const applyParamsAndSolve = async () => {
+    const payload = collectSchedPayload();
+    if (!payload) return;
     const bar = $("#solve-bar");
     if (bar) bar.style.width = "22%";
     try {
       await API.post("/api/params", payload);
       State.boot.params = { ...(State.boot.params || {}), ...payload };
-      App.syncSidebarTelemetry({ socRange: [sMin, sMax] });
+      App.syncSidebarTelemetry({ socRange: [payload.soc_min, payload.soc_max] });
       toast("参数已应用，正在更新调度方案…");
       App.runSolve({ force: true });
     } catch (e) {
@@ -640,6 +672,29 @@ function renderScheduling(root, d) {
     }
   };
   $("#sp-apply", root).addEventListener("click", applyParamsAndSolve);
+  $("#sp-save-default", root).addEventListener("click", async () => {
+    const payload = collectSchedPayload();
+    if (!payload) return;
+    try {
+      await API.post("/api/params", payload);
+      State.boot.params = { ...(State.boot.params || {}), ...payload };
+      const r = await API.post("/api/settings/save");
+      toast(r.msg || "已设为默认配置", "ok");
+    } catch (e) {
+      toast("保存默认配置失败：" + e.message, "err");
+    }
+  });
+  $("#sp-reset-default", root).addEventListener("click", async () => {
+    try {
+      const r = await API.post("/api/settings/reset");
+      State.boot.params = r.params;
+      App.syncSidebarTelemetry({ socRange: [r.params.soc_min, r.params.soc_max] });
+      toast("已恢复默认配置", "ok");
+      App.renderPage("scheduling", true);
+    } catch (e) {
+      toast("恢复默认失败：" + e.message, "err");
+    }
+  });
 
   const PRESETS = {
     balanced: { socMin: 10, socMax: 90, power: 1000, thermal: true },
@@ -817,20 +872,19 @@ function renderForecast(root, d) {
         <h1 class="large-title">负荷预测</h1>
       </div>
       <div class="page-header-actions">
-        <button class="btn" id="btn-refc">${ico("refresh")} 重新预测</button>
-        <button class="btn" id="btn-mccfg">${ico("gear")} 模型配置</button>
+        <button class="btn" id="btn-refc" type="button">${ico("refresh")} 重新预测</button>
+        <button class="btn" id="btn-mccfg" type="button" aria-expanded="false" aria-controls="fc-mccfg">${ico("gear")} 模型配置</button>
       </div>
     </div>
-    <div class="ai-expander" id="fc-mccfg" style="display:none;margin-bottom:16px;">
-      <div class="head">${ico("bars")} XGBoost模型配置<span class="chev-inline">${ico("chevron")}</span></div>
-      <div class="body">
+    <div class="ai-expander open" id="fc-mccfg" style="display:none;margin-bottom:16px;">
+      <div class="body" style="display:block;padding-top:16px;">
         <div class="grid grid-2" style="gap:12px 18px;">
-          <div class="field"><label>最大树深度 (3-12)</label><input type="number" id="xgb-depth" min="3" max="12" value="${State.boot.params.xgb_max_depth}"></div>
-          <div class="field"><label>启用温度物理修正</label><label class="switch"><input type="checkbox" id="xgb-tc" ${State.boot.params.xgb_temp_corr ? "checked" : ""}><span class="track"></span></label></div>
-          <div class="field"><label>学习率 (0.01-0.5)</label><input type="number" id="xgb-lr" min="0.01" max="0.5" step="0.01" value="${State.boot.params.xgb_lr}"></div>
-          <div class="field"><label>启用工艺负荷保底</label><label class="switch"><input type="checkbox" id="xgb-floor" ${State.boot.params.xgb_floor ? "checked" : ""}><span class="track"></span></label></div>
-          <div class="field"><label>估计器数量 (50-500)</label><input type="number" id="xgb-n" min="50" max="500" step="10" value="${State.boot.params.xgb_n_est}"></div>
-          <div class="field"><label>启用递归预测</label><label class="switch"><input type="checkbox" id="xgb-rec" ${State.boot.params.xgb_recursive ? "checked" : ""}><span class="track"></span></label></div>
+          <div class="field"><label for="xgb-depth">最大树深度 (3-12)</label><input type="number" id="xgb-depth" aria-label="最大树深度" min="3" max="12" step="1" required value="${State.boot.params.xgb_max_depth}"></div>
+          <div class="field"><label for="xgb-tc">启用温度物理修正</label><label class="switch"><input type="checkbox" id="xgb-tc" aria-label="启用温度物理修正" ${State.boot.params.xgb_temp_corr ? "checked" : ""}><span class="track"></span></label></div>
+          <div class="field"><label for="xgb-lr">学习率 (0.01-0.5)</label><input type="number" id="xgb-lr" aria-label="学习率" min="0.01" max="0.5" step="0.01" required value="${State.boot.params.xgb_lr}"></div>
+          <div class="field"><label for="xgb-floor">启用工艺负荷保底</label><label class="switch"><input type="checkbox" id="xgb-floor" aria-label="启用工艺负荷保底" ${State.boot.params.xgb_floor ? "checked" : ""}><span class="track"></span></label></div>
+          <div class="field"><label for="xgb-n">估计器数量 (50-500)</label><input type="number" id="xgb-n" aria-label="估计器数量" min="50" max="500" step="10" required value="${State.boot.params.xgb_n_est}"></div>
+          <div class="field"><label for="xgb-rec">启用递归预测</label><label class="switch"><input type="checkbox" id="xgb-rec" aria-label="启用递归预测" ${State.boot.params.xgb_recursive ? "checked" : ""}><span class="track"></span></label></div>
         </div>
       </div>
     </div>
@@ -880,21 +934,73 @@ function renderForecast(root, d) {
       <div class="chart-card"><div class="chart-title">日期类型负荷形态</div><div class="chart" id="fc-profile" style="height:210px;"></div></div>
     </div>
   `;
-  $("#btn-refc", root).addEventListener("click", async () => {
-    // 先收集模型配置面板当前值再重跑
-    const p = State.boot.params;
-    p.xgb_max_depth = Number($("#xgb-depth", root).value || p.xgb_max_depth);
-    p.xgb_lr = Number($("#xgb-lr", root).value || p.xgb_lr);
-    p.xgb_n_est = Number($("#xgb-n", root).value || p.xgb_n_est);
-    await API.post("/api/params", { xgb_max_depth: p.xgb_max_depth, xgb_lr: p.xgb_lr, xgb_n_est: p.xgb_n_est, clear_cache: true });
-    toast("已重新预测");
-    App.runSolve();
+  let refcInFlight = false;
+  $("#btn-refc", root).addEventListener("click", async (e) => {
+    if (refcInFlight) return;
+    const btn = e.currentTarget;
+    const depthEl = $("#xgb-depth", root);
+    const lrEl = $("#xgb-lr", root);
+    const nEl = $("#xgb-n", root);
+    const depthVal = Number(depthEl.value);
+    const lrVal = Number(lrEl.value);
+    const nVal = Number(nEl.value);
+    if (!depthEl.checkValidity() || !Number.isInteger(depthVal) || depthVal < 3 || depthVal > 12) {
+      if ($("#fc-mccfg", root).style.display === "none") $("#btn-mccfg", root).click();
+      depthEl.reportValidity();
+      toast("预测参数更新失败：最大树深度须为 3 ~ 12 之间的整数", "err");
+      return;
+    }
+    if (!lrEl.checkValidity() || !Number.isFinite(lrVal) || lrVal < 0.01 || lrVal > 0.5) {
+      if ($("#fc-mccfg", root).style.display === "none") $("#btn-mccfg", root).click();
+      lrEl.reportValidity();
+      toast("预测参数更新失败：学习率须在 0.01 ~ 0.5 之间", "err");
+      return;
+    }
+    if (!nEl.checkValidity() || !Number.isFinite(nVal) || nVal < 50 || nVal > 500) {
+      if ($("#fc-mccfg", root).style.display === "none") $("#btn-mccfg", root).click();
+      nEl.reportValidity();
+      toast("预测参数更新失败：估计器数量须在 50 ~ 500 之间", "err");
+      return;
+    }
+    refcInFlight = true;
+    const origHtml = btn.innerHTML;
+    btn.disabled = true;
+    btn.textContent = "预测中…";
+    try {
+      const p = State.boot.params;
+      await API.post("/api/params", {
+        xgb_max_depth: depthVal,
+        xgb_lr: lrVal,
+        xgb_n_est: nVal,
+        xgb_temp_corr: $("#xgb-tc", root).checked,
+        xgb_floor: $("#xgb-floor", root).checked,
+        xgb_recursive: $("#xgb-rec", root).checked,
+        clear_cache: true,
+      });
+      p.xgb_max_depth = depthVal;
+      p.xgb_lr = lrVal;
+      p.xgb_n_est = nVal;
+      p.xgb_temp_corr = $("#xgb-tc", root).checked;
+      p.xgb_floor = $("#xgb-floor", root).checked;
+      p.xgb_recursive = $("#xgb-rec", root).checked;
+      toast("已重新预测", "ok");
+      App.runSolve();
+    } catch (err) {
+      toast("预测参数更新失败：" + (err.message || "服务暂不可用"), "err");
+    } finally {
+      refcInFlight = false;
+      btn.disabled = false;
+      btn.innerHTML = origHtml;
+    }
   });
-  $("#btn-mccfg", root).addEventListener("click", () => {
+  $("#btn-mccfg", root).addEventListener("click", (e) => {
+    const btn = e.currentTarget;
     const box = $("#fc-mccfg", root);
-    box.style.display = box.style.display === "none" ? "block" : "none";
+    const willShow = box.style.display === "none";
+    box.style.display = willShow ? "block" : "none";
+    box.classList.toggle("open", willShow);
+    btn.setAttribute("aria-expanded", String(willShow));
   });
-  $(".head", $("#fc-mccfg", root)).addEventListener("click", () => $("#fc-mccfg", root).classList.toggle("open"));
   const enBtn = $("#btn-enable-ml", root);
   if (enBtn) enBtn.addEventListener("click", async () => {
     await API.post("/api/params", { use_ml_forecast: true, clear_cache: true });
@@ -960,8 +1066,8 @@ function renderThermal(root, d) {
 
     <div class="demo-banner" style="margin-bottom:20px;">
       <div class="demo-banner-left" style="gap:12px;">
-        <label class="switch"><input type="checkbox" id="th-toggle" ${eng ? "checked" : ""}><span class="track"></span></label>
-        <span>将热安全约束与寿命衰减成本计入 MILP 目标函数</span>
+        <label class="switch"><input type="checkbox" id="th-toggle" aria-label="将热安全约束与寿命衰减成本计入 MILP 目标函数" ${eng ? "checked" : ""}><span class="track"></span></label>
+        <label for="th-toggle">将热安全约束与寿命衰减成本计入 MILP 目标函数</label>
       </div>
       <div>${modeTag}</div>
     </div>
@@ -1001,7 +1107,7 @@ function renderThermal(root, d) {
       </div>
       <div style="display:flex;align-items:center;gap:8px;">
         <label style="font-size:12px;color:var(--label-2);">时间窗口</label>
-        <select id="th-scope" style="background:var(--bg-grouped);color:var(--label-1);border:none;border-radius:999px;padding:6.5px 14px;font-size:12.5px;font-weight:500;">
+        <select id="th-scope" aria-label="功率曲线对比口径" style="background:var(--bg-grouped);color:var(--label-1);border:none;border-radius:999px;padding:6.5px 14px;font-size:12.5px;font-weight:500;">
           ${Object.keys(scopes).map((s) => `<option>${s}</option>`).join("")}
         </select>
       </div>
@@ -1049,12 +1155,13 @@ function renderThermal(root, d) {
 
     <div class="section-title">${ico("clipboard")} 需求响应事件日志（24小时调度记录）</div>
     <div class="table-wrap"><table class="dtable">
-      <thead><tr><th scope="col">时间</th><th scope="col">事件类型</th><th scope="col">动作</th><th scope="col">热安全校验</th><th style="text-align:center;">结果</th><th class="r">净收益</th></tr></thead>
+      <thead><tr><th scope="col">时间</th><th scope="col">事件类型</th><th scope="col">动作</th><th scope="col">校验 / 驳回原因</th><th style="text-align:center;">结果</th><th class="r">净收益</th></tr></thead>
       <tbody>${d.dr_log.map((row) => {
         const rej = row.status === "拒绝";
+        const reasonTip = row.reason ? ` title="${esc(row.reason)}"` : "";
         return `<tr style="${rej ? "background:var(--danger-soft);" : ""}">
           <td class="num">${esc(row.time)}</td><td>${esc(row.type)}</td><td>${esc(row.action)}</td>
-          <td>${iconize(row.thermal)}</td>
+          <td${reasonTip}>${iconize(row.thermal)}</td>
           <td style="text-align:center;"><span class="status-tag ${rej ? "st-danger" : "st-ok"}">${esc(row.status)}</span></td>
           <td class="r" style="color:${rej ? "var(--text-3)" : "var(--accent)"};font-weight:600;">${esc(row.net)}</td></tr>`;
       }).join("")}</tbody></table></div>
@@ -1204,16 +1311,16 @@ function renderDemandResponse(root, d) {
         <div class="tabpane active" data-t="manual">
           <div class="grid grid-3">
             <div style="display:flex;flex-direction:column;gap:10px;">
-              <div class="field"><label>开始时间</label><input type="time" id="dr-start" value="15:00"></div>
-              <div class="field"><label>结束时间</label><input type="time" id="dr-end" value="17:00"></div>
+              <div class="field"><label for="dr-start">开始时间</label><input type="time" id="dr-start" aria-label="开始时间" required value="15:00"></div>
+              <div class="field"><label for="dr-end">结束时间</label><input type="time" id="dr-end" aria-label="结束时间" required value="17:00"></div>
             </div>
             <div style="display:flex;flex-direction:column;gap:10px;">
-              <div class="field"><label>目标削减功率(kW) (100-2000)</label><input type="number" id="dr-target" min="100" max="2000" step="50" value="400"></div>
-              <div class="field"><label>补贴单价(元/kWh) (0.1-5.0)</label><input type="number" id="dr-subsidy" min="0.1" max="5" step="0.1" value="0.8"></div>
+              <div class="field"><label for="dr-target">目标削减功率(kW) (>0 ~ 10000)</label><input type="number" id="dr-target" aria-label="目标削减功率" min="1" max="10000" step="any" required value="400"></div>
+              <div class="field"><label for="dr-subsidy">补贴单价(元/kWh) (0 ~ 20)</label><input type="number" id="dr-subsidy" aria-label="补贴单价" min="0" max="20" step="any" required value="0.8"></div>
             </div>
             <div style="display:flex;flex-direction:column;gap:10px;">
-              <div class="field"><label>DR类型</label>
-                <select id="dr-type"><option>削峰</option><option>填谷</option><option>备用</option></select></div>
+              <div class="field"><label for="dr-type">DR类型</label>
+                <select id="dr-type" aria-label="DR 类型"><option>削峰</option><option>填谷</option><option>备用</option></select></div>
               <button class="btn btn-primary" id="dr-confirm" style="margin-top:auto;">${ico("check")} 确认触发</button>
             </div>
           </div>
@@ -1299,15 +1406,40 @@ function renderDemandResponse(root, d) {
   // 页内 tabs（复用 bindSubTabs，删除重复实现）
   bindSubTabs(root);
   $("#dr-confirm", root).addEventListener("click", async () => {
-    const start = $("#dr-start", root).value, end = $("#dr-end", root).value;
-    const target = Number($("#dr-target", root).value), subsidy = Number($("#dr-subsidy", root).value);
+    const startEl = $("#dr-start", root), endEl = $("#dr-end", root);
+    const targetEl = $("#dr-target", root), subsidyEl = $("#dr-subsidy", root);
+    const start = startEl.value, end = endEl.value;
+    const targetRaw = targetEl.value.trim(), subsidyRaw = subsidyEl.value.trim();
+    const target = Number(targetRaw), subsidy = Number(subsidyRaw);
     const type = $("#dr-type", root).value;
+    if (!startEl.checkValidity() || !endEl.checkValidity()) {
+      startEl.reportValidity();
+      endEl.reportValidity();
+      toast("请选择有效的开始与结束时间", "err");
+      return;
+    }
+    if (start >= end) {
+      toast("开始时间必须早于结束时间", "err");
+      return;
+    }
+    if (!targetRaw || !Number.isFinite(target) || target <= 0 || target > 10000 || !targetEl.checkValidity()) {
+      targetEl.reportValidity();
+      toast("目标削减功率须在 (0, 10000] kW 之间（表单范围 1 ~ 10000 kW）", "err");
+      return;
+    }
+    if (!subsidyRaw || !Number.isFinite(subsidy) || subsidy < 0 || subsidy > 20 || !subsidyEl.checkValidity()) {
+      subsidyEl.reportValidity();
+      toast("补贴单价须在 [0, 20] 元/kWh 之间", "err");
+      return;
+    }
     try {
       const _fire = (force) => API.post("/api/dr/trigger", { start, end, target, subsidy, dr_type: type, force });
       let r;
       try { r = await _fire(false); }
       catch (e) {
-        if (e.status === 409 && e.body && e.body.overlap && await uiConfirm(e.message + "\n\n确要在重叠时段叠加该DR事件？")) {
+        if (e.status === 409 && e.body && e.body.overlap) {
+          const confirmed = await uiConfirm(e.message + "\n\n确要在重叠时段叠加该DR事件？", "操作确认");
+          if (!confirmed) return;
           r = await _fire(true); /* 二次确认后强制叠加 */
         } else { toast("触发失败：" + e.message, "err"); return; }
       }
@@ -1390,21 +1522,35 @@ async function renderSettings(root) {
     $("#st-retry", root).addEventListener("click", () => App.showPage("settings"));
   }
 }
-async function _renderSettings(root) {
+async function _renderSettings(root, draftMp = null, focusKey = false, viewCtx = null) {
   const isAdmin = (State.boot.role || "admin") === "admin";
-  let mp = { providers: [], active: "" };
-  let userList = [];
+  let mp = draftMp || { providers: [], active_id: "" };
+  let userList = viewCtx && Array.isArray(viewCtx.userList) ? viewCtx.userList : null;
+  const dirtySources = (viewCtx && viewCtx.dirtySources instanceof Set) ? viewCtx.dirtySources : new Set();
   if (isAdmin) {
-    try { mp = await API.get("/api/providers"); } catch (_e) { mp = { providers: [], active: "" }; }
-    try {
-      const ur = await API.get("/api/auth/users");
-      userList = ur.users || [];
-    } catch (_e) { userList = []; }
+    if (!draftMp) {
+      try {
+        const fetched = await API.get("/api/providers");
+        mp = JSON.parse(JSON.stringify(fetched));
+      } catch (_e) { mp = { providers: [], active_id: "" }; }
+    }
+    if (userList === null) {
+      try {
+        const ur = await API.get("/api/auth/users");
+        userList = ur.users || [];
+      } catch (_e) { userList = []; }
+    }
+  } else {
+    userList = [];
   }
   const p = State.boot.params;
-  const lp = mp.llm_params;
-  const edit = mp.providers.find((x) => x.id === (State.mpEditId || mp.active_id)) || mp.providers[0];
+  const lp = mp.llm_params || { temperature: 0.3, max_tokens: 2048, timeout: 60, stream: false };
+  const presets = Array.isArray(mp.presets) ? mp.presets : [];
+  const addedIds = new Set((mp.providers || []).map((x) => x.id));
+  const edit = (mp.providers || []).find((x) => x.id === (State.mpEditId || mp.active_id)) || (mp.providers || [])[0] || { id: "", name: "", base_url: "", api_key: "", api_format: "", models: [] };
   State.mpEditId = edit.id;
+  const isActiveEdit = edit.id === mp.active_id;
+  const canDeleteProvider = (mp.providers || []).length > 1;
   const fmtOptions = ["OpenAI 兼容 (/v1/chat/completions)", "Anthropic Messages (/v1/messages)"];
 /* 下拉只显示短名，option 的 value 仍是整串：backend/server.py:1541 用 `"Anthropic" in api_format`
    判分支、model_config_service.py:27 的默认值也是整串，所以改的是显示不是契约。
@@ -1423,303 +1569,345 @@ const fmtPath = (f) => { const m = /\(([^)]+)\)/.exec(String(f || "")); return m
       </div>
     </div>
     <div class="settings-layout">
-      <aside class="set-nav">
-        <div class="set-nav-title">设置</div>
-        <button class="set-nav-item active" data-panel="model">${ico("bot")} 模型设置</button>
-        <button class="set-nav-item" data-panel="schedule">${ico("battery")} 调度参数</button>
-        <button class="set-nav-item" data-panel="appearance">${ico("palette")} 外观主题</button>
-      </aside>
-      <div class="set-resizer" title="拖拽调整导航宽度（170-360）" role="separator" aria-orientation="vertical" tabindex="0"></div>
       <div class="set-body">
-
-        <section class="set-panel active" data-p="model">
-          <div class="mp-head">
-            <div>
-              <div class="panel-title" style="font-size:15px;">模型设置</div>
-            </div>
-          </div>
-          <div class="mp-toolbar">
-            <select id="mp-sel" class="mp-sel">${mp.providers.map((pr) => `<option value="${esc(pr.id)}" ${pr.id === edit.id ? "selected" : ""}>${esc(pr.name || "未命名")}</option>`).join("")}</select>
-            <button class="btn btn-add-green" id="mp-add">${ico("plus")} 添加供应商</button>
-          </div>
-
-          <div class="mp-grid3">
-            <div class="mp-col">
-              <div class="panel-card">
-                <div class="panel-title">基础信息<span class="chev">${ico("chevron")}</span></div>
-                <div class="field"><label>名称</label><input type="text" id="mp-name" value="${esc(edit.name || "")}" placeholder="如：智谱 GLM"></div>
-                <div class="field" style="margin-top:10px;"><label>Base URL</label><input type="text" id="mp-base" value="${esc(edit.base_url || "")}" placeholder="https://api.example.com/v1"></div>
-                <div class="mp-duo" style="margin-top:10px;">
-                  <div class="field"><label>API Key</label>
-                    <div class="pw-wrap"><input type="password" id="mp-key" value="" placeholder="${edit.has_key ? "留空保持不变" : "输入 API Key"}"><button type="button" class="pw-eye" id="mp-eye" title="显示/隐藏">${ico("eye")}</button></div>
-                    <div class="field-hint" id="mp-key-hint">${edit.has_key ? "已配置 " + esc(edit.api_key_masked || "****") : "尚未配置"}</div></div>
-                  <div class="field"><label>格式</label>
-                    <select id="mp-fmt">${fmtOptions.map((f) => `<option value="${esc(f)}" title="${esc(f)}" ${f === edit.api_format ? "selected" : ""}>${esc(fmtShort(f))}</option>`).join("")}</select>
-                    <div class="field-hint">${esc(fmtPath(edit.api_format) || "接口路径随所选格式")}</div></div>
-                </div>
-                <div class="field" style="margin-top:10px;"><label>超时 (秒) (5-180)</label><input type="number" id="lp-timeout" min="5" max="180" step="5" value="${lp.timeout}"></div>
-              </div>
-              <div class="panel-card">
-                <div class="mp-actions" style="margin-top:0;">
-                  <button class="btn" id="mp-test">${ico("plug")} 测试连接</button>
-                  <button class="btn btn-primary" id="mp-set-active">设为当前使用</button>
-                  <button class="btn" id="mp-save">${ico("save")} 保存修改</button>
-                </div>
-              </div>
-            </div>
-
-            <div class="mp-col">
-              <div class="panel-card">
-                <div class="panel-title">模型列表<span class="chev">${ico("chevron")}</span></div>
-                ${(edit.models || []).length === 0 ? `<div class="caption">${ico("info")} 当前没有配置模型，添加后可在聊天中使用。</div>` : ""}
-                <div id="mp-models" style="display:flex;flex-direction:column;gap:4px;">
-                  ${(edit.models || []).map((m) => {
-                    const enabled = (edit.enabled_models || edit.models || []).includes(m);
-                    return `<div style="display:flex;justify-content:space-between;align-items:center;padding:4px 0;">
-                      <span style="font-size:12.5px;color:var(--text-2);">${ico("box")} ${esc(m)}</span>
-                      <label class="switch"><input type="checkbox" data-model="${esc(m)}" ${enabled ? "checked" : ""}><span class="track"></span></label></div>`;
-                  }).join("")}
-                </div>
-                <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;align-items:center;">
-                  <input type="text" id="mp-new-model" class="input" placeholder="如：glm-4.7" style="flex:1 1 120px;min-width:0;">
-                  <button class="btn btn-sm" id="mp-add-model">${ico("plus")} 添加模型</button>
-                </div>
-              </div>
-              <div class="panel-card">
-                <div class="panel-title">推理与流式参数<span class="chev">${ico("chevron")}</span></div>
-                <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding:4px 0 8px;">
-                  <div>
-                    <div style="font-size:13px;color:var(--label-1);font-weight:500;">流式输出</div>
-                  </div>
-                  <label class="switch"><input type="checkbox" id="lp-stream" ${lp.stream ? "checked" : ""}><span class="track"></span></label>
-                </div>
-                <div class="field" style="margin-top:6px;"><label>温度 Temperature <b id="lp-tv">${lp.temperature}</b></label>
-                  <input type="range" id="lp-temp" min="0" max="1" step="0.05" value="${lp.temperature}"></div>
-                <div class="field"><label>最大 Tokens (128-8192)</label><input type="number" id="lp-tok" min="128" max="8192" step="128" value="${lp.max_tokens}"></div>
-                <div style="display:flex;justify-content:flex-end;margin-top:14px;">
-                  <button class="btn btn-sm" id="lp-save">${ico("save")} 保存推理参数</button>
-                </div>
-              </div>
-              <div class="mp-danger">
-                <button class="btn btn-danger-ghost" id="mp-del" style="width:100%;">${ico("trash")} 删除该供应商</button>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        <section class="set-panel" data-p="schedule">
-          <div class="mp-head">
-            <div>
-              <div class="panel-title" style="font-size:15px;">调度参数</div>
-            </div>
-          </div>
-          <div style="display:flex;gap:10px;margin-bottom:14px;align-items:center;">
-      <button class="btn" id="btn-reset-cfg">${ico("refresh")} 恢复默认</button>
-      <span style="flex:1;"></span>
-      <button class="btn btn-primary" id="btn-save-cfg">${ico("save")} 保存配置</button>
-    </div>
-    <div id="save-cfg-msg" class="caption" style="text-align:right;margin:-6px 0 10px;"></div>
-
-    <div class="sch-grid">
-
-      <div class="panel-card">
-        <div class="panel-title">${ico("battery")} 电池参数</div>
-        <div class="bat-grid">
-          <div class="field"><label>最低SOC (%) <b id="v-p-socmin">${p.soc_min}</b></label>
-            <input type="range" id="p-socmin" min="5" max="40" value="${p.soc_min}"></div>
-          <div class="field"><label>最高SOC (%) <b id="v-p-socmax">${p.soc_max}</b></label>
-            <input type="range" id="p-socmax" min="70" max="100" value="${p.soc_max}"></div>
-          <div class="field"><label>额定功率 (kW) <b id="v-p-power">${p.rated_power}</b></label>
-            <input type="range" id="p-power" min="500" max="2000" step="100" value="${p.rated_power}"></div>
+        <div class="set-toolbar">
+          <select id="mp-sel" class="mp-sel" aria-label="选择供应商">${mp.providers.map((pr) => `<option value="${esc(pr.id)}" ${pr.id === edit.id ? "selected" : ""}>${esc(pr.name || "未命名")}${pr.id === mp.active_id ? " · 当前" : ""}</option>`).join("")}</select>
+          <button class="btn" id="mp-add">${ico("plus")} 添加供应商</button>
+          <span class="op-spacer"></span>
+          <button class="btn" id="mp-test">${ico("plug")} 测试连接</button>
+          <button class="btn" id="mp-set-active" ${isActiveEdit ? "disabled" : ""}>${isActiveEdit ? "当前使用中" : "设为当前使用"}</button>
+          <button class="btn btn-primary" id="mp-save">${ico("save")} 保存修改</button>
+          <button class="btn btn-danger-ghost" id="mp-del" ${canDeleteProvider ? "" : "disabled"} title="${canDeleteProvider ? "删除该供应商" : "至少保留一个模型供应商"}" aria-label="删除该供应商">${ico("trash")}</button>
         </div>
-        <div class="ro-grid">
-          <div class="metric-row"><span class="metric-label">充放电效率</span><span class="metric-value">${thermalVal("efficiency_pct", "%")}</span></div>
-          <div class="metric-row"><span class="metric-label">热容 C</span><span class="metric-value">${thermalVal("capacity_kj_k", " kJ/K")}</span></div>
-          <div class="metric-row"><span class="metric-label">热阻 R_th</span><span class="metric-value">${thermalVal("resistance_k_w", " K/W")}</span></div>
-          <div class="metric-row"><span class="metric-label">内阻 R</span><span class="metric-value">${thermalVal("internal_resistance_mohm", " mΩ")}</span></div>
-        </div>
-      </div>
-      <div class="panel-card">
-        <div class="panel-title">${ico("money")} 电价配置</div>
-        <div class="grid grid-2" style="gap:10px;">
-          <div class="field"><label>尖峰 (元/kWh)</label><input type="number" id="price-peak" min="0" step="0.00001" value="${p.price_peak}"></div>
-          <div class="field"><label>高峰 (元/kWh)</label><input type="number" id="price-high" min="0" step="0.00001" value="${p.price_high}"></div>
-          <div class="field"><label>平段 (元/kWh)</label><input type="number" id="price-flat" min="0" step="0.00001" value="${p.price_flat}"></div>
-          <div class="field"><label>低谷 (元/kWh)</label><input type="number" id="price-valley" min="0" step="0.00001" value="${p.price_valley}"></div>
-        </div>
-        <div style="margin-top:10px;">
-          ${(engineCfg().price_periods || []).map((pp) => `<div class="metric-row pp-row"><span class="metric-label"><span class="status-tag ${esc(pp.cls)}">${esc(pp.name)}</span></span><span class="metric-value">${esc(pp.hours).replace(/,\s*/g, "<br>")}</span></div>`).join("")}
-        </div>
-        <div class="caption" style="margin-top:8px;">${ico("bulb")} 时段划分与生效月份来自粤发改价格〔2021〕331 号，由引擎下发（<code>PRICE_PERIODS</code>）；这里只改价格数值。</div>
-      </div>
-      <div class="panel-card">
-        <div class="panel-title">${ico("gear")} 优化选项</div>
-        <div class="opt-grid">
-          <label class="check"><input type="checkbox" id="opt-thermal" ${p.include_thermal ? "checked" : ""}>热安全约束</label>
-          <label class="check"><input type="checkbox" id="opt-deg" ${p.include_degradation ? "checked" : ""}>寿命衰减成本</label>
-          <label class="check"><input type="checkbox" id="opt-ml" ${p.use_ml_forecast ? "checked" : ""}>XGBoost负荷预测</label>
-          <label class="check"><input type="checkbox" id="opt-dr" ${p.enable_dr ? "checked" : ""}>需求响应</label>
-        </div>
-        <div style="border-top:1px solid var(--border);margin:10px 0;padding-top:10px;font-size:12.5px;font-weight:600;">编排引擎</div>
-        <div class="eng-grid">
-          <button class="btn" id="eng-lg" style="${p.orchestrator === "LangGraph" ? "background:var(--accent-soft);border-color:var(--accent);color:var(--accent);" : ""}">${ico("hexagon")} LangGraph</button>
-          <button class="btn" id="eng-py" style="${p.orchestrator === "Python" || p.orchestrator === "纯Python" ? "background:var(--accent-soft);border-color:var(--accent);color:var(--accent);" : ""}">${ico("code")} 纯Python</button>
-        </div>
-        <div class="caption">LangGraph: 有向图状态机编排 | 纯Python: 线性流程编排</div>
-      </div>
-    </div>
-        </section>
+        ${presets.length ? `<div class="mp-presets" aria-label="快捷预设">
+          <span class="mp-presets-lbl">预设</span>
+          ${presets.map((pr) => {
+            const added = addedIds.has(pr.id);
+            const active = pr.id === mp.active_id;
+            const cls = active ? "is-active" : (added ? "is-added" : "");
+            const tip = active ? "当前使用中，点击查看" : (added ? "已添加，点击切换编辑" : "点击一键填入参数");
+            return `<button type="button" class="mp-preset-chip ${cls}" data-preset="${esc(pr.id)}" title="${esc(tip)}">${esc(pr.name)}</button>`;
+          }).join("")}
+        </div>` : ""}
 
-        <section class="set-panel" data-p="appearance">
-          <div class="mp-head">
-            <div>
-              <div class="panel-title" style="font-size:15px;">外观主题</div>
-              <div class="caption" style="margin:2px 0 0;">BlockPulse 风格 · 浅色，Arco Pro 风格，切换即时生效，图表自动跟随</div>
-            </div>
-          </div>
-          <div class="ap-wrap">
+        <div class="mp-grid3">
+          <div class="mp-col">
             <div class="panel-card">
-              <div class="panel-title">${ico("palette")} 主题模式</div>
-              <div class="theme-cards">
-                <button type="button" class="theme-card ${State.theme === "light" ? "sel" : ""}" data-th="light">
-                  <span class="tc-check">${ico("check")}</span>
-                  <span class="tc-preview tc-light" aria-hidden="true"><i class="tp-side"></i><i class="tp-main"><i class="tp-bar"></i><i class="tp-chart"></i><i class="tp-btn"></i></i></span>
-                  <b>${ico("sun")} 浅色模式</b><span class="tc-d">Arco Pro 风格，适合日间使用</span>
-                </button>
-                <button type="button" class="theme-card ${State.theme === "dark" ? "sel" : ""}" data-th="dark">
-                  <span class="tc-check">${ico("check")}</span>
-                  <span class="tc-preview tc-dark" aria-hidden="true"><i class="tp-side"></i><i class="tp-main"><i class="tp-bar"></i><i class="tp-chart"></i><i class="tp-btn"></i></i></span>
-                  <b>${ico("moon")} 深色模式</b><span class="tc-d">BlockPulse 风格，适合夜间使用</span>
-                </button>
+              <div class="panel-title">供应商连接</div>
+              <div class="mp-name-url">
+                <div class="field"><label for="mp-name">名称</label><input type="text" id="mp-name" aria-label="供应商名称" value="${esc(edit.name || "")}" placeholder="如：智谱 GLM"></div>
+                <div class="field"><label for="mp-base">Base URL</label><input type="text" id="mp-base" aria-label="Base URL" value="${esc(edit.base_url || "")}" placeholder="https://api.example.com/v1"></div>
+              </div>
+              <div class="mp-duo" style="margin-top:12px;">
+                <div class="field"><label for="mp-key">API Key</label>
+                  <div class="pw-wrap"><input type="password" id="mp-key" aria-label="API Key" value="" placeholder="${edit.has_key ? "留空保持不变" : "sk-..."}"><button type="button" class="pw-eye" id="mp-eye" title="显示/隐藏" aria-label="显示或隐藏 API Key">${ico("eye")}</button></div>
+                  <div class="field-hint" id="mp-key-hint">${edit.has_key ? "已配置 " + esc(edit.api_key_masked || "****") : "未配置"}</div></div>
+                <div class="field"><label for="mp-fmt">接口格式</label>
+                  <select id="mp-fmt" aria-label="接口格式">${fmtOptions.map((f) => `<option value="${esc(f)}" title="${esc(f)}" ${f === edit.api_format ? "selected" : ""}>${esc(fmtShort(f))}</option>`).join("")}</select>
+                  <div class="field-hint">${esc(fmtPath(edit.api_format) || "")}</div></div>
+              </div>
+              <div class="field" style="margin-top:12px;width:calc(50% - 5px);min-width:140px;"><label for="lp-timeout">超时 (秒)</label><input type="number" id="lp-timeout" aria-label="请求超时秒数" min="5" max="180" step="5" value="${lp.timeout}"></div>
+            </div>
+          </div>
+
+          <div class="mp-col">
+            <div class="panel-card">
+              <div class="panel-title">模型列表</div>
+              <div id="mp-models" class="mp-model-list">
+                ${(edit.models || []).map((m) => {
+                  const enabled = (edit.enabled_models || edit.models || []).includes(m);
+                  return `<div class="mp-model-row">
+                    <span>${ico("box")} ${esc(m)}</span>
+                    <label class="switch"><input type="checkbox" data-model="${esc(m)}" aria-label="启用模型 ${esc(m)}" ${enabled ? "checked" : ""}><span class="track"></span></label></div>`;
+                }).join("")}
+              </div>
+              <div style="display:flex;gap:8px;margin-top:10px;align-items:center;">
+                <input type="text" id="mp-new-model" aria-label="新增模型名称" class="input" placeholder="如：glm-4.7" style="flex:1 1 120px;min-width:0;">
+                <button class="btn btn-sm" id="mp-add-model">${ico("plus")} 添加模型</button>
               </div>
             </div>
             <div class="panel-card">
-              <div class="panel-title">${ico("sliders")} 外观偏好</div>
-              <div class="pref-grid">
-                <div class="pref-row">
-                  <div><div class="pt">跟随系统主题</div><div class="pd">开启后自动切换深浅色，手动选择将关闭此项</div></div>
-                  <label class="switch"><input type="checkbox" id="pref-sys"><span class="track"></span></label>
+              <div class="panel-title">推理参数</div>
+              <div class="mp-infer-row">
+                <div class="field" style="flex:1 1 160px;">
+                  <label for="lp-temp" style="display:flex;justify-content:space-between;"><span>温度</span><b class="num" id="lp-tv">${lp.temperature}</b></label>
+                  <div class="range-box"><input type="range" id="lp-temp" aria-label="推理温度" min="0" max="1" step="0.05" value="${lp.temperature}"></div>
                 </div>
-                <div class="pref-row">
-                  <div><div class="pt">界面动画效果</div><div class="pd">关闭后停用过渡与动画，可提升低性能设备流畅度</div></div>
-                  <label class="switch"><input type="checkbox" id="pref-anim"><span class="track"></span></label>
-                </div>
-                <div class="pref-row">
-                  <div><div class="pt">侧边栏默认收起</div><div class="pd">下次打开页面时侧栏直接收起，窄屏友好</div></div>
-                  <label class="switch"><input type="checkbox" id="pref-sb"><span class="track"></span></label>
-                </div>
-                <div class="pref-row">
-                  <div><div class="pt">紧凑模式</div><div class="pd">减少卡片与页面间距，一屏显示更多内容</div></div>
-                  <label class="switch"><input type="checkbox" id="pref-compact"><span class="track"></span></label>
-                </div>
+                <div class="field" style="width:128px;"><label for="lp-tok">最大 Tokens</label><input type="number" id="lp-tok" aria-label="最大 Tokens" min="128" max="8192" step="128" value="${lp.max_tokens}"></div>
+                <label class="switch-inline" for="lp-stream" title="开启后逐字流式返回"><span>流式</span><label class="switch"><input type="checkbox" id="lp-stream" aria-label="流式输出" ${lp.stream ? "checked" : ""}><span class="track"></span></label></label>
+                <button class="btn btn-sm" id="lp-save">${ico("save")} 保存</button>
               </div>
             </div>
-            <div class="caption ap-tip">${ico("bulb")} 提示：主题与外观偏好保存在本地浏览器，清除缓存后恢复默认</div>
           </div>
-        </section>
+        </div>
 
+        <div class="set-bottom-grid">
+          <div class="panel-card">
+            <div class="panel-title" style="justify-content:space-between;margin-bottom:12px;">
+              <span style="display:inline-flex;align-items:center;gap:7px;">${ico("money")} 站点与电价</span>
+              <span style="display:inline-flex;gap:8px;align-items:center;">
+                <span id="save-cfg-msg" class="caption" style="margin:0;"></span>
+                <button class="btn btn-sm" id="btn-save-cfg">${ico("save")} 保存电价</button>
+              </span>
+            </div>
+            <div class="price-inputs-4">
+              <div class="field"><label for="price-peak">尖峰</label><input type="number" id="price-peak" aria-label="尖峰电价" min="0" step="0.00001" value="${p.price_peak}"></div>
+              <div class="field"><label for="price-high">高峰</label><input type="number" id="price-high" aria-label="高峰电价" min="0" step="0.00001" value="${p.price_high}"></div>
+              <div class="field"><label for="price-flat">平段</label><input type="number" id="price-flat" aria-label="平段电价" min="0" step="0.00001" value="${p.price_flat}"></div>
+              <div class="field"><label for="price-valley">低谷</label><input type="number" id="price-valley" aria-label="低谷电价" min="0" step="0.00001" value="${p.price_valley}"></div>
+            </div>
+            <div class="pp-grid2">
+              ${(engineCfg().price_periods || []).map((pp) => `<div class="pp-chip"><span class="status-tag ${esc(pp.cls)}">${esc(pp.name)}</span><span class="num pp-hrs">${esc(pp.hours)}</span></div>`).join("")}
+            </div>
+            <div class="site-meta-row">
+              <div class="ro-chip"><span>效率</span><b class="num">${thermalVal("efficiency_pct", "%")}</b></div>
+              <div class="ro-chip"><span>热容</span><b class="num">${thermalVal("capacity_kj_k", " kJ/K")}</b></div>
+              <div class="ro-chip"><span>热阻</span><b class="num">${thermalVal("resistance_k_w", " K/W")}</b></div>
+              <div class="ro-chip"><span>内阻</span><b class="num">${thermalVal("internal_resistance_mohm", " mΩ")}</b></div>
+            </div>
+            <div class="eng-inline-row">
+              <span class="metric-label" style="font-size:12.5px;">编排引擎</span>
+              <div class="subtabs" style="margin:0;">
+                <button class="subtab ${p.orchestrator === "LangGraph" ? "active" : ""}" id="eng-lg" type="button">${ico("hexagon")} LangGraph</button>
+                <button class="subtab ${p.orchestrator === "Python" || p.orchestrator === "纯Python" ? "active" : ""}" id="eng-py" type="button">${ico("code")} 纯 Python</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <div class="panel-title" style="margin-bottom:4px;">${ico("palette")} 外观与偏好</div>
+            <div class="caption" style="margin:0 0 12px;">浅色 Arco Pro 风格，深色 BlockPulse 风格，切换即时生效，图表自动跟随</div>
+            <div class="theme-cards">
+              <button type="button" class="theme-card ${State.theme === "light" ? "sel" : ""}" data-th="light">
+                <span class="tc-check">${ico("check")}</span>
+                <span class="tc-preview tc-light" aria-hidden="true"><i class="tp-side"></i><i class="tp-main"><i class="tp-bar"></i><i class="tp-chart"></i><i class="tp-btn"></i></i></span>
+                <b>${ico("sun")} 浅色</b>
+              </button>
+              <button type="button" class="theme-card ${State.theme === "dark" ? "sel" : ""}" data-th="dark">
+                <span class="tc-check">${ico("check")}</span>
+                <span class="tc-preview tc-dark" aria-hidden="true"><i class="tp-side"></i><i class="tp-main"><i class="tp-bar"></i><i class="tp-chart"></i><i class="tp-btn"></i></i></span>
+                <b>${ico("moon")} 深色</b>
+              </button>
+            </div>
+            <div class="pref-grid" style="margin-top:12px;">
+              <div class="pref-tile">
+                <label class="pt" for="pref-sys">跟随系统</label>
+                <label class="switch"><input type="checkbox" id="pref-sys" aria-label="跟随系统主题"><span class="track"></span></label>
+              </div>
+              <div class="pref-tile">
+                <label class="pt" for="pref-anim">界面动画</label>
+                <label class="switch"><input type="checkbox" id="pref-anim" aria-label="界面动画"><span class="track"></span></label>
+              </div>
+              <div class="pref-tile">
+                <label class="pt" for="pref-sb">侧栏默认收起</label>
+                <label class="switch"><input type="checkbox" id="pref-sb" aria-label="侧栏默认收起"><span class="track"></span></label>
+              </div>
+              <div class="pref-tile">
+                <label class="pt" for="pref-compact">紧凑模式</label>
+                <label class="switch"><input type="checkbox" id="pref-compact" aria-label="紧凑模式"><span class="track"></span></label>
+              </div>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
-
   `;
 
-  /* 左侧分类导航切换 */
-  $$(".set-nav-item", root).forEach((b) => b.addEventListener("click", () => {
-    $$(".set-nav-item", root).forEach((x) => x.classList.remove("active"));
-    $$(".set-panel", root).forEach((x) => x.classList.remove("active"));
-    b.classList.add("active");
-    $(`.set-panel[data-p="${b.dataset.panel}"]`, root).classList.add("active");
-  }));
+  // v4.0 设置页脏状态提示条（macOS Settings 未保存变更 -> 放弃 / 保存）
+  const dirtyBar = document.createElement("div");
+  dirtyBar.id = "settings-dirty-bar";
+  dirtyBar.className = "dirty-bar";
+  dirtyBar.style.display = dirtySources.size ? "flex" : "none";
+  dirtyBar.innerHTML = `<span>${ico("info")} 检测到未保存的参数变更</span>`
+    + `<div style="display:flex;gap:8px;"><button class="btn btn-sm" id="st-dirty-discard">放弃</button>`
+    + `<button class="btn btn-sm btn-primary" id="st-dirty-save">保存并生效</button></div>`;
+  root.prepend(dirtyBar);
+  const syncDirtyBar = () => {
+    dirtyBar.style.display = dirtySources.size ? "flex" : "none";
+  };
+  const markDirty = (source) => {
+    dirtySources.add(source);
+    syncDirtyBar();
+  };
 
-  /* 可拖拽分隔条：调整左导航宽度（170-360px），localStorage 持久化，键盘可微调 */
-  const layout = $(".settings-layout", root);
-  const resizer = $(".set-resizer", root);
-  const NAV_MIN = 170, NAV_MAX = 360, NAV_KEY = "set_nav_w";
-  const applyNavW = (w) => {
-    w = Math.min(NAV_MAX, Math.max(NAV_MIN, Math.round(w)));
-    layout.style.setProperty("--nav-w", w + "px");
-    return w;
-  };
-  const saveNavW = () => {
-    const w = parseInt(layout.style.getPropertyValue("--nav-w")) || 200;
-    localStorage.setItem(NAV_KEY, String(w));
-    return w;
-  };
-  applyNavW(Number(localStorage.getItem(NAV_KEY)) || 200);
-  let navDrag = null;
-  resizer.addEventListener("pointerdown", (e) => {
-    e.preventDefault();
-    navDrag = { x: e.clientX, w: parseInt(layout.style.getPropertyValue("--nav-w")) || 200 };
-    layout.classList.add("dragging");
-    resizer.classList.add("active");
-    resizer.setPointerCapture(e.pointerId);
+  const collectLlmParams = () => ({
+    ...(mp.llm_params || {}),
+    temperature: Number($("#lp-temp", root).value),
+    max_tokens: Number($("#lp-tok", root).value),
+    timeout: Number($("#lp-timeout", root).value),
+    stream: $("#lp-stream", root).checked,
   });
-  resizer.addEventListener("pointermove", (e) => {
-    if (!navDrag) return;
-    applyNavW(navDrag.w + (e.clientX - navDrag.x));
-  });
-  const endNavDrag = () => {
-    if (!navDrag) return;
-    navDrag = null;
-    layout.classList.remove("dragging");
-    resizer.classList.remove("active");
-    saveNavW();
+  const collectEdit = () => {
+    const enabled = $$("#mp-models input[type=checkbox]", root).filter((c) => c.checked).map((c) => c.dataset.model);
+    return {
+      ...edit,
+      name: $("#mp-name", root).value.trim() || edit.name,
+      base_url: $("#mp-base", root).value.trim(),
+      api_key: $("#mp-key", root).value.trim() || edit.api_key || "",
+      api_format: $("#mp-fmt", root).value,
+      enabled_models: enabled,
+    };
   };
-  resizer.addEventListener("pointerup", endNavDrag);
-  resizer.addEventListener("pointercancel", endNavDrag);
-  resizer.addEventListener("keydown", (e) => {
-    const cur = parseInt(layout.style.getPropertyValue("--nav-w")) || 200;
-    if (e.key === "ArrowLeft") { e.preventDefault(); applyNavW(cur - 12); saveNavW(); }
-    if (e.key === "ArrowRight") { e.preventDefault(); applyNavW(cur + 12); saveNavW(); }
+  const buildProviderSavePayload = () => {
+    Object.assign(edit, collectEdit());
+    const nextLlm = collectLlmParams();
+    return { ...mp, llm_params: nextLlm };
+  };
+  const refreshProviderUI = (selId, opts = {}) => {
+    mp.llm_params = collectLlmParams();
+    State.mpEditId = selId;
+    _renderSettings(root, mp, Boolean(opts.focusKey), { userList, dirtySources });
+  };
+  if (focusKey) {
+    requestAnimationFrame(() => { const k = $("#mp-key", root); if (k) k.focus(); });
+  }
+  $("#mp-sel", root).addEventListener("change", (e) => {
+    Object.assign(edit, collectEdit());
+    refreshProviderUI(e.target.value);
   });
-
-  const refreshProviderUI = (selId) => { State.mpEditId = selId; App.renderPage("settings", true); };
-  $("#mp-sel", root).addEventListener("change", (e) => refreshProviderUI(e.target.value));
+  $$(".mp-preset-chip", root).forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const pid = btn.dataset.preset;
+      const preset = presets.find((x) => x.id === pid);
+      if (!preset) return;
+      Object.assign(edit, collectEdit());
+      if (mp.providers.some((x) => x.id === pid)) {
+        refreshProviderUI(pid);
+        return;
+      }
+      if (mp.providers.length >= 20) {
+        toast("供应商数量已达上限（20）", "err");
+        return;
+      }
+      const presetModels = [...(preset.models || [])];
+      mp.providers.push({
+        id: preset.id,
+        name: preset.name,
+        base_url: preset.base_url,
+        api_key: "",
+        api_format: preset.api_format || fmtOptions[0],
+        models: presetModels,
+        enabled_models: [...presetModels],
+      });
+      markDirty("llm");
+      toast(`已填入 ${preset.name}，填写 API Key 后点「保存修改」`, "ok");
+      refreshProviderUI(pid, { focusKey: true });
+    });
+  });
   $("#mp-add", root).addEventListener("click", () => {
+    if (mp.providers.length >= 20) {
+      toast("供应商数量已达上限（20）", "err");
+      return;
+    }
+    Object.assign(edit, collectEdit());
     const nid = "custom-" + Math.random().toString(16).slice(2, 10);
-    mp.providers.push({ id: nid, name: "新供应商", base_url: "", api_key: "", api_format: fmtOptions[0], models: [] });
-    refreshProviderUI(nid);
-  });
-  const collectEdit = () => ({
-    ...edit,
-    name: $("#mp-name", root).value.trim() || edit.name,
-    base_url: $("#mp-base", root).value.trim(),
-    api_key: $("#mp-key", root).value.trim(),
-    api_format: $("#mp-fmt", root).value,
+    mp.providers.push({
+      id: nid,
+      name: "新供应商",
+      base_url: "",
+      api_key: "",
+      api_format: fmtOptions[0],
+      models: [],
+      enabled_models: [],
+      has_key: false,
+      api_key_masked: "",
+    });
+    markDirty("llm");
+    toast("已新增供应商草稿，填写信息后点击「保存修改」生效", "ok");
+    refreshProviderUI(nid, { focusKey: true });
   });
   $("#mp-add-model", root).addEventListener("click", () => {
-    const nm = $("#mp-new-model", root).value.trim();
-    if (nm && !(edit.models || []).includes(nm)) { (edit.models = edit.models || []).push(nm); refreshProviderUI(edit.id); }
+    Object.assign(edit, collectEdit());
+    const nmInput = $("#mp-new-model", root);
+    const nm = nmInput.value.trim();
+    if (!nm) {
+      toast("请输入模型名称", "err");
+      return;
+    }
+    edit.models = Array.isArray(edit.models) ? edit.models : [];
+    if (edit.models.includes(nm)) {
+      toast("该模型已存在", "err");
+      return;
+    }
+    edit.models.push(nm);
+    edit.enabled_models = Array.from(new Set([...(edit.enabled_models || []), nm]));
+    nmInput.value = "";
+    markDirty("llm");
+    refreshProviderUI(edit.id);
   });
   $("#mp-test", root).addEventListener("click", async (e) => {
-    const btn = e.currentTarget; btn.disabled = true;
+    const btn = e.currentTarget;
+    btn.disabled = true;
     const prov = collectEdit();
     Object.assign(edit, prov);
-    const r = await API.post("/api/providers/test", { provider: prov });
-    toast(r.msg, r.ok ? "ok" : "err");
-    btn.disabled = false;
+    try {
+      const r = await API.post("/api/providers/test", { provider: prov });
+      toast(r.msg, r.ok ? "ok" : "err");
+    } catch (err) {
+      toast("连接测试失败：" + (err.message || "服务暂不可用"), "err");
+    } finally {
+      btn.disabled = false;
+    }
   });
   $("#mp-set-active", root).addEventListener("click", async () => {
-    Object.assign(edit, collectEdit());
-    mp.active_id = edit.id;
-    await API.post("/api/providers/save", { state: mp });
-    toast(`当前使用：${edit.name}`, "ok");
-    App.refreshAgentCard();
+    const prevActive = mp.active_id;
+    try {
+      const payload = buildProviderSavePayload();
+      payload.active_id = edit.id;
+      await API.post("/api/providers/save", { state: payload });
+      mp.active_id = edit.id;
+      mp.llm_params = payload.llm_params;
+      dirtySources.delete("llm");
+      syncDirtyBar();
+      toast(`当前使用：${edit.name}`, "ok");
+      App.refreshAgentCard();
+      App.renderPage("settings", true);
+    } catch (err) {
+      mp.active_id = prevActive;
+      toast("切换供应商失败：" + (err.message || "服务暂不可用"), "err");
+    }
   });
+  const saveProvidersAndLlm = async () => {
+    const payload = buildProviderSavePayload();
+    await API.post("/api/providers/save", { state: payload });
+    mp.llm_params = payload.llm_params;
+    dirtySources.delete("llm");
+    syncDirtyBar();
+  };
   $("#mp-save", root).addEventListener("click", async () => {
-    Object.assign(edit, collectEdit());
-    const enabled = $$("#mp-models input[type=checkbox]", root).filter((c) => c.checked).map((c) => c.dataset.model);
-    if (enabled.length) edit.enabled_models = enabled;
-    await API.post("/api/providers/save", { state: mp });
-    toast("供应商配置已保存", "ok");
+    try {
+      await saveProvidersAndLlm();
+      toast("供应商配置已保存", "ok");
+      App.refreshAgentCard();
+      App.renderPage("settings", true);
+    } catch (err) {
+      toast("保存供应商配置失败：" + (err.message || "服务暂不可用"), "err");
+    }
   });
   $("#mp-del", root).addEventListener("click", async () => {
-    mp.providers = mp.providers.filter((x) => x.id !== edit.id);
-    if (!mp.providers.length) mp.providers.push({ id: "deepseek-official", name: "DeepSeek 官方", base_url: "https://api.deepseek.com/v1", api_key: "", api_format: fmtOptions[0], models: ["deepseek-chat"] });
-    if (mp.active_id === edit.id) mp.active_id = mp.providers[0].id;
-    await API.post("/api/providers/save", { state: mp });
-    toast("供应商已删除", "ok");
-    refreshProviderUI(mp.active_id);
+    if (mp.providers.length <= 1) {
+      toast("至少保留一个模型供应商，请先添加新供应商后再删除", "err");
+      return;
+    }
+    const targetName = edit.name || edit.id || "该供应商";
+    const confirmed = await uiConfirm(`确认删除供应商「${targetName}」？此操作立即生效且不可撤销。`);
+    if (!confirmed) return;
+    const nextProviders = mp.providers.filter((x) => x.id !== edit.id);
+    const nextActive = mp.active_id === edit.id ? nextProviders[0].id : mp.active_id;
+    const payload = { ...mp, providers: nextProviders, active_id: nextActive, llm_params: collectLlmParams() };
+    try {
+      await API.post("/api/providers/save", { state: payload });
+      mp.providers = nextProviders;
+      mp.active_id = nextActive;
+      dirtySources.delete("llm");
+      syncDirtyBar();
+      toast("供应商已删除", "ok");
+      State.mpEditId = mp.active_id;
+      App.refreshAgentCard();
+      App.renderPage("settings", true);
+    } catch (err) {
+      toast("删除供应商失败：" + (err.message || "服务暂不可用"), "err");
+    }
   });
   $("#lp-temp", root).addEventListener("input", (e) => {
     $("#lp-tv", root).textContent = e.target.value;
@@ -1731,59 +1919,82 @@ const fmtPath = (f) => { const m = /\(([^)]+)\)/.exec(String(f || "")); return m
     inp.type = show ? "text" : "password";
     $("#mp-eye", root).innerHTML = show ? ico("eyeOff") : ico("eye");
   });
-  /* 流式输出开关：即时生效——此前必须另点「保存推理参数」才落盘，
-     用户拨了开关以为已开启，对话仍是整段返回。 */
+  /* 流式输出开关：即时生效，失败时同步回滚 DOM 与内存状态 */
   $("#lp-stream", root).addEventListener("change", async (e) => {
-    mp.llm_params = {
-      ...(mp.llm_params || {}),
-      temperature: Number($("#lp-temp", root).value),
-      max_tokens: Number($("#lp-tok", root).value),
-      timeout: Number($("#lp-timeout", root).value),
-      stream: e.target.checked,
-    };
+    const el = e.target;
+    const newVal = Boolean(el.checked);
+    const oldVal = !newVal;
+    const prevLlm = { ...(mp.llm_params || {}) };
+    const nextLlm = { ...collectLlmParams(), stream: newVal };
+    mp.llm_params = nextLlm;
     try {
       await API.post("/api/providers/save", { state: mp });
-      toast(e.target.checked ? "已开启流式输出（对话逐字返回）" : "已关闭流式输出（整段返回）", "ok");
+      toast(newVal ? "已开启流式输出（对话逐字返回）" : "已关闭流式输出（整段返回）", "ok");
     } catch (err) {
-      e.target.checked = !e.target.checked;
-      toast("保存失败：" + err.message);
+      el.checked = oldVal;
+      mp.llm_params = { ...prevLlm, stream: oldVal };
+      toast("保存失败：" + (err.message || "服务暂不可用"), "err");
     }
   });
   $("#lp-save", root).addEventListener("click", async () => {
-    mp.llm_params = { temperature: Number($("#lp-temp", root).value), max_tokens: Number($("#lp-tok", root).value),
-      timeout: Number($("#lp-timeout", root).value), stream: $("#lp-stream", root).checked };
-    await API.post("/api/providers/save", { state: mp });
-    toast("推理参数已保存", "ok");
+    try {
+      await saveProvidersAndLlm();
+      toast("推理参数已保存", "ok");
+    } catch (err) {
+      toast("保存推理参数失败：" + (err.message || "服务暂不可用"), "err");
+    }
   });
   // 配置保存/恢复
-  $("#btn-save-cfg", root).addEventListener("click", async () => {
+  const saveScheduleParams = async () => {
     await collectSettingsParams(root);
     const r = await API.post("/api/settings/save");
     $("#save-cfg-msg", root).innerHTML = ico("check") + " " + esc(r.msg);
-    const db = $("#settings-dirty-bar", root);
-    if (db) db.style.display = "none";
-    toast("配置已保存", "ok");
+    dirtySources.delete("schedule");
+    syncDirtyBar();
+  };
+  $("#btn-save-cfg", root).addEventListener("click", async () => {
+    try {
+      await saveScheduleParams();
+      toast("配置已保存", "ok");
+    } catch (err) {
+      toast("保存配置失败：" + (err.message || "服务暂不可用"), "err");
+    }
   });
-  // v4.0 设置页脏状态提示条（macOS Settings 未保存变更 -> 放弃 / 保存）
-  const dirtyBar = document.createElement("div");
-  dirtyBar.id = "settings-dirty-bar";
-  dirtyBar.className = "dirty-bar";
-  dirtyBar.style.display = "none";
-  dirtyBar.innerHTML = `<span>${ico("info")} 检测到未保存的参数变更</span>`
-    + `<div style="display:flex;gap:8px;"><button class="btn btn-sm" id="st-dirty-discard">放弃</button>`
-    + `<button class="btn btn-sm btn-primary" id="st-dirty-save">保存并生效</button></div>`;
-  root.prepend(dirtyBar);
-  root.addEventListener("input", (ev) => {
-    const id = (ev.target && ev.target.id) || "";
-    if (/^(p-|price-|lp-|mp-)/.test(id)) dirtyBar.style.display = "flex";
-  });
-  $("#st-dirty-discard", root).addEventListener("click", () => { App.renderPage("settings", true); });
-  $("#st-dirty-save", root).addEventListener("click", () => { $("#btn-save-cfg", root).click(); });
-  $("#btn-reset-cfg", root).addEventListener("click", async () => {
-    const r = await API.post("/api/settings/reset");
-    State.boot.params = r.params;
-    toast("已恢复默认配置", "ok");
+  const setBody = $(".set-body", root);
+  if (setBody) {
+    setBody.addEventListener("input", (ev) => {
+      const id = (ev.target && ev.target.id) || "";
+      if (/^price-/.test(id)) markDirty("schedule");
+      else if (/^(lp-|mp-)/.test(id) && id !== "mp-new-model") markDirty("llm");
+    });
+    setBody.addEventListener("change", (ev) => {
+      const t = ev.target;
+      const id = (t && t.id) || "";
+      if (id === "mp-fmt") markDirty("llm");
+      else if (t && t.matches && t.matches("#mp-models input[type=checkbox]")) markDirty("llm");
+    });
+  }
+  $("#st-dirty-discard", root).addEventListener("click", () => {
+    dirtySources.clear();
     App.renderPage("settings", true);
+  });
+  $("#st-dirty-save", root).addEventListener("click", async () => {
+    const tasks = [];
+    if (dirtySources.has("schedule")) tasks.push(saveScheduleParams());
+    if (dirtySources.has("llm")) tasks.push(saveProvidersAndLlm());
+    if (!tasks.length) {
+      syncDirtyBar();
+      return;
+    }
+    try {
+      await Promise.all(tasks);
+      syncDirtyBar();
+      toast("配置已保存", "ok");
+      App.refreshAgentCard();
+    } catch (err) {
+      syncDirtyBar();
+      toast("保存失败：" + (err.message || "服务暂不可用"), "err");
+    }
   });
   // 主题
   /* 外观主题卡片 + 外观偏好开关 */
@@ -1826,10 +2037,6 @@ const fmtPath = (f) => { const m = /\(([^)]+)\)/.exec(String(f || "")); return m
     if (!hasChartObserver()) setTimeout(reflowCharts, 300);
     toast(prefCp.checked ? "已切换为紧凑模式" : "已恢复标准间距", "ok");
   });
-  // 参数滑杆
-  [["p-socmin", "v-p-socmin"], ["p-socmax", "v-p-socmax"], ["p-power", "v-p-power"]].forEach(([i, v]) => {
-    $("#" + i, root).addEventListener("input", (e) => { $("#" + v, root).textContent = e.target.value; });
-  });
   // 编排引擎
   $("#eng-lg", root).addEventListener("click", async () => {
     await API.post("/api/params", { orchestrator: "LangGraph", clear_cache: true });
@@ -1839,21 +2046,23 @@ const fmtPath = (f) => { const m = /\(([^)]+)\)/.exec(String(f || "")); return m
     await API.post("/api/params", { orchestrator: "Python", clear_cache: true });
     State.boot.params.orchestrator = "Python"; App.renderPage("settings", true);
   });
-  // 角色与账户管理卡片（挂载到右侧 .set-body 内，避免跨到左侧二级导航下方）
+  // 紧凑单行会话与 RBAC 账户条
   const roleBox = document.createElement("div");
-  roleBox.className = "panel-card";
-  roleBox.style.marginTop = "18px";
-  roleBox.innerHTML = `<div class="panel-title">${ico("shield")} 当前会话与 RBAC 账户</div>`
-    + `<div style="font-size:12.5px;color:var(--text-2);margin-bottom:8px;">当前登录：<b>${esc(State.boot.username || "admin")}</b> · 角色：<span class="status-tag st-ok">${esc(State.boot.role || "admin")}</span></div>`
+  roleBox.className = "panel-card rbac-bar";
+  roleBox.innerHTML = `<div class="rbac-info">`
+    + `<span class="rbac-title">${ico("shield")} <b>${esc(State.boot.username || "admin")}</b> <span class="status-tag st-ok">${esc(State.boot.role || "admin")}</span></span>`
     + (isAdmin
-      ? `<div style="font-size:12px;color:var(--text-3);margin-bottom:8px;">已注册账户：${userList.map((u) => `<code>${esc(u.username)}</code>(${esc(u.role)})`).join("、") || "仅主管理员"}</div>`
-        + `<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:12.5px;">`
-        + `<input id="u-name" class="input" placeholder="用户名" style="width:130px;">`
-        + `<input id="u-pwd" class="input" type="password" placeholder="口令(≥8位)" style="width:136px;">`
-        + `<select id="u-role" class="input" style="width:116px;"><option value="viewer">viewer</option><option value="operator">operator</option><option value="admin">admin</option></select>`
+      ? `<span class="rbac-users">${userList.map((u) => `<code>${esc(u.username)}</code>(${esc(u.role)})`).join("、") || "仅主管理员"}</span>`
+      : `<span class="rbac-users">只读 / 受 RBAC 保护</span>`)
+    + `</div>`
+    + (isAdmin
+      ? `<div class="rbac-form">`
+        + `<input id="u-name" aria-label="用户名" class="input" placeholder="用户名" style="width:120px;">`
+        + `<input id="u-pwd" aria-label="口令" class="input" type="password" placeholder="口令(≥8位)" style="width:128px;">`
+        + `<select id="u-role" aria-label="账户角色" class="input" style="width:108px;"><option value="viewer">viewer</option><option value="operator">operator</option><option value="admin">admin</option></select>`
         + `<button class="btn btn-sm" id="u-add">${ico("plus")} 添加/更新</button>`
-        + `<span id="u-msg" style="color:var(--text-3);"></span></div>`
-      : `<div style="font-size:12px;color:var(--text-3);">非管理员角色仅可查看与按权限操作，供应商与多用户管理受 RBAC 保护。</div>`);
+        + `<span id="u-msg" style="color:var(--text-3);font-size:12px;"></span></div>`
+      : ``);
   (root.querySelector(".set-body") || root).appendChild(roleBox);
   const uAdd = $("#u-add", root);
   if (uAdd) uAdd.addEventListener("click", async () => {
@@ -1872,16 +2081,14 @@ const fmtPath = (f) => { const m = /\(([^)]+)\)/.exec(String(f || "")); return m
   });
 }
 
-/* 收集设置页参数（保存配置前调用） */
+/* 收集设置页电价参数（高频调度参数已归位至「充放电调度」页） */
 async function collectSettingsParams(root) {
   const g = (id) => $(id, root);
   const payload = {
-    soc_min: Number(g("#p-socmin").value), soc_max: Number(g("#p-socmax").value),
-    rated_power: Number(g("#p-power").value),
-    price_peak: Number(g("#price-peak").value), price_high: Number(g("#price-high").value),
-    price_flat: Number(g("#price-flat").value), price_valley: Number(g("#price-valley").value),
-    include_thermal: g("#opt-thermal").checked, include_degradation: g("#opt-deg").checked,
-    use_ml_forecast: g("#opt-ml").checked, enable_dr: g("#opt-dr").checked,
+    price_peak: Number(g("#price-peak").value),
+    price_high: Number(g("#price-high").value),
+    price_flat: Number(g("#price-flat").value),
+    price_valley: Number(g("#price-valley").value),
   };
   await API.post("/api/params", payload);
   Object.assign(State.boot.params, payload);
@@ -2351,21 +2558,42 @@ function renderSizingAndBilling(root) {
     const n = Number(v || 0);
     return (n < 0 ? "-¥" : "¥") + Math.abs(n).toLocaleString("zh-CN", { maximumFractionDigits: 0 });
   };
-  const parseGrid = (txt) => String(txt || "").split(/[,，\s]+/).map(Number).filter((x) => Number.isFinite(x) && x > 0);
+  const parseGridStrict = (txt, label) => {
+    const tokens = String(txt || "").split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean);
+    if (!tokens.length) {
+      return { error: `${label}请输入大于 0 的数值，用逗号分隔` };
+    }
+    const vals = [];
+    for (const tok of tokens) {
+      const num = Number(tok);
+      if (!Number.isFinite(num) || num <= 0) {
+        return { error: `${label}请输入大于 0 的数值，用逗号分隔` };
+      }
+      vals.push(num);
+    }
+    if (vals.length > 6) {
+      return { error: `${label}项数超出限制，当前 ${vals.length} 项，限 1~6 项` };
+    }
+    return { values: vals };
+  };
 
   const sBtn = $("#v31-sizing-run", root);
   sBtn.addEventListener("click", async () => {
     const out = $("#v31-sizing-out", root);
     const chartEl = $("#v31-sizing-chart", root);
     const sensWrap = $("#v31-sens-wrap", root);
+    const pRes = parseGridStrict($("#v31-pmw", root).value, "功率网格");
+    if (pRes.error) { out.textContent = pRes.error; toast(pRes.error, "err"); return; }
+    const dRes = parseGridStrict($("#v31-dur", root).value, "时长网格");
+    if (dRes.error) { out.textContent = dRes.error; toast(dRes.error, "err"); return; }
     sBtn.disabled = true;
     const bar = $("#solve-bar");
     if (bar) bar.style.width = "30%";
     out.textContent = "正在多线程并发评估容量网格…";
     try {
       const r = await API.post("/api/sizing/run", {
-        power_mw_grid: parseGrid($("#v31-pmw", root).value),
-        duration_hours_grid: parseGrid($("#v31-dur", root).value),
+        power_mw_grid: pRes.values,
+        duration_hours_grid: dRes.values,
         pv_kwp: Math.max(0, Number($("#v31-pv", root).value) || 0),
         capex_per_kwh: Number($("#v31-ckwh", root).value) || 800,
         discount_rate_pct: Number($("#v31-dr", root).value) || 6,

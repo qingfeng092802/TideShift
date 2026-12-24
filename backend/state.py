@@ -142,6 +142,7 @@ class AppState:
         self._SOLVE_DISK_DIR = os.path.join(ROOT, ".solve_cache")
         self.solve_thread: Optional[threading.Thread] = None
         self.solve_future: Optional[Future] = None
+        self._progress_lock = threading.Lock()
         self.progress = {"running": False, "percent": 0, "label": "", "cache_hit": False,
                          "done": False, "error": "", "warning": ""}
         # --- 模型供应商配置（按会话隔离，不污染全局默认凭据） ---
@@ -215,6 +216,17 @@ class AppState:
         key = p.get("api_key") or os.getenv("DEEPSEEK_API_KEY", "") or os.getenv("OPENAI_API_KEY", "")
         model = p["models"][0] if p.get("models") else "deepseek-chat"
         return key, p.get("base_url", ""), model, params
+
+    def update_progress(self, **kwargs):
+        with self._progress_lock:
+            self.progress.update(kwargs)
+
+    def get_progress_snapshot(self) -> dict:
+        with self._progress_lock:
+            out = dict(self.progress)
+        out["solved"] = self.viz is not None
+        out.pop("trace", None)
+        return out
 
     def clear_solve_state(self):
         # 递增世代号：让任何仍在运行的旧求解/对话线程回写时自动作废，杜绝竞态覆盖

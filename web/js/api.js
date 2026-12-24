@@ -137,6 +137,80 @@ function authHeaders() {
 }
 function authLogout() { localStorage.removeItem(AUTH_TOKEN_KEY); }
 
+const _HTTP_STATUS_CN = {
+  400: "请求参数有误，请检查输入后重试",
+  401: "未登录或会话已过期，请重新登录",
+  403: "权限不足，无法执行该操作",
+  404: "请求的资源不存在",
+  409: "当前状态冲突，请确认后重试",
+  422: "输入参数校验未通过，请检查字段范围",
+  500: "服务端处理异常，请稍后重试",
+  503: "服务暂时不可用，请稍后重试",
+};
+const _FIELD_LABEL_CN = {
+  username: "用户名",
+  password: "口令",
+  new_password: "新口令",
+  old_password: "原口令",
+  role: "角色",
+  depth: "树深度",
+  xgb_max_depth: "树深度",
+  xgb_lr: "学习率",
+  xgb_n_est: "估计器数量",
+  target: "目标削减功率",
+  subsidy: "补贴单价",
+  start: "开始时间",
+  end: "结束时间",
+  dr_type: "DR 类型",
+  soc_min: "最低 SOC",
+  soc_max: "最高 SOC",
+  rated_power: "额定功率",
+};
+function _format422Detail(detailList) {
+  if (!Array.isArray(detailList) || !detailList.length) return "";
+  console.debug("[API 422 raw detail]", detailList);
+  const parts = detailList.map((d) => {
+    const rawField = String((d && Array.isArray(d.loc) ? d.loc[d.loc.length - 1] : "") || "");
+    const field = _FIELD_LABEL_CN[rawField] || rawField;
+    const rawMsg = String((d && d.msg) || "");
+    let cnMsg = "";
+    let m;
+    if (/[一-龥]/.test(rawMsg)) {
+      cnMsg = rawMsg.replace(/^Value error,\s*/i, "");
+    } else if ((m = /at least (\d+) character/i.exec(rawMsg))) {
+      cnMsg = `至少需要 ${m[1]} 个字符`;
+    } else if ((m = /at most (\d+) character/i.exec(rawMsg))) {
+      cnMsg = `不能超过 ${m[1]} 个字符`;
+    } else if ((m = /greater than or equal to\s*([0-9.-]+)/i.exec(rawMsg))) {
+      cnMsg = `不能小于 ${m[1]}`;
+    } else if ((m = /less than or equal to\s*([0-9.-]+)/i.exec(rawMsg))) {
+      cnMsg = `不能大于 ${m[1]}`;
+    } else if ((m = /greater than\s*([0-9.-]+)/i.exec(rawMsg))) {
+      cnMsg = `必须大于 ${m[1]}`;
+    } else if ((m = /less than\s*([0-9.-]+)/i.exec(rawMsg))) {
+      cnMsg = `必须小于 ${m[1]}`;
+    } else if (/Field required/i.test(rawMsg)) {
+      cnMsg = "为必填项";
+    } else if (/valid (integer|number|float)/i.test(rawMsg)) {
+      cnMsg = "须为有效数值";
+    } else {
+      cnMsg = "格式或范围不合法";
+    }
+    return field ? `${field}${cnMsg}` : cnMsg;
+  });
+  return parts.join("；");
+}
+async function _safeFetch(url, opts) {
+  try {
+    return await fetch(url, opts);
+  } catch (err) {
+    console.debug("[API network error]", url, err);
+    const e = new Error("网络连接失败，请检查网络或服务状态后重试");
+    e.status = 0;
+    e.isNetworkError = true;
+    throw e;
+  }
+}
 async function _handleResp(r) {
   if (r.status === 401) {
     authLogout();
@@ -145,30 +219,28 @@ async function _handleResp(r) {
   }
   if (!r.ok) {
     const body = await r.json().catch(() => ({}));
-    // must_change 期间的 403 必须在这里就地转成"改密引导"，不能只抛错：
-    // boot() 里第一个受保护请求就是 /api/bootstrap，它一抛，后面的 renderNav /
-    // bindGlobal / showPage 全都不执行 —— 页面停在白屏，改密浮层永远没有触发点。
-    // 注意**不**清 token：/api/auth/change-password 自身要带 JWT。
     if (r.status === 403 && body && body.must_change) {
       if (window.__requireChangePassword) window.__requireChangePassword();
-      const e = new Error(body.detail || "首次登录请先修改初始口令");
+      const e = new Error((typeof body.detail === "string" && body.detail) || body.msg || "首次登录请先修改初始口令");
       e.status = 403; e.mustChange = true; e.body = body; throw e;
     }
-    const detail = Array.isArray(body.detail)
-      ? body.detail.map((d) => `${(d.loc || []).slice(-1)[0] || ""}: ${d.msg}`).join("；")
-      : body.detail;
-    const e = new Error(detail || r.statusText); e.status = r.status; e.body = body;
+    const strDetail = typeof body.detail === "string" ? body.detail.trim() : "";
+    const strMsg = typeof body.msg === "string" ? body.msg.trim() : "";
+    const strMessage = typeof body.message === "string" ? body.message.trim() : "";
+    const arrDetail = Array.isArray(body.detail) ? _format422Detail(body.detail) : "";
+    const msg = strDetail || strMsg || strMessage || arrDetail || _HTTP_STATUS_CN[r.status] || r.statusText || "请求失败";
+    const e = new Error(msg); e.status = r.status; e.body = body;
     throw e;
   }
   return r.json();
 }
 const API = {
   async get(path) {
-    const r = await fetch(path, { headers: authHeaders() });
+    const r = await _safeFetch(path, { headers: authHeaders() });
     return _handleResp(r);
   },
   async post(path, data) {
-    const r = await fetch(path, {
+    const r = await _safeFetch(path, {
       method: "POST",
       headers: { "Content-Type": "application/json", ...authHeaders() },
       body: data === undefined ? "{}" : JSON.stringify(data),
@@ -178,19 +250,19 @@ const API = {
   async upload(file) {
     const fd = new FormData();
     fd.append("file", file);
-    const r = await fetch("/api/upload", { method: "POST", headers: authHeaders(), body: fd });
+    const r = await _safeFetch("/api/upload", { method: "POST", headers: authHeaders(), body: fd });
     return _handleResp(r);
   },
   /* 统一 DELETE 通道——此前清除上传用裸 fetch，401 时只弹失败 toast
      而不走 _handleResp 的统一登录浮层；未来 API 层新增安全策略对此接口也无效。 */
   async delete(path) {
-    const r = await fetch(path, { method: "DELETE", headers: authHeaders() });
+    const r = await _safeFetch(path, { method: "DELETE", headers: authHeaders() });
     return _handleResp(r);
   },
   /* 带 Authorization 的文件下载（替代 location.href 导航——导航无法携带
      JWT 头，在后端全局 /api/* 认证中间件下必 401）。401 时走统一的登录浮层。 */
   async download(path) {
-    const r = await fetch(path, { headers: authHeaders() });
+    const r = await _safeFetch(path, { headers: authHeaders() });
     if (!r.ok) {
       try { await _handleResp(r); }
       catch (e) {
@@ -242,9 +314,9 @@ function fmtMoney(v) {
 /* 统一温度安全分级（总览、侧栏、热管理三处唯一口径） */
 function tempBadgeInfo(tempC) {
   const t = Number(tempC || 0);
-  if (t >= 45) return { pill: "danger", label: "触发红线", sbLabel: "触发红线", bar: "var(--thermal)", cls: "delta-neg" };
-  if (t > 43.5) return { pill: "warn", label: "接近红线", sbLabel: "高温预警", bar: "var(--discharge)", cls: "delta-warn" };
-  return { pill: "safe", label: "低于 45°C", sbLabel: "热安全", bar: "var(--charge)", cls: "delta-pos" };
+  if (t >= 45) return { pill: "danger", label: "超过 45℃ 降额线", sbLabel: "已降额", bar: "var(--thermal)", cls: "delta-neg" };
+  if (t > 43.5) return { pill: "warn", label: `距 45℃ 降额线 ${(45 - t).toFixed(1)}℃`, sbLabel: "近降额线", bar: "var(--discharge)", cls: "delta-warn" };
+  return { pill: "safe", label: "低于 45℃ 降额线", sbLabel: "热安全", bar: "var(--charge)", cls: "delta-pos" };
 }
 function fmtNum(v, d = 0) { return v.toLocaleString("zh-CN", { minimumFractionDigits: d, maximumFractionDigits: d }); }
 function fmtPct(v) { return `${v.toFixed(1)}%`; }
@@ -259,11 +331,13 @@ function toast(msg, type = "") {
 }
 
 /* P1：promise 化确认弹窗——替代原生 confirm()，与全局 UI 风格一致，返回 Promise<boolean> */
-function uiConfirm(msg) {
+function uiConfirm(msg, title = "操作确认") {
   return new Promise((resolve) => {
     const d = document.createElement("dialog");
     d.className = "ui-confirm";
+    d.setAttribute("aria-label", title);
     d.innerHTML = `
+      <div class="dlg-head"><span>${esc(title)}</span></div>
       <div class="dlg-body" style="white-space:pre-wrap;font-size:13px;line-height:1.7;">${esc(msg)}</div>
       <div style="display:flex;gap:10px;justify-content:flex-end;padding:0 20px 18px;">
         <button class="btn" data-r="0">取消</button>

@@ -97,23 +97,77 @@ const App = {
         $("#sidebar").classList.add("collapsed");
       }
     });
-    this.setChatOpen(document.body.classList.contains("chat-open"), { persist: false });
+    this.setChatOpen(document.body.classList.contains("chat-open"), { persist: false, focus: false });
     // v4.0 Apple HIG：直达内容，移除强制全屏 #welcome 阻塞；演示数据下改为可关闭单行引导条
     this.bindWelcome();
     this.syncDemoBanner();
+    // TS-16：拦截 Skip-Link，不改 location.hash，直接聚焦主内容区
+    const skipLink = document.querySelector('a.skip-link[href="#content"]');
+    if (skipLink) {
+      skipLink.addEventListener("click", (e) => {
+        e.preventDefault();
+        const mainEl = $("#content") || $("#stage");
+        if (mainEl) {
+          if (!mainEl.hasAttribute("tabindex")) mainEl.setAttribute("tabindex", "-1");
+          mainEl.focus({ preventScroll: false });
+          if (typeof mainEl.scrollIntoView === "function") mainEl.scrollIntoView({ block: "start" });
+        }
+      });
+    }
     window.addEventListener("hashchange", () => {
+      const rawHash = location.hash || "";
+      // TS-16：忽略非 #/ 前缀的纯页内锚点 hash
+      if (rawHash && !rawHash.startsWith("#/")) return;
       const r = this.parseHash();
-      if (r.page !== State.page) this.showPage(r.page, { query: r.query, skipHash: true });
+      if (r.unknown) {
+        history.replaceState(null, "", location.pathname + location.search + "#/dashboard");
+      }
+      if (r.page !== State.page) {
+        this.showPage(r.page, { query: r.query, skipHash: true });
+      } else {
+        // TS-14：同页仅 query 变化时同步切换子页签
+        State.routeQuery = r.query || {};
+        this.syncSubTabsFromRoute(r.page, State.routeQuery);
+      }
     });
   },
 
   parseHash() {
-    const raw = (location.hash || "").replace(/^#\/?/, "");
+    const rawHash = location.hash || "";
+    if (rawHash && !rawHash.startsWith("#/")) {
+      return { page: State.page || "dashboard", query: State.routeQuery || {}, unknown: false, isAnchor: true };
+    }
+    const raw = rawHash.replace(/^#\/?/, "");
     const [p, qs] = raw.split("?");
-    const valid = NAV.some((n) => n.id === p) ? p : "dashboard";
+    const exists = !p || NAV.some((n) => n.id === p);
+    const valid = exists ? (p || "dashboard") : "dashboard";
     const query = {};
     if (qs) new URLSearchParams(qs).forEach((v, k) => { query[k] = v; });
-    return { page: valid, query };
+    return { page: valid, query, unknown: Boolean(p && !exists), isAnchor: false };
+  },
+
+  syncSubTabsFromRoute(pageId, query) {
+    const sec = $("#page-" + (pageId || State.page));
+    if (!sec) return;
+    const tabs = $$(".subtab", sec);
+    if (!tabs.length) return;
+    const wanted = query && query.tab;
+    const target = (wanted && tabs.find((b) => b.dataset.t === wanted)) || tabs[0];
+    if (!target) return;
+    tabs.forEach((x) => x.classList.toggle("active", x === target));
+    $$(".tabpane", sec).forEach((p) => p.classList.toggle("active", p.dataset.t === target.dataset.t));
+    reflowCharts();
+  },
+
+  closeTransientOverlays() {
+    const upDlg = $("#upload-dlg");
+    if (upDlg && upDlg.open && typeof upDlg.close === "function") upDlg.close();
+    $$("dialog.ui-confirm").forEach((d) => { if (d.open && typeof d.close === "function") d.close("0"); });
+    if (document.body.classList.contains("chat-open")) {
+      this.setChatOpen(false, { persist: false, focus: false });
+    }
+    const w = $("#welcome");
+    if (w && w.style.display !== "none") this.dismissWelcome({ restoreFocus: false });
   },
 
   syncDemoBanner() {
@@ -124,35 +178,72 @@ const App = {
     bar.style.display = (!isCustom && !closed) ? "flex" : "none";
   },
 
-  /* ---------- 欢迎页 ---------- */
-  showWelcome() {
+  /* ---------- 欢迎页（TS-23：模态对话语义 + 焦点陷阱 + 关闭归还焦点） ---------- */
+  showWelcome(triggerEl) {
     const w = $("#welcome");
     if (!w) return;
+    this._welcomeTrigger = triggerEl || document.activeElement || $("#demo-overview");
+    w.setAttribute("role", "dialog");
+    w.setAttribute("aria-modal", "true");
+    if (!w.getAttribute("aria-label")) w.setAttribute("aria-label", "系统概览");
     w.classList.remove("hide");
     w.style.display = "block";
+    const firstFocus = w.querySelector("button, [href], input, select, textarea, [tabindex]:not([tabindex='-1'])") || w;
+    if (firstFocus && typeof firstFocus.focus === "function") firstFocus.focus();
   },
-  dismissWelcome() {
+  dismissWelcome(opts) {
     const w = $("#welcome");
     if (!w || w.style.display === "none") return;
     w.classList.add("hide");
-    setTimeout(() => { w.style.display = "none"; }, 260);
+    w.style.display = "none";
+    if (!opts || opts.restoreFocus !== false) {
+      const target = (this._welcomeTrigger && this._welcomeTrigger.isConnected ? this._welcomeTrigger : $("#demo-overview"));
+      if (target && typeof target.focus === "function") target.focus();
+    }
   },
   bindWelcome() {
+    const w = $("#welcome");
+    if (w) {
+      w.addEventListener("keydown", (e) => {
+        if (e.key !== "Tab" || w.style.display === "none") return;
+        const focusables = Array.from(w.querySelectorAll("button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex='-1'])"));
+        if (!focusables.length) return;
+        const first = focusables[0], last = focusables[focusables.length - 1];
+        if (e.shiftKey) {
+          if (document.activeElement === first || !w.contains(document.activeElement)) {
+            e.preventDefault(); last.focus();
+          }
+        } else {
+          if (document.activeElement === last || !w.contains(document.activeElement)) {
+            e.preventDefault(); first.focus();
+          }
+        }
+      });
+    }
     $$("#welcome .wl-card").forEach((c) => c.addEventListener("click", () => {
-      this.dismissWelcome();
+      this.dismissWelcome({ restoreFocus: false });
       this.showPage(c.dataset.page);
     }));
     $("#wl-enter").addEventListener("click", () => this.dismissWelcome());
     $("#wl-upload").addEventListener("click", () => {
-      this.dismissWelcome();
+      this.dismissWelcome({ restoreFocus: false });
       this.refreshUploadDlg();
       $("#upload-dlg").showModal();
     });
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
-        this.dismissWelcome();
+        if (document.querySelector("dialog[open]")) return;
+        const wel = $("#welcome");
+        if (wel && wel.style.display !== "none") {
+          this.dismissWelcome();
+          return;
+        }
         if (document.body.classList.contains("chat-open")) {
           this.setChatOpen(false);
+          return;
+        }
+        if (window.matchMedia("(max-width: 900px)").matches && !$("#sidebar").classList.contains("collapsed")) {
+          $("#sidebar").classList.add("collapsed");
         }
         return;
       }
@@ -167,7 +258,7 @@ const App = {
     const dUp = $("#demo-upload");
     if (dUp) dUp.addEventListener("click", () => { this.refreshUploadDlg(); $("#upload-dlg").showModal(); });
     const dOv = $("#demo-overview");
-    if (dOv) dOv.addEventListener("click", () => this.showWelcome());
+    if (dOv) dOv.addEventListener("click", () => this.showWelcome(dOv));
     const dCl = $("#demo-close");
     if (dCl) dCl.addEventListener("click", () => {
       sessionStorage.setItem("demo_banner_closed", "1");
@@ -178,6 +269,7 @@ const App = {
 
   setChatOpen(open, opts) {
     const next = Boolean(open);
+    const wasOpen = document.body.classList.contains("chat-open");
     document.body.classList.toggle("chat-open", next);
     const btn = $("#btn-chat");
     if (btn) {
@@ -187,11 +279,21 @@ const App = {
     if (!opts || opts.persist !== false) {
       localStorage.setItem("chatPanelCollapsed", next ? "0" : "1");
     }
+    // TS-22：打开抽屉时聚焦输入框，关闭时归还焦点至触发按钮 #btn-chat
+    if (!opts || opts.focus !== false) {
+      if (next) {
+        const target = $("#chat-input") || $("#btn-chat-close");
+        if (target && typeof target.focus === "function") target.focus();
+      } else if (wasOpen && btn && typeof btn.focus === "function") {
+        btn.focus();
+      }
+    }
+    // 桌面停靠模式会平滑改变主画布宽度；过渡完成后确保全部图表适配新宽度
+    setTimeout(reflowCharts, 250);
   },
 
   bindGlobal() {
     // 侧栏折叠会改变主区宽度；无 ResizeObserver 的老浏览器退回定时 reflowCharts。
-    // AI 抽屉为浮动覆盖层，不再触发无意义的图表重绘。
     const afterSidebarLayout = () => { if (!hasChartObserver()) setTimeout(reflowCharts, 300); };
     $("#btn-sidebar").addEventListener("click", () => {
       $("#sidebar").classList.toggle("collapsed");
@@ -312,6 +414,7 @@ const App = {
         State.boot = await API.get("/api/bootstrap");
         State.pages = {};
         this.renderDataCaption();
+        this.syncDemoBanner();
         dlg.close();
         this.runSolve();
       } catch (e) {
@@ -335,18 +438,26 @@ const App = {
           </button>`;
         }).join("")}
       </div>`).join("");
-    $$("#nav .nav-item").forEach((b) => b.addEventListener("click", () => this.showPage(b.dataset.page)));
+    $$("#nav .nav-item").forEach((b) => b.addEventListener("click", () => {
+      if (window.matchMedia("(max-width: 900px)").matches) {
+        $("#sidebar").classList.add("collapsed");
+      }
+      this.showPage(b.dataset.page);
+    }));
   },
 
   /* ---------- 页面切换（含 Hash/Query 深链接同步） ---------- */
   async showPage(id, opts) {
     const o = opts || {};
-    if (!NAV.some((n) => n.id === id)) id = "dashboard";
+    // TS-26：路由切换时自动关闭临时浮层
+    this.closeTransientOverlays();
+    const isKnown = NAV.some((n) => n.id === id);
+    if (!isKnown) id = "dashboard";
     if (!o.skipHash) {
       const qs = o.query && Object.keys(o.query).length ? "?" + new URLSearchParams(o.query).toString() : "";
       const nextHash = `#/${id}${qs}`;
       if (location.hash !== nextHash) {
-        if (o.replaceHash) history.replaceState(null, "", nextHash);
+        if (o.replaceHash || !isKnown) history.replaceState(null, "", location.pathname + location.search + nextHash);
         else location.hash = nextHash;
       }
     }
@@ -368,18 +479,37 @@ const App = {
     const sec = $("#page-" + id);
     sec.style.display = "block";
     const spec = RENDERERS[id];
-    if (!spec.needsData) { spec.render(sec); reflowCharts(); return; }
-    if (State.pages[id]) { spec.render(sec, State.pages[id]); this.syncSidebarTelemetry(); reflowCharts(); return; }
+    if (!spec.needsData) {
+      sec.removeAttribute("aria-busy");
+      spec.render(sec);
+      this.syncSubTabsFromRoute(id, State.routeQuery);
+      reflowCharts();
+      return;
+    }
+    if (State.pages[id]) {
+      sec.removeAttribute("aria-busy");
+      spec.render(sec, State.pages[id]);
+      this.syncSubTabsFromRoute(id, State.routeQuery);
+      this.syncSidebarTelemetry();
+      reflowCharts();
+      return;
+    }
+    // TS-21：慢响应期间展示可见加载态，消除空白主内容区
+    sec.setAttribute("aria-busy", "true");
+    sec.innerHTML = `<div class="page-loading" role="status" aria-live="polite"><span class="spinner"></span><span>正在加载页面数据…</span></div>`;
     try {
       const data = await API.get("/api/page/" + id);
       if (seq !== this._pageSeq) return; // 已切走：过期响应，不渲染不写缓存
       State.pages[id] = data;
+      sec.removeAttribute("aria-busy");
       if (State.solving) { sec.style.display = "none"; return; } // 求解中等待
       spec.render(sec, data);
+      this.syncSubTabsFromRoute(id, State.routeQuery);
       this.syncSidebarTelemetry();
       reflowCharts();
     } catch (e) {
       if (seq !== this._pageSeq) return;
+      sec.removeAttribute("aria-busy");
       if (e.status === 409) {
         sec.innerHTML = ""; // 等待求解 veil
       } else {
@@ -435,6 +565,8 @@ const App = {
       const r = await API.post("/api/solve", { date: State.boot.selected_date, force: !!opts.force });
       if (r.action === "cache_hit") {
         State.boot = await API.get("/api/bootstrap");
+        this.renderDataCaption();
+        this.syncDemoBanner();
         State.solving = false;
         if (bar) { bar.style.width = "100%"; setTimeout(() => { bar.style.width = "0%"; }, 220); }
         State.pages = {};
@@ -522,6 +654,7 @@ const App = {
         if (pr.warning) toast(pr.warning);
         State.boot = await API.get("/api/bootstrap");
         this.renderDataCaption();
+        this.syncDemoBanner();
         State.pages = {};
         if (State.prevSched) State.showDeltaBanner = true;
         this.showPage(State.page);
@@ -573,11 +706,16 @@ window.__showLogin = function () {
   document.body.appendChild(dlg);
   dlg.addEventListener("cancel", (e) => e.preventDefault()); // 未登录不允许 Esc 关闭登录层
   dlg.showModal();
+  let loginInFlight = false;
+  const btn = $("#login-btn");
   const doLogin = async () => {
+    if (loginInFlight) return;
     const u = $("#login-user").value.trim(), p = $("#login-pass").value;
     if (!u || !p) { $("#login-msg").textContent = "请输入用户名与口令"; return; }
-    $("#login-btn").disabled = true;
+    loginInFlight = true;
+    if (btn) btn.disabled = true;
     $("#login-msg").textContent = "登录中…";
+    let navigated = false;
     try {
       const r = await fetch("/api/auth/login", {
         method: "POST", headers: { "Content-Type": "application/json" },
@@ -587,7 +725,7 @@ window.__showLogin = function () {
       if (!r.ok) { $("#login-msg").textContent = d.detail || "登录失败"; return; }
       localStorage.setItem(AUTH_TOKEN_KEY, d.token);
       if (d.must_change) {
-        // P1 修复：原生 prompt() → uiPrompt 弹窗（与全局 UI 风格一致，支持 Enter 确认）
+        // P1 修复：原生 prompt() -> uiPrompt 弹窗（与全局 UI 风格一致，支持 Enter 确认）
         const np = await uiPrompt("首次登录请设置新口令（至少 8 位）：", { minLength: 8 });
         let changed = false;
         if (np && np.length >= 8) {
@@ -600,17 +738,29 @@ window.__showLogin = function () {
         }
         // 没改成就不能 reload：带着一个全接口 403 的 token 回首页只会白屏。
         // 交给改密浮层，它有自己的重试与"退出登录"活口。
-        if (!changed) { dlg.remove(); window.__requireChangePassword(p); return; }
+        if (!changed) { navigated = true; dlg.remove(); window.__requireChangePassword(p); return; }
       }
+      navigated = true;
       dlg.remove();
       location.reload();
     } catch (e) {
-      $("#login-msg").textContent = "登录失败：" + e.message;
-    } finally { $("#login-btn").disabled = false; }
+      const msgEl = $("#login-msg");
+      if (msgEl) msgEl.textContent = "登录失败：" + e.message;
+    } finally {
+      if (!navigated) {
+        loginInFlight = false;
+        if (btn && btn.isConnected) btn.disabled = false;
+      }
+    }
   };
-  $("#login-btn").addEventListener("click", doLogin);
-  dlg.addEventListener("keydown", (ev) => { if (ev.key === "Enter") doLogin(); });
-  setTimeout(() => $("#login-pass").focus(), 50);
+  if (btn) btn.addEventListener("click", doLogin);
+  dlg.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      if (ev.repeat || loginInFlight) return;
+      doLogin();
+    }
+  });
+  setTimeout(() => { const el = $("#login-pass"); if (el) el.focus(); }, 50);
 };
 
 /* must_change 期间的改密引导。存在理由：这是白屏的唯一出口。
@@ -817,6 +967,7 @@ Object.assign(App, {
     let acc = "";
     let thinking = "";
     let gotDone = false;
+    let scheduleUpdated = false;
     // Markdown 全量重渲有开销，流式期间节流到 ~16fps；结束后 renderChat 会做最终全量重绘
     let lastPaint = 0;
     const paint = () => {
@@ -872,7 +1023,11 @@ Object.assign(App, {
             aux.style.display = "";
             aux.innerHTML = ico("clock") + ` 正在执行工具/求解，已等待 ${pl.heartbeat.toFixed(0)} s…`;
           }
-          if (pl.done) { gotDone = true; if (pl.history) State.chatHistory = pl.history; }
+          if (pl.done) {
+            gotDone = true;
+            scheduleUpdated = Boolean(pl.schedule_updated);
+            if (pl.history) State.chatHistory = pl.history;
+          }
         }
       }
     } catch (e) {
@@ -895,11 +1050,13 @@ Object.assign(App, {
         lastBot.prepend(note);
       }
     }
-    // 对话工具可能重跑了调度 → 拉新数据
-    const pr = await API.get("/api/progress");
-    if (!pr.running && pr.solved) {
+    // 仅当对话工具实际重跑并更新了调度结果时才刷新当前页，避免普通提问触发整页重渲/跳回页顶抖动
+    if (scheduleUpdated && !State.solving) {
+      const stage = $("#stage");
+      const prevTop = stage ? stage.scrollTop : 0;
       State.pages = {};
-      if (!State.solving) this.showPage(State.page);
+      await this.showPage(State.page);
+      if (stage) stage.scrollTo({ top: prevTop, behavior: "instant" });
     }
   },
 
@@ -919,6 +1076,7 @@ Object.assign(App, {
         State.boot = await API.get("/api/bootstrap");
         State.pages = {};
         this.renderDataCaption();
+        this.syncDemoBanner();
         this.refreshUploadDlg();
         setTimeout(() => { $("#upload-dlg").close(); this.runSolve(); }, 700);
       } else {

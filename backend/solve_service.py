@@ -248,9 +248,7 @@ def _do_solve(cache_key: str):
 def _on_stage(node):
     label, frac = STAGE_MAP.get(node, (node, None))
     if label and frac:
-        with _sess().lock:
-            _sess().progress["percent"] = frac
-            _sess().progress["label"] = label
+        _sess().update_progress(percent=frac, label=label)
 
 
 def start_solve(force_recompute: bool = False):
@@ -275,8 +273,8 @@ def start_solve(force_recompute: bool = False):
         if force_recompute:
             s._SOLVED_KEYS.discard(ck)
         epoch = s.solve_epoch
-        s.progress.update({"running": True, "percent": 3, "label": "准备调度引擎…",
-                           "cache_hit": False, "done": False, "error": "", "warning": ""})
+        s.update_progress(running=True, percent=3, label="准备调度引擎…",
+                          cache_hit=False, done=False, error="", warning="")
 
     @trace.traced("solve")
     def _worker():
@@ -288,7 +286,7 @@ def start_solve(force_recompute: bool = False):
                 if s.solve_epoch != epoch:
                     _log.info("求解结果已过期（epoch %d != %d），丢弃不覆写", epoch, s.solve_epoch)
                     if s.progress.get("running"):
-                        s.progress.update({"running": False, "done": True})
+                        s.update_progress(running=False, done=True)
                     return
                 s.solve_cfg = solve_cfg
                 s.coordinator, s.report, s.baseline = coordinator, report, baseline
@@ -297,16 +295,16 @@ def start_solve(force_recompute: bool = False):
                 s.dr_overlap_warning = warn
                 s._SOLVED_KEYS.add(ck)
                 _cap_solved_keys(s)
-                s.progress.update({"running": False, "percent": 100,
-                                   "label": "✅ 全部智能体执行完毕", "done": True, "warning": warn})
+                s.update_progress(running=False, percent=100,
+                                  label="全部智能体执行完毕", done=True, warning=warn)
             _log.info("求解完成 key=%s 用时=%.2fs", ck[:8], time.time() - t0)
         except Exception as e:
             _log.error("求解失败 key=%s: %s", ck[:8], e, exc_info=True)
             with s.lock:
                 if s.solve_epoch == epoch:
-                    s.progress.update(errors_mod.solve_error_payload(e))
+                    s.update_progress(**errors_mod.solve_error_payload(e))
                 elif s.progress.get("running"):
-                    s.progress.update({"running": False, "done": True})
+                    s.update_progress(running=False, done=True)
         finally:
             _CURRENT_SESSION.reset(token)
 

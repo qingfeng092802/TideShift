@@ -500,8 +500,10 @@ def template_explain(digest: DecisionDigest) -> str:
     lines += [
         "",
         "约束与风险：",
-        f"- 最高温度 {digest.max_temp_c:.1f}℃，距 55.0℃ 安全上限余量 {digest.temp_headroom_c:.1f}℃；"
-        + ("已触发降额，需关注散热。" if digest.max_temp_c > 45 else "全天处于安全工作区。"),
+        f"- 最高温度 {digest.max_temp_c:.1f}℃，"
+        + (f"距 45.0℃ 降额线 {45.0 - digest.max_temp_c:.1f}℃，" if digest.max_temp_c <= 45.0 else f"已超 45.0℃ 降额线 {digest.max_temp_c - 45.0:.1f}℃，")
+        + f"低于 55.0℃ 停机保护上限（余量 {digest.temp_headroom_c:.1f}℃）；"
+        + ("已触发降额，需关注散热。" if digest.max_temp_c > 45.0 else "全天处于 45.0℃ 降额线以下。"),
         f"- 衰减成本 {digest.degradation_cost_yuan:.2f} 元，占套利收益 {_deg_pct:.1f}%；"
         f"等效循环 {digest.equivalent_cycles:.4f} 次。",
         f"- 终值SOC {digest.terminal_soc * 100:.1f}%，能量守恒残差 {digest.energy_balance_error_kwh:.4f} kWh，"

@@ -6,8 +6,8 @@
 <meta name="color-scheme" content="light dark">
 <title>汐储 TideShift · 工商业储能多智能体调度平台</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'%3E%3Crect width='36' height='36' rx='10' fill='%23007aff'/%3E%3Cpath d='M20 6 12 16h5l-1 10 8-11h-5l1-9z' stroke='%23fff' stroke-width='1.5' stroke-linejoin='round' fill='%23fff'/%3E%3C/svg%3E">
-<link rel="stylesheet" href="css/app.css?v=4.1.0">
-<script src="vendor/echarts.min.js?v=4.1.0" defer integrity="sha384-Mx5lkUEQPM1pOJCwFtUICyX45KNojXbkWdYhkKUKsbv391mavbfoAmONbzkgYPzR"></script>
+<link rel="stylesheet" href="css/app.css?v=4.3.2">
+<script src="vendor/echarts.min.js?v=4.3.2" defer integrity="sha384-Mx5lkUEQPM1pOJCwFtUICyX45KNojXbkWdYhkKUKsbv391mavbfoAmONbzkgYPzR"></script>
 </head>
 <body>
 <a href="#content" class="skip-link">跳到主内容</a>
@@ -23,7 +23,7 @@
       </div>
       <div>
         <div class="brand-name">汐储 TideShift</div>
-        <div class="brand-sub num" id="brand-sub">v4.1.0</div>
+        <div class="brand-sub num" id="brand-sub">v4.3.2</div>
       </div>
     </div>
 
@@ -212,7 +212,7 @@
 </dialog>
 
 <!-- 系统概览弹窗页（按需打开，不阻塞首屏） -->
-<div id="welcome" style="display:none;">
+<div id="welcome" role="dialog" aria-modal="true" aria-label="系统概览" tabindex="-1" style="display:none;">
   <div class="wl-inner">
     <div class="wl-logo">
       <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -250,10 +250,10 @@
 
 <div id="toasts" role="status" aria-live="polite"></div>
 
-<script src="js/api.js?v=4.1.0"></script>
-<script src="js/markdown.js?v=4.1.0"></script>
-<script src="js/charts.js?v=4.1.0"></script>
-<script src="js/pages.js?v=4.1.0"></script>
-<script src="js/app.js?v=4.1.0"></script>
+<script src="js/api.js?v=4.3.2"></script>
+<script src="js/markdown.js?v=4.3.2"></script>
+<script src="js/charts.js?v=4.3.2"></script>
+<script src="js/pages.js?v=4.3.2"></script>
+<script src="js/app.js?v=4.3.2"></script>
 </body>
 </html>

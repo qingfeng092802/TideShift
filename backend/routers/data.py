@@ -58,6 +58,25 @@ def build_router(srv: Any) -> APIRouter:
                         os.unlink(_tmp_path)
                     except OSError:
                         pass
+            # TS-09：在 adapt_uploaded_data 静默排序/去重之前，强制校验原始 CSV 时间戳严格单调递增
+            _raw_col_lookup = {str(c).strip().lower(): c for c in raw.columns}
+            _ts_aliases = ("timestamp", "time", "datetime", "date_time", "时间", "日期", "时刻")
+            _raw_ts_col = next((_raw_col_lookup[a] for a in _ts_aliases if a in _raw_col_lookup), None)
+            if _raw_ts_col is not None and len(raw) > 0:
+                _is_utc_fmt = ("consumption" in raw.columns and "load_kw" not in raw.columns)
+                _raw_ts = pd.to_datetime(raw[_raw_ts_col], utc=_is_utc_fmt, errors="coerce")
+                _na_pos = np.where(_raw_ts.isna().to_numpy())[0]
+                if len(_na_pos) > 0:
+                    _line_no = int(_na_pos[0]) + 2
+                    _err_msg = f"第 {_line_no} 行时间戳无法解析，请检查时间格式后重新上传"
+                    return JSONResponse({"ok": False, "msg": _err_msg, "detail": _err_msg}, status_code=400)
+                if len(_raw_ts) > 1:
+                    _ts_ns = _raw_ts.astype("int64").to_numpy()
+                    _bad_order = np.where(_ts_ns[1:] <= _ts_ns[:-1])[0]
+                    if len(_bad_order) > 0:
+                        _line_no = int(_bad_order[0]) + 3  # 表头为第 1 行，数据首行为第 2 行，索引 i+1 对应第 i+3 行
+                        _err_msg = f"第 {_line_no} 行时间戳早于或等于前一行，请按时间升序排列后重新上传"
+                        return JSONResponse({"ok": False, "msg": _err_msg, "detail": _err_msg}, status_code=400)
             udf = srv.adapt_uploaded_data(raw)
             req_cols = ["timestamp", "load_kw", "price_yuan_per_kwh", "ambient_temp_c"]
             if not all(c in udf.columns for c in req_cols):
@@ -67,9 +86,11 @@ def build_router(srv: Any) -> APIRouter:
             if _bad_ts:
                 return JSONResponse({"ok": False, "msg": f"存在 {_bad_ts} 条无法解析的时间戳"}, status_code=400)
             if not udf["timestamp"].is_monotonic_increasing:
-                return JSONResponse({"ok": False, "msg": "时间戳未按升序排列（要求时间连续有序）"}, status_code=400)
+                _err_msg = "时间戳未按升序排列，请按时间升序排列后重新上传"
+                return JSONResponse({"ok": False, "msg": _err_msg, "detail": _err_msg}, status_code=400)
             if udf["timestamp"].duplicated().any():
-                return JSONResponse({"ok": False, "msg": "存在重复时间戳，请先去重后上传"}, status_code=400)
+                _err_msg = "存在重复时间戳，请先去重并按时间升序排列后重新上传"
+                return JSONResponse({"ok": False, "msg": _err_msg, "detail": _err_msg}, status_code=400)
             if len(udf) < 96:
                 return JSONResponse(
                     {"ok": False, "msg": f"数据仅 {len(udf)} 条，至少需要 96 条（一天 15min 粒度）"},
