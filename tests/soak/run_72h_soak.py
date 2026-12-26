@@ -30,18 +30,61 @@ from src.utils.config import CONFIG  # noqa: E402
 
 
 def _rss_mb() -> float:
+    """读取当前进程真实 RSS（MB）；绝不使用 tracemalloc 伪值或 0.0 MB。"""
     import os
 
     try:
         import psutil
 
-        return float(psutil.Process(os.getpid()).memory_info().rss) / (1024.0 * 1024.0)
+        return float(psutil.Process(os.getpid()).memory_info().rss) / 1048576.0
     except ImportError:
-        import tracemalloc
+        pass
 
-        if not tracemalloc.is_tracing():
-            tracemalloc.start()
-        return float(tracemalloc.get_traced_memory()[0]) / (1024.0 * 1024.0)
+    statm = Path("/proc/self/statm")
+    if statm.exists():
+        parts = statm.read_text(encoding="ascii").split()
+        if len(parts) >= 2:
+            return float(int(parts[1]) * os.sysconf("SC_PAGE_SIZE")) / 1048576.0
+
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        class _ProcessMemoryCounters(ctypes.Structure):
+            _fields_ = [
+                ("cb", wintypes.DWORD),
+                ("PageFaultCount", wintypes.DWORD),
+                ("PeakWorkingSetSize", ctypes.c_size_t),
+                ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t),
+                ("PeakPagefileUsage", ctypes.c_size_t),
+            ]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        psapi = ctypes.WinDLL("psapi", use_last_error=True)
+        psapi.GetProcessMemoryInfo.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(_ProcessMemoryCounters),
+            wintypes.DWORD,
+        ]
+        psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
+        counters = _ProcessMemoryCounters()
+        counters.cb = ctypes.sizeof(counters)
+        if psapi.GetProcessMemoryInfo(k32.GetCurrentProcess(), ctypes.byref(counters), counters.cb):
+            return float(counters.WorkingSetSize) / 1048576.0
+
+    try:
+        import resource
+
+        raw = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+        return raw / 1048576.0 if sys.platform == "darwin" else raw / 1024.0
+    except ImportError as exc:
+        raise RuntimeError("无法获取真实进程 RSS（psutil、/proc/self/statm、Win32 API 与 resource 均不可用）") from exc
 
 
 def run_soak(
@@ -119,7 +162,8 @@ def run_soak(
 
     gc.collect()
     rss_end = _rss_mb()
-    rss_growth_pct = ((rss_end - rss_start) / max(rss_start, 1e-6)) * 100.0
+    rss_delta_mb = rss_end - rss_start
+    rss_growth_pct = (rss_delta_mb / rss_start) * 100.0 if rss_start > 0.0 else float("inf")
     arr = np.asarray(edge_ms, dtype=float)
     p99_ms = float(np.percentile(arr, 99)) if len(arr) else 0.0
     # 以纯边缘 1s IPO 稳态耗时评估漂移率（独立分离 15min 级 L2 MPC 求解拍）
@@ -131,6 +175,8 @@ def run_soak(
 
     passed = (
         unhandled == 0
+        and rss_start > 10.0
+        and rss_delta_mb < 50.0
         and rss_growth_pct < 10.0
         and creep_ratio < 1.2
         and p99_ms < 250.0
@@ -140,6 +186,7 @@ def run_soak(
         "unhandled_exceptions": unhandled,
         "rss_start_mb": round(rss_start, 2),
         "rss_end_mb": round(rss_end, 2),
+        "rss_delta_mb": round(rss_delta_mb, 2),
         "rss_growth_pct": round(rss_growth_pct, 2),
         "loop_p99_ms": round(p99_ms, 3),
         "mpc_p95_ms": round(mpc_p95, 3),
@@ -156,7 +203,7 @@ def main() -> int:
     ap.add_argument("--duration-s", type=float, default=259200.0, help="持续秒数（默认 72h = 259200s）")
     ap.add_argument("--ticks", type=int, default=None, help="固定执行拍数（设置后优先于 duration-s）")
     ap.add_argument("--realtime", action="store_true", help="按 1s 真实节拍 sleep")
-    ap.add_argument("--fast-ci", action="store_true", help="快速 CI 冒烟模式（120 拍加速，约 1-3 秒）")
+    ap.add_argument("--fast-ci", action="store_true", help="快速 CI 冒烟模式（300 拍加速，约 0.5-3 秒）")
     ap.add_argument("--json-out", default=None, help="可选 JSON 报告输出路径")
     args = ap.parse_args()
 

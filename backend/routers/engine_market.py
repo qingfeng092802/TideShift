@@ -180,6 +180,9 @@ def build_router(srv: Any) -> APIRouter:
         month: Optional[str] = None,
         demand_mode: Optional[Literal["none", "capacity", "contract", "actual"]] = None,
         optimize_demand: bool = False,
+        hvac_cost_yuan: float = 0.0,
+        dr_subsidy_yuan: float = 0.0,
+        dr_penalty_yuan: float = 0.0,
     ):
         from src.engine.billing_reconciler import export_bill_excel, reconcile_month_bill
 
@@ -202,7 +205,15 @@ def build_router(srv: Any) -> APIRouter:
                 optimize_demand_charge=optimize_demand,
             ),
         )
-        rep = reconcile_month_bill(sub, month=target, cfg=cfg, optimize_demand=optimize_demand)
+        rep = reconcile_month_bill(
+            sub,
+            month=target,
+            cfg=cfg,
+            optimize_demand=optimize_demand,
+            dr_subsidy_yuan=dr_subsidy_yuan,
+            dr_penalty_yuan=dr_penalty_yuan,
+            hvac_cost_yuan=hvac_cost_yuan,
+        )
         xlsx = export_bill_excel(rep)
         return Response(
             content=xlsx,

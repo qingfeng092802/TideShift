@@ -7,16 +7,19 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     ENERGY_HOST=0.0.0.0 \
     ENERGY_PORT=8800
 
-COPY requirements.lock pyproject.toml README.md LICENSE ./
-RUN pip install --no-cache-dir -r requirements.lock
+COPY requirements.lock requirements-hil.txt ./
+RUN pip install --no-cache-dir -r requirements.lock -r requirements-hil.txt
 
 COPY src ./src
 COPY backend ./backend
+COPY edge ./edge
+COPY simulators ./simulators
+COPY config/market_rules ./config/market_rules
+COPY config/sunspec ./config/sunspec
 COPY web ./web
 COPY data ./data
 COPY evals ./evals
-RUN pip install --no-cache-dir --no-deps . \
-    && useradd --uid 10001 --create-home --shell /usr/sbin/nologin appuser \
+RUN useradd --uid 10001 --create-home --shell /usr/sbin/nologin appuser \
     && mkdir -p /app/config /app/logs /app/data /app/.solve_cache \
     && chown -R appuser:appuser /app/config /app/logs /app/data /app/.solve_cache
 

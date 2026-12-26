@@ -1,0 +1,37 @@
+{
+  "id": 124,
+  "label": "Basic Storage Controls",
+  "source": "SunSpec Information Model 124 (16-bit integer + SF)",
+  "group": {
+    "name": "storage",
+    "type": "group",
+    "points": [
+      {"name": "ID", "type": "uint16", "value": 124},
+      {"name": "L", "type": "uint16", "value": 24},
+      {"name": "WChaMax", "type": "uint16", "sf": "WChaMax_SF", "units": "W"},
+      {"name": "WChaGra", "type": "uint16", "sf": "WChaDisChaGra_SF", "units": "% WChaMax/sec"},
+      {"name": "WDisChaGra", "type": "uint16", "sf": "WChaDisChaGra_SF", "units": "% WChaMax/sec"},
+      {"name": "StorCtl_Mod", "type": "bitfield16"},
+      {"name": "VAChaMax", "type": "uint16", "sf": "VAChaMax_SF", "units": "VA"},
+      {"name": "MinRsvPct", "type": "uint16", "sf": "MinRsvPct_SF", "units": "% WChaMax"},
+      {"name": "ChaState", "type": "uint16", "sf": "ChaState_SF", "units": "% AhrRtg"},
+      {"name": "StorAval", "type": "uint16", "sf": "StorAval_SF", "units": "AH"},
+      {"name": "InBatV", "type": "uint16", "sf": "InBatV_SF", "units": "V"},
+      {"name": "ChaSt", "type": "enum16"},
+      {"name": "OutWRte", "type": "int16", "sf": "InOutWRte_SF", "units": "% WDisChaMax"},
+      {"name": "InWRte", "type": "int16", "sf": "InOutWRte_SF", "units": "% WChaMax"},
+      {"name": "InOutWRte_WinTms", "type": "uint16", "units": "Secs"},
+      {"name": "InOutWRte_RvrtTms", "type": "uint16", "units": "Secs"},
+      {"name": "InOutWRte_RmpTms", "type": "uint16", "units": "Secs"},
+      {"name": "ChaGriSet", "type": "enum16"},
+      {"name": "WChaMax_SF", "type": "sunssf"},
+      {"name": "WChaDisChaGra_SF", "type": "sunssf"},
+      {"name": "VAChaMax_SF", "type": "sunssf"},
+      {"name": "MinRsvPct_SF", "type": "sunssf"},
+      {"name": "ChaState_SF", "type": "sunssf"},
+      {"name": "StorAval_SF", "type": "sunssf"},
+      {"name": "InBatV_SF", "type": "sunssf"},
+      {"name": "InOutWRte_SF", "type": "sunssf"}
+    ]
+  }
+}

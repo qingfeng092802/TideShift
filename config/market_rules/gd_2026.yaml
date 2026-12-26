@@ -12,7 +12,7 @@ default_region:
   region_code: "GD_DEFAULT"
   demand_contract_min_ratio: 0.40        # 1583号：合同需量不低于变压器容量 40%（已核实）
   demand_over_penalty_threshold: 1.05    # 1583号：超核定需量 105% 部分加倍计费（已核实）
-  demand_change_period: "quarterly"      # 1583号：按季提前 15 个工作日变更（已核实）
+  demand_change_period: "quarterly"      # 1583号：按季提前 5 个工作日变更（已核实）
   high_load_factor_kwh_per_kva: 260.0    # 526号：月每千伏安用电量 >= 260 kWh（已核实）
   high_load_factor_discount: 0.90        # 526号：当月需量电价 9 折（已核实）
 

@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "backend"))
 
 import server  # noqa: E402
+
 from src.agents.demand_response_agent import DRResponse, DRSignal  # noqa: E402
 
 
@@ -102,7 +103,7 @@ def test_ts09_upload_rejects_reversed_and_out_of_order_csv(client):
 def test_ts18_thermal_dr_log_classifies_rejection_reason(monkeypatch, client):
     """TS-18：功率裕度不足驳回不得误标超温；真超温驳回正确标示超温驳回。"""
     hdr = _auth_headers(client)
-    sess = server._session_for("admin")
+    sess = server._get_or_create_session("admin")
 
     n = 96
     t_idx = pd.date_range("2024-07-15 00:00:00", periods=n, freq="15min")
@@ -193,7 +194,7 @@ def test_ts18_thermal_dr_log_classifies_rejection_reason(monkeypatch, client):
 def test_ts19_dr_trigger_boundaries_and_frontend_alignment(client):
     """TS-19：后端 DR 触发接口边界值校验与前端声明范围对齐。"""
     hdr = _auth_headers(client)
-    sess = server._session_for("admin")
+    sess = server._get_or_create_session("admin")
     orig_manual = list(sess.manual_dr_signals)
 
     try:
@@ -234,7 +235,7 @@ def test_ts19_dr_trigger_boundaries_and_frontend_alignment(client):
 def test_obs1_progress_does_not_block_on_session_lock(client):
     """OBS-1：求解持锁期间并发请求 GET /api/progress 不阻塞且 200ms 内返回 200。"""
     hdr = _auth_headers(client)
-    sess = server._session_for("admin")
+    sess = server._get_or_create_session("admin")
 
     lock_acquired = threading.Event()
     release_lock = threading.Event()

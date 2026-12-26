@@ -7,21 +7,159 @@ import json
 import threading
 import time
 import urllib.request
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import pytest
 
 from edge.main import EdgeRuntime, create_status_server
 from simulators.hil_bess_modbus import HILBessModbusSimulator
 from src.adapters.sunspec_modbus import (
+    DEFAULT_MODEL_123_PATH,
+    DEFAULT_MODEL_124_PATH,
     SF_UNIMPLEMENTED,
     SunSpecModbusAdapter,
     decode_sunssf,
     discover_sunspec_models,
     encode_int16_clamped,
+    load_sunspec_model_json,
 )
-from src.engine.edge_control_loop import EdgeSnapshot, arbitrate_priority_stack
+from src.engine.edge_control_loop import DispatchCommand, EdgeControlLoop, EdgeSnapshot, arbitrate_priority_stack
+from src.engine.edge_store import EdgeStore, sign_edge_plan
+
+
+def test_sunspec_official_golden_offsets_and_type_error_not_swallowed():
+    # 硬编码整数黄金偏移断言（禁止引用 mdef.points 自我断言）
+    m124 = load_sunspec_model_json(DEFAULT_MODEL_124_PATH)
+    m123 = load_sunspec_model_json(DEFAULT_MODEL_123_PATH)
+    assert m124.length == 24
+    assert m124.points["WChaDisChaGra_SF"].offset == 19
+    assert m124.points["VAChaMax_SF"].offset == 20
+    assert m124.points["MinRsvPct_SF"].offset == 21
+    assert m124.points["ChaState_SF"].offset == 22
+    assert m124.points["StorAval_SF"].offset == 23
+    assert m124.points["InBatV_SF"].offset == 24
+    assert m124.points["InOutWRte_SF"].offset == 25
+    assert m123.length == 24
+    assert m123.points["WMaxLimPct_SF"].offset == 23
+    assert m123.points["OutPFSet_SF"].offset == 24
+    assert m123.points["VArPct_SF"].offset == 25
+
+    # 官方布局下 400 kW 给定实发 400 kW +/- 1% 且 SOC=0.55 读数精确
+    sim_off = HILBessModbusSimulator(rated_power_kw=1000.0, capacity_kwh=2000.0, initial_soc=0.55)
+    ad_off = SunSpecModbusAdapter(sim_off, write_enabled=True)
+    st = ad_off.read_storage_state()
+    assert st["soc"] == pytest.approx(0.55, abs=1e-4)
+    ad_off.apply_setpoint_nonblocking(400.0, dry_run=False)
+    phys = sim_off.step(1.0)
+    assert abs(phys["actual_power_kw"] - 400.0) <= 4.0
+
+    # discover_sunspec_models 绝不得吞掉 TypeError / AttributeError
+    class _BuggyClient:
+        def read_holding_registers(self, *_a, **_kw):
+            raise TypeError("unexpected keyword argument 'slave'")
+
+    with pytest.raises(TypeError, match="unexpected keyword"):
+        discover_sunspec_models(_BuggyClient(), base_addrs=(40000,))
+
+
+def test_sunspec_edge_loop_store_signed_plans_and_healthz_503(tmp_path, monkeypatch):
+    import sys
+    import urllib.error
+
+    from fastapi.testclient import TestClient
+
+    db = tmp_path / "edge_buf.sqlite"
+    store = EdgeStore(str(db))
+    sim = HILBessModbusSimulator(rated_power_kw=1000.0, capacity_kwh=2000.0, initial_soc=0.55)
+    adapter = SunSpecModbusAdapter(sim, write_enabled=True, comm_recorder=store.record_comm)
+
+    # EdgeControlLoop 可直接驱动 SunSpecModbusAdapter 且 written=False 不标记 applied
+    loop = EdgeControlLoop(adapter, mode="auto", edge_store=store)
+    ts = pd.Timestamp("2026-12-26 10:00:00")
+    cmd_ok = DispatchCommand(
+        plan_id="p1", site_id="default", idempotency_key="ik-1",
+        target_kw=300.0, valid_from=ts, valid_to=ts + pd.Timedelta(minutes=15),
+    )
+    r_ok = loop.execute_tick(cmd_ok, now=ts, measured_power_kw=300.0)
+    assert r_ok.status == "applied"
+    assert store.has_idempotency_key("ik-1") is True
+
+    # 重启新 EdgeControlLoop 仍记得已消费幂等键
+    loop_re = EdgeControlLoop(adapter, mode="auto", edge_store=store)
+    assert loop_re.execute_tick(cmd_ok, now=ts).status == "duplicate_skipped"
+
+    # dry_run / write_enabled=False 时 written=False -> 记 rejected 且不消费幂等键
+    ro_adapter = SunSpecModbusAdapter(sim, write_enabled=False)
+    ro_loop = EdgeControlLoop(ro_adapter, mode="auto", edge_store=store)
+    cmd_rej = DispatchCommand(
+        plan_id="p1", site_id="default", idempotency_key="ik-rej",
+        target_kw=300.0, valid_from=ts, valid_to=ts + pd.Timedelta(minutes=15),
+    )
+    r_rej = ro_loop.execute_tick(cmd_rej, now=ts)
+    assert r_rej.status in ("rejected", "blocked", "failed")
+    assert store.has_idempotency_key("ik-rej") is False
+
+    # 签名计划验签（正确 / 篡改 / 重放 / 时钟漂移 > 5s / 过期窗）
+    now_u = datetime.now(timezone.utc)
+    secret = "edge-hmac-secret-test"
+    base_plan = {
+        "plan_id": "pl-1",
+        "site_id": "default",
+        "revision": 1,
+        "issued_at_utc": now_u.isoformat(),
+        "valid_from_utc": (now_u - timedelta(minutes=1)).isoformat(),
+        "valid_to_utc": (now_u + timedelta(minutes=15)).isoformat(),
+        "targets_kw": [250.0, 300.0],
+    }
+    assert store.get_active_plan_target("default", now_utc=now_u) == (None, "NO_VALID_PLAN")
+    signed = sign_edge_plan(base_plan, secret)
+    assert store.ingest_signed_plan(signed, secret, now_utc=now_u)[0] is True
+    assert store.get_active_plan_target("default", now_utc=now_u) == (250.0, "ACTIVE")
+    # 重放同 revision 被拒
+    assert store.ingest_signed_plan(signed, secret, now_utc=now_u)[0] is False
+    # 篡改被拒
+    tampered = {**signed, "revision": 2, "targets_kw": [999.0]}
+    assert store.ingest_signed_plan(tampered, secret, now_utc=now_u)[0] is False
+    # 时钟漂移 > 5s 被拒
+    skew_plan = sign_edge_plan({**base_plan, "plan_id": "pl-2", "revision": 2}, secret)
+    assert store.ingest_signed_plan(skew_plan, secret, now_utc=now_u + timedelta(seconds=10))[0] is False
+
+    # EdgeRuntime 无计划时置 NO_VALID_PLAN 并保持 0 kW；降级 manual 后 /healthz 返回 503
+    rt = EdgeRuntime(adapter, control_mode="auto", env_enabled=True, edge_store=store)
+    rt.run_cycle(p_load_kw=1200.0, now_utc=now_u + timedelta(hours=2))
+    assert rt.health_payload()["last_plan_status"] == "NO_VALID_PLAN"
+    srv = create_status_server(rt, port=0)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        assert urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=3).status == 200
+        adapter.degraded_to_manual = True
+        rt.run_cycle(p_load_kw=1200.0, now_utc=now_u + timedelta(hours=2))
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=3)
+        assert exc_info.value.code == 503
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    store.close()
+
+    # 管理区 GET /api/edge/plans/latest：机器令牌校验与 HMAC 签发
+    backend_dir = str(Path(__file__).resolve().parents[1] / "backend")
+    if backend_dir not in sys.path:
+        sys.path.insert(0, backend_dir)
+    import server  # type: ignore[import-not-found]
+
+    monkeypatch.setenv("EDGE_PLAN_API_TOKEN", "mach-tok-xyz")
+    monkeypatch.setenv("EDGE_PLAN_SIGNING_SECRET", secret)
+    client = TestClient(server.app)
+    assert client.get("/api/edge/plans/latest").status_code == 401
+    r_ok_api = client.get("/api/edge/plans/latest", headers={"X-Edge-Token": "mach-tok-xyz"})
+    assert r_ok_api.status_code == 200
+    assert r_ok_api.json()["ok"] is True
 
 
 def test_sunspec_discovery_sf_guard_and_write_order():

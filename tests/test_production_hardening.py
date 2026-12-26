@@ -412,5 +412,8 @@ def test_e2e_solve_and_mpc_persist_all_seven_tables(tmp_path, monkeypatch):
     store = server._get_ts_store()
     ok, chain_cnt = store.verify_audit_chain()
     assert ok is True and chain_cnt >= 2
-    beliefs = store.query_beliefs_as_of("default:load_kw", as_of="2024-07-15T00:00:00", source="mpc_forecast")
+    run_id = r_mpc.json()["run_id"]
+    beliefs = store.query_beliefs_as_of(
+        "default:load_kw", as_of="2024-07-16T00:00:00", source=f"mpc_forecast:{run_id}"
+    )
     assert len(beliefs) > 0

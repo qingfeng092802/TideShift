@@ -33,7 +33,9 @@ os.chdir(PROJECT_ROOT)
 # conftest.py 先于全部测试模块被导入，因此在模块级设置环境变量是可靠的。
 # ============================================================================
 _TEST_STATE_DIR = tempfile.mkdtemp(prefix="tideshift-test-state-")
+_TEST_DB_DIR = tempfile.mkdtemp(prefix="tideshift-pytest-db-")
 os.environ["ENERGY_CONFIG_DIR"] = _TEST_STATE_DIR
+os.environ["ENERGY_TS_DB_PATH"] = os.path.join(_TEST_DB_DIR, "tideshift_ts.sqlite")
 os.environ.setdefault("ENERGY_CACHE_SECRET_FILE",
                       os.path.join(_TEST_STATE_DIR, ".cache_secret"))
 # 固定认证模式为 persistent：认证相关用例都按"口令落盘"路径编写，
@@ -43,9 +45,10 @@ os.environ["ENERGY_AUTH_MODE"] = "persistent"
 
 @pytest.fixture(scope="session", autouse=True)
 def _isolated_state_dir():
-    """会话结束后清理测试状态目录（清理失败不影响测试结论）。"""
+    """会话结束后清理测试状态目录与临时 SQLite 目录（清理失败不影响测试结论）。"""
     yield _TEST_STATE_DIR
     shutil.rmtree(_TEST_STATE_DIR, ignore_errors=True)
+    shutil.rmtree(_TEST_DB_DIR, ignore_errors=True)
 
 
 @pytest.fixture()

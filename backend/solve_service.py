@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import threading
 import time
 from dataclasses import replace
@@ -35,13 +36,19 @@ _LRU_WRITE_COUNTER = 0
 _LRU_COUNTER_LOCK = threading.Lock()
 _PERSIST_SITE_DAY = None
 _AUDIT_SAFE = None
+_GET_TS_STORE = None
 
 
-def set_persist_hooks(*, persist_site_day=None, audit_safe=None) -> None:
-    """由 server.py 注入唯一 TSStore 持久化与审计钩子，避免循环依赖。"""
-    global _PERSIST_SITE_DAY, _AUDIT_SAFE
+def set_persist_hooks(*, persist_site_day=None, audit_safe=None, get_ts_store=None) -> None:
+    """由 server.py 注入唯一 TSStore 持久化、审计与查询钩子，避免循环依赖。"""
+    global _PERSIST_SITE_DAY, _AUDIT_SAFE, _GET_TS_STORE
     _PERSIST_SITE_DAY = persist_site_day
     _AUDIT_SAFE = audit_safe
+    _GET_TS_STORE = get_ts_store
+
+
+def _require_persistence_enabled() -> bool:
+    return (os.getenv("ENERGY_REQUIRE_PERSISTENCE") or "").strip().lower() in ("1", "true", "yes", "on")
 
 
 def _persist_solve_result(
@@ -52,11 +59,13 @@ def _persist_solve_result(
     *,
     actor: str = "session",
     cache_hit: bool = False,
-) -> None:
+) -> tuple[bool, Optional[str]]:
     date = str(s.selected_date or "")
     if not date:
-        return
+        return True, None
     run_id = f"solve-{date}-{cache_key[:12]}"
+    persisted = True
+    persist_error: Optional[str] = None
     if _PERSIST_SITE_DAY is not None:
         try:
             df = s.df
@@ -64,7 +73,8 @@ def _persist_solve_result(
             day_df = df[df["timestamp"].dt.date == target_d] if not df.empty else df
             fc = None
             if isinstance(viz, dict) and viz.get("load_forecast") is not None:
-                fc = ("forecast", [float(x) for x in viz["load_forecast"]])
+                fc = (f"forecast:{run_id}", [float(x) for x in viz["load_forecast"]])
+            applied_ov = viz.get("applied_operator_override", []) if isinstance(viz, dict) else []
             summary = {
                 "actor": actor,
                 "cache_hit": bool(cache_hit),
@@ -73,6 +83,7 @@ def _persist_solve_result(
                 "degradation_cost_yuan": float(getattr(report, "degradation_cost_yuan", 0.0)),
                 "max_battery_temp_c": float(getattr(report, "max_battery_temp_c", 0.0)),
                 "equivalent_cycles": float(getattr(report, "equivalent_cycles", 0.0)),
+                "applied_operator_override": applied_ov,
             }
             _PERSIST_SITE_DAY(
                 site_id="default",
@@ -85,9 +96,16 @@ def _persist_solve_result(
                 belief_forecast=fc,
             )
         except Exception as exc:
-            _log.warning("求解结果落库失败（不阻断主流程）: %s", exc)
+            persisted = False
+            persist_error = str(exc)[:200]
+            _log.warning("求解结果落库失败: %s", exc)
     if _AUDIT_SAFE is not None:
-        _AUDIT_SAFE(actor, "solve", {"date": date, "cache_hit": bool(cache_hit), "run_id": run_id})
+        _AUDIT_SAFE(
+            actor,
+            "solve",
+            {"date": date, "cache_hit": bool(cache_hit), "run_id": run_id, "persisted": persisted},
+        )
+    return persisted, persist_error
 
 def _active_manual_dr_for_date(s: "AppState", date: str) -> list:
     """仅返回匹配指定调度日的手动 DR 信号，防止切换日期后旧信号残留。"""
@@ -202,9 +220,15 @@ class _CachedCoordinator:
 
 def _do_solve(cache_key: str):
     """同步执行求解（应在线程中调用）。"""
+    from src.utils.market_rules import load_market_rule_pack
+    from src.utils.schedule_override import apply_operator_overrides
+
     p = dict(_sess().params)
     _df = _sess().df.copy()
     _date = _sess().selected_date
+    _rule_pack = load_market_rule_pack()
+    _store = _GET_TS_STORE() if _GET_TS_STORE is not None else None
+    _df, applied_override = apply_operator_overrides(_df, _store, _date, site_id="default")
     # CONFIG frozen 不可变——本线程内注入配置快照，不污染全局，用户间互不干扰
     _solve_cfg = replace(
         CONFIG,
@@ -217,6 +241,18 @@ def _do_solve(cache_key: str):
         demand=replace(
             CONFIG.demand,
             optimize_demand_charge=bool(p.get("optimize_demand_charge", False)),
+            min_contract_capacity_ratio=float(
+                _rule_pack.region.get("demand_contract_min_ratio", CONFIG.demand.min_contract_capacity_ratio)
+            ),
+            over_contract_band=float(
+                _rule_pack.region.get("demand_over_penalty_threshold", CONFIG.demand.over_contract_band)
+            ),
+            high_load_factor_kwh_per_kva=float(
+                _rule_pack.region.get("high_load_factor_kwh_per_kva", CONFIG.demand.high_load_factor_kwh_per_kva)
+            ),
+            high_load_factor_discount=float(
+                _rule_pack.region.get("high_load_factor_discount", CONFIG.demand.high_load_factor_discount)
+            ),
         ),
     )
 
@@ -296,6 +332,9 @@ def _do_solve(cache_key: str):
                 use_ml_forecast=p["use_ml_forecast"], include_thermal=p["include_thermal"],
                 include_degradation=p["include_degradation"])
     viz = coordinator.get_visualization_data()
+    if isinstance(viz, dict):
+        viz["applied_operator_override"] = applied_override
+        viz["market_rule_pack"] = _rule_pack.pack_id
     _save_disk(cache_key, (report, baseline, dr_signals, viz))
     return coordinator, report, baseline, dr_signals, viz, overlap_warning, _solve_cfg
 
@@ -324,8 +363,12 @@ def start_solve(force_recompute: bool = False, *, actor: str = "session"):
             s.report, s.baseline, s.dr_signals, s.viz = report, baseline, dr, viz
             s.engine = p["orchestrator"]
             s._SOLVED_KEYS.add(ck)
-            _persist_solve_result(s, report, viz, ck, actor=actor, cache_hit=True)
-            return {"action": "cache_hit"}
+            persisted, persist_error = _persist_solve_result(s, report, viz, ck, actor=actor, cache_hit=True)
+            if not persisted and _require_persistence_enabled():
+                from fastapi import HTTPException
+
+                raise HTTPException(503, f"持久化失败且已开启 ENERGY_REQUIRE_PERSISTENCE：{persist_error}")
+            return {"action": "cache_hit", "persisted": persisted, "persist_error": persist_error}
         if force_recompute:
             s._SOLVED_KEYS.discard(ck)
         epoch = s.solve_epoch
@@ -464,9 +507,12 @@ def demand_block() -> dict:
     month_load_peak = (float(month_rows["load_kw"].max()) if len(month_rows)
                        else float(np.max(load)))
     cfg = CONFIG.demand
-    bills = {m: round(basic_charge(month_load_peak, cfg=with_mode(cfg, m)).charge_yuan, 2)
-             for m in ("capacity", "contract", "actual")}
-    r_c = basic_charge(month_load_peak, cfg=with_mode(cfg, "contract"))
+    monthly_kwh = float(month_rows["load_kw"].sum() * CONFIG.battery.time_step_hours) if len(month_rows) else None
+    bills = {
+        m: round(basic_charge(month_load_peak, cfg=with_mode(cfg, m), monthly_energy_kwh=monthly_kwh).charge_yuan, 2)
+        for m in ("capacity", "contract", "actual")
+    }
+    r_c = basic_charge(month_load_peak, cfg=with_mode(cfg, "contract"), monthly_energy_kwh=monthly_kwh)
     headroom = round(r_c.band_kw - month_load_peak, 1)
     return {
         "available": True,

@@ -151,11 +151,13 @@ def persist_operator_override(
         "schedule_override_confirm",
         {
             "site_id": site_id,
+            "actor": actor,
             "date": draft.date,
             "start_hour": draft.start_hour,
             "end_hour": draft.end_hour,
             "load_scale": draft.load_scale,
             "reason": draft.reason,
+            "raw_text": draft.raw_text,
             "slots_written": slots_written,
         },
     )
@@ -165,5 +167,52 @@ def persist_operator_override(
         "sensor_id": sensor_id,
         "slots_written": slots_written,
         "actor": actor,
+        "reason": draft.reason,
+        "raw_text": draft.raw_text,
         "belief_time": belief_time,
     }
+
+
+def apply_operator_overrides(
+    df,
+    store,
+    target_date: str,
+    *,
+    site_id: str = "default",
+    as_of: Optional[str] = None,
+):
+    """查询 TSStore 中有效的 operator_override 信念并乘到目标日对应 15min 槽位负荷。"""
+    import pandas as pd
+
+    if store is None or df is None or df.empty:
+        return df, []
+    sensor_id = f"{site_id}:operator_override"
+    cutoff = as_of or pd.Timestamp.now().isoformat()
+    beliefs = store.query_beliefs_as_of(sensor_id, as_of=cutoff, source="operator_override")
+    if not beliefs:
+        return df, []
+
+    day_prefix = str(target_date)
+    by_ts = {}
+    for b in beliefs:
+        et = pd.Timestamp(b["event_time"]).isoformat()
+        if et.startswith(day_prefix):
+            by_ts[et] = b
+    if not by_ts:
+        return df, []
+
+    out_df = df.copy()
+    applied = []
+    ts_iso_series = pd.to_datetime(out_df["timestamp"]).map(lambda t: t.isoformat())
+    for idx, ts_iso in ts_iso_series.items():
+        if ts_iso in by_ts:
+            b = by_ts[ts_iso]
+            scale = float(b["value"])
+            out_df.at[idx, "load_kw"] = float(out_df.at[idx, "load_kw"]) * scale
+            applied.append({
+                "event_time": ts_iso,
+                "load_scale": scale,
+                "belief_time": b["belief_time"],
+                "source": b["source"],
+            })
+    return out_df, applied

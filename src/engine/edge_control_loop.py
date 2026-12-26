@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
-from typing import List, Literal, Optional, Set
+from typing import Any, List, Literal, Optional, Set
 
 import pandas as pd
 
@@ -149,14 +149,23 @@ class ControlOutboxRecord:
     clamped_kw: float
     applied_kw: float
     measured_kw: Optional[float]
-    status: Literal["applied", "shadow_logged", "manual_skipped", "expired_dropped", "duplicate_skipped"]
+    status: Literal[
+        "applied",
+        "shadow_logged",
+        "manual_skipped",
+        "expired_dropped",
+        "duplicate_skipped",
+        "rejected",
+        "blocked",
+        "failed",
+    ]
     tracking_error_kw: float = 0.0
     tracking_alarm: bool = False
     reasons: List[str] = field(default_factory=list)
 
 
 class EdgeControlLoop:
-    """L1 边缘实时跟踪控制器（真实调用 `adapter.write_power_setpoint`）。"""
+    """L1 边缘实时跟踪控制器（真实调用 `adapter.write_power_setpoint`，支持 EdgeStore 持久化幂等）。"""
 
     def __init__(
         self,
@@ -165,13 +174,43 @@ class EdgeControlLoop:
         mode: ControlMode = "shadow",
         tracking_error_threshold_kw: float = 50.0,
         tracking_error_ratio: float = 0.10,
+        edge_store: Optional[Any] = None,
     ) -> None:
         self.adapter = adapter
         self.mode: ControlMode = mode
         self.tracking_error_threshold_kw = float(tracking_error_threshold_kw)
         self.tracking_error_ratio = float(tracking_error_ratio)
+        self._edge_store = edge_store
         self._seen_keys: Set[str] = set()
         self.outbox: List[ControlOutboxRecord] = []
+
+    def _is_duplicate(self, key: str) -> bool:
+        if key in self._seen_keys:
+            return True
+        if self._edge_store is not None and self._edge_store.has_idempotency_key(key):
+            self._seen_keys.add(key)
+            return True
+        return False
+
+    def _consume_key(self, rec: ControlOutboxRecord) -> None:
+        self._seen_keys.add(rec.idempotency_key)
+        if self._edge_store is not None:
+            self._edge_store.record_outbox(
+                idempotency_key=rec.idempotency_key,
+                plan_id=rec.plan_id,
+                site_id=rec.site_id,
+                mode=rec.mode,
+                ts_utc=pd.Timestamp(rec.timestamp).isoformat(),
+                planned_kw=rec.planned_kw,
+                clamped_kw=rec.clamped_kw,
+                applied_kw=rec.applied_kw,
+                measured_kw=rec.measured_kw,
+                status=rec.status,
+                tracking_error_kw=rec.tracking_error_kw,
+                tracking_alarm=rec.tracking_alarm,
+                reasons=rec.reasons,
+                consume_key=True,
+            )
 
     def set_mode(self, mode: ControlMode) -> None:
         if mode not in ("manual", "shadow", "auto"):
@@ -203,8 +242,8 @@ class EdgeControlLoop:
     ) -> ControlOutboxRecord:
         ts = pd.Timestamp(now) if now is not None else pd.Timestamp.now()
 
-        # 1. 幂等去重
-        if cmd.idempotency_key in self._seen_keys:
+        # 1. 幂等去重（内存 + EdgeStore SQLite 持久化双检查）
+        if self._is_duplicate(cmd.idempotency_key):
             rec = ControlOutboxRecord(
                 idempotency_key=cmd.idempotency_key,
                 plan_id=cmd.plan_id,
@@ -270,7 +309,6 @@ class EdgeControlLoop:
                 actor=cmd.actor,
                 dry_run=True,
             )
-            self._seen_keys.add(cmd.idempotency_key)
             rec = ControlOutboxRecord(
                 idempotency_key=cmd.idempotency_key,
                 plan_id=cmd.plan_id,
@@ -284,23 +322,61 @@ class EdgeControlLoop:
                 status="shadow_logged",
                 reasons=reasons + list(res.interlock_reasons),
             )
+            self._consume_key(rec)
             self.outbox.append(rec)
             return rec
 
         # 6. Auto 模式：真实调用适配器写入并做写后回读跟踪误差校验
-        res = self.adapter.write_power_setpoint(
-            cmd.site_id,
-            clamped_kw,
-            ttl_s=ttl_s,
-            actor=cmd.actor,
-            dry_run=False,
-        )
-        self._seen_keys.add(cmd.idempotency_key)
+        try:
+            res = self.adapter.write_power_setpoint(
+                cmd.site_id,
+                clamped_kw,
+                ttl_s=ttl_s,
+                actor=cmd.actor,
+                dry_run=False,
+            )
+        except Exception as exc:
+            rec = ControlOutboxRecord(
+                idempotency_key=cmd.idempotency_key,
+                plan_id=cmd.plan_id,
+                site_id=cmd.site_id,
+                mode=self.mode,
+                timestamp=ts,
+                planned_kw=cmd.target_kw,
+                clamped_kw=clamped_kw,
+                applied_kw=0.0,
+                measured_kw=measured_power_kw,
+                status="failed",
+                reasons=reasons + [f"写入异常：{type(exc).__name__}: {exc}"],
+            )
+            self.outbox.append(rec)
+            return rec
+
         all_reasons = reasons + list(res.interlock_reasons)
+        if not res.written:
+            joined = " ".join(all_reasons)
+            st_fail: Literal["rejected", "blocked", "failed"] = (
+                "blocked" if ("看门狗" in joined or "TTL" in joined or "降级" in joined) else "rejected"
+            )
+            rec = ControlOutboxRecord(
+                idempotency_key=cmd.idempotency_key,
+                plan_id=cmd.plan_id,
+                site_id=cmd.site_id,
+                mode=self.mode,
+                timestamp=ts,
+                planned_kw=cmd.target_kw,
+                clamped_kw=clamped_kw,
+                applied_kw=0.0,
+                measured_kw=measured_power_kw,
+                status=st_fail,
+                reasons=all_reasons,
+            )
+            self.outbox.append(rec)
+            return rec
 
         tracking_err = 0.0
         tracking_alarm = False
-        if measured_power_kw is not None and res.written:
+        if measured_power_kw is not None:
             tracking_err = abs(float(measured_power_kw) - float(res.applied_kw))
             tol = max(self.tracking_error_threshold_kw, abs(res.applied_kw) * self.tracking_error_ratio)
             if tracking_err > tol + 1e-6:
@@ -325,5 +401,6 @@ class EdgeControlLoop:
             tracking_alarm=tracking_alarm,
             reasons=all_reasons,
         )
+        self._consume_key(rec)
         self.outbox.append(rec)
         return rec

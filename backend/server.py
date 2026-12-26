@@ -47,7 +47,7 @@ from middleware import (
     _login_sweeper_loop,
     is_same_origin_request,
 )
-from routers import auth_ops, data, dr_chat, engine_core, engine_market, pages, schedule_override
+from routers import auth_ops, data, dr_chat, edge_plans, engine_core, engine_market, pages, schedule_override
 from routers.engine_market import _resolve_month_df
 from schemas import ParamsReq
 from solve_service import (
@@ -208,10 +208,17 @@ def _get_ts_store():
     global _TS_STORE_INSTANCE
     from src.data.ts_store import TSStore
 
-    db_path = os.getenv(
-        "ENERGY_TS_DB_PATH",
-        os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config", "tideshift_ts.sqlite"),
-    )
+    db_path = (os.getenv("ENERGY_TS_DB_PATH") or "").strip()
+    if not db_path:
+        cfg_dir = (os.getenv("ENERGY_CONFIG_DIR") or "").strip()
+        if cfg_dir:
+            db_path = os.path.join(cfg_dir, "tideshift_ts.sqlite")
+        else:
+            db_path = os.path.join(
+                os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                "config",
+                "tideshift_ts.sqlite",
+            )
     with _TS_STORE_LOCK:
         if _TS_STORE_INSTANCE is None or _TS_STORE_INSTANCE.db_path != db_path:
             if _TS_STORE_INSTANCE is not None:
@@ -233,9 +240,14 @@ def _persist_site_day(
     report_summary: dict,
     source: str = "solve",
     belief_forecast=None,
+    belief_entries=None,
     shadow_records=None,
 ) -> None:
-    """单写主复用 TSStore（SQLite WAL）幂等落库站点、传感器、遥测、双时间轴与运行记录。"""
+    """单写主复用 TSStore（SQLite WAL）幂等落库站点、传感器、遥测、双时间轴与运行记录。
+
+    纪律：实测值仅写入 meter_series，绝不向 beliefs 混写 source='meter' 行；
+    预测信念保留真实 belief_time 与带 run_id 的 source 版本，防止覆盖历史版本。
+    """
     import pandas as pd
 
     store = _get_ts_store()
@@ -258,14 +270,15 @@ def _persist_site_day(
         sorted_day = day_df.sort_values("timestamp")
         store.upsert_meter_df(site_id, sorted_day, source=source)
         ts_list = [pd.Timestamp(t).isoformat() for t in sorted_day["timestamp"]]
-        loads = sorted_day["load_kw"].to_numpy(dtype=float)
-        for ts_iso, val in zip(ts_list, loads, strict=False):
-            store.write_belief(f"{site_id}:load_kw", ts_iso, ts_iso, float(val), source="meter")
-        if belief_forecast is not None and ts_list:
+        if belief_entries:
+            for et_iso, bt_iso, b_src, val in belief_entries:
+                store.write_belief(f"{site_id}:load_kw", et_iso, bt_iso, float(val), source=b_src)
+        elif belief_forecast is not None and ts_list:
             fc_source, fc_vals = belief_forecast
-            belief_ts = (pd.Timestamp(ts_list[0]) - pd.Timedelta(minutes=15)).isoformat()
+            versioned_src = fc_source if ":" in fc_source else f"{fc_source}:{run_id}"
+            decision_bt = pd.Timestamp.now().isoformat()
             for ts_iso, val in zip(ts_list, fc_vals, strict=False):
-                store.write_belief(f"{site_id}:load_kw", ts_iso, belief_ts, float(val), source=fc_source)
+                store.write_belief(f"{site_id}:load_kw", ts_iso, decision_bt, float(val), source=versioned_src)
     store.record_dispatch_run(
         run_id=run_id,
         site_id=site_id,
@@ -285,7 +298,7 @@ def _audit_safe(actor: str, action: str, detail: dict) -> None:
         _log.warning("审计写入失败（不阻断主流程）: %s", exc)
 
 
-set_persist_hooks(persist_site_day=_persist_site_day, audit_safe=_audit_safe)
+set_persist_hooks(persist_site_day=_persist_site_day, audit_safe=_audit_safe, get_ts_store=_get_ts_store)
 
 
 try:
@@ -371,6 +384,20 @@ async def _jwt_auth_middleware(request: Request, call_next):
     _needs_auth = ((path.startswith("/api/") and path not in _AUTH_EXEMPT)
                    or (_ENABLE_DOCS and path in _DOCS_PATHS))
     if _needs_auth:
+        edge_tok_cfg = (os.getenv("EDGE_PLAN_API_TOKEN") or "").strip()
+        edge_tok_hdr = (request.headers.get("X-Edge-Token") or "").strip()
+        if (
+            path == "/api/edge/plans/latest"
+            and edge_tok_cfg
+            and edge_tok_hdr
+            and auth_mod.hmac.compare_digest(edge_tok_hdr.encode("utf-8"), edge_tok_cfg.encode("utf-8"))
+        ):
+            request.state.user = "edge-machine"
+            request.state.role = "viewer"
+            response = await call_next(request)
+            for k, v in _SECURITY_HEADERS.items():
+                response.headers.setdefault(k, v)
+            return response
         raw = request.headers.get("Authorization") or ""
         if raw.startswith("Bearer "):
             token = raw[7:].strip()
@@ -424,7 +451,7 @@ async def _jwt_auth_middleware(request: Request, call_next):
 app.add_middleware(BodySizeLimitMiddleware)
 
 _self = sys.modules[__name__]
-for _rmod in (pages, data, dr_chat, auth_ops, engine_core, engine_market, schedule_override):
+for _rmod in (pages, data, dr_chat, auth_ops, engine_core, engine_market, schedule_override, edge_plans):
     app.include_router(_rmod.build_router(_self))
 
 _STATIC_ALLOWED_EXT = {

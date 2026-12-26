@@ -2,20 +2,25 @@
 """SunSpec Model 124 / 123 动态寻址驱动与非阻塞写后回读状态机。
 
 设计纪律：
-- 严禁硬编码厂商固定绝对地址：从 'SunS' 魔数沿 [model_id, length] 链表动态扫描 model_base_addr；
-- 内置符合官方 model_124.json / model_123.json 结构的相对字段定义，并支持 load_sunspec_model_json() 覆盖；
+- 默认直接从 config/sunspec/model_124.json 与 model_123.json 加载官方字段偏移，
+  严禁硬编码厂商固定绝对地址或与官方不符的手工偏移常量；
+- 扫描 'SunS' 魔数沿 [model_id, length] 链表动态定位 model_base_addr；
+- discover_sunspec_models() 仅捕获通信/协议异常，严禁吞掉 TypeError / AttributeError；
 - SF 比例因子严校验 0x8000（-32768）未实现哨兵值，int16 编码执行饱和裁剪；
 - 写入顺序固定：先写功率/斜坡/超时时间，最后写控制使能位（StorCtl_Mod / WMaxLim_Ena）；释放写 0；
 - 回读校验采用非阻塞“本拍写、下拍回读”状态机，连续 3 拍失败自动告警并降级 manual。
 """
 from __future__ import annotations
 
+import inspect
 import json
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from src.adapters.ems_protocol import EMSCommandResult
 from src.utils.logger import get_logger
 
 _log = get_logger("sunspec_modbus")
@@ -23,6 +28,38 @@ _log = get_logger("sunspec_modbus")
 SUNS_MAGIC = (0x5375, 0x6E53)  # "SunS" big-endian
 SUNS_END_MODEL_ID = 0xFFFF
 SF_UNIMPLEMENTED = 0x8000
+
+_SUNSPEC_CONFIG_DIR = Path(__file__).resolve().parents[2] / "config" / "sunspec"
+DEFAULT_MODEL_124_PATH = _SUNSPEC_CONFIG_DIR / "model_124.json"
+DEFAULT_MODEL_123_PATH = _SUNSPEC_CONFIG_DIR / "model_123.json"
+
+
+def _protocol_comm_exceptions() -> Tuple[type[BaseException], ...]:
+    """仅返回真实通信/协议异常集合，绝不吞掉 TypeError / AttributeError。"""
+    base: List[type[BaseException]] = [OSError, TimeoutError, ConnectionError]
+    try:
+        from pymodbus.exceptions import ModbusException  # type: ignore[import-not-found]
+
+        base.append(ModbusException)
+    except ImportError:
+        pass
+    return tuple(base)
+
+
+def call_modbus(fn: Callable[..., Any], *args: Any, unit_id: int = 1, **kwargs: Any) -> Any:
+    """兼容 pymodbus 3.10+/3.17 (device_id=) 与旧 3.7-3.9 / mock (slave=) 的统一调用层。"""
+    try:
+        sig = inspect.signature(fn)
+        params = sig.parameters
+        if "device_id" in params:
+            return fn(*args, device_id=int(unit_id), **kwargs)
+        if "slave" in params:
+            return fn(*args, slave=int(unit_id), **kwargs)
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return fn(*args, device_id=int(unit_id), **kwargs)
+    except (TypeError, ValueError):
+        pass
+    return fn(*args, slave=int(unit_id), **kwargs)
 
 
 @dataclass(frozen=True)
@@ -48,63 +85,6 @@ def _build_model_def(model_id: int, spec_rows: Sequence[Tuple[str, str, Optional
         pts[name] = SunSpecPointDef(name=name, offset=off, ptype=ptype, sf_name=sf_name)
         off += 1
     return SunSpecModelDef(model_id=model_id, length=off - 2, points=pts)
-
-
-# 参照官方 model_124.json 字段顺序（相对偏移由 _build_model_def 自动生成）
-SUNSPEC_MODEL_124_DEF: SunSpecModelDef = _build_model_def(
-    124,
-    [
-        ("WChaMax", "uint16", "WChaMax_SF"),
-        ("WChaGra", "uint16", "WChaGra_SF"),
-        ("WDisChaGra", "uint16", "WDisChaGra_SF"),
-        ("StorCtl_Mod", "bitfield16", None),
-        ("VAChaMax", "uint16", "VAChaMax_SF"),
-        ("MinRsvPct", "uint16", "MinRsvPct_SF"),
-        ("ChaState", "uint16", "ChaState_SF"),
-        ("StorAval", "uint16", "StorAval_SF"),
-        ("InBatV", "uint16", "InBatV_SF"),
-        ("ChaSt", "enum16", None),
-        ("OutWRte", "int16", "InOutWRte_SF"),
-        ("InWRte", "int16", "InOutWRte_SF"),
-        ("InOutWRte_WinTms", "uint16", None),
-        ("InOutWRte_RvrtTms", "uint16", None),
-        ("InOutWRte_RmpTms", "uint16", None),
-        ("ChaGriSet", "enum16", None),
-        ("WChaMax_SF", "sunssf", None),
-        ("WChaGra_SF", "sunssf", None),
-        ("WDisChaGra_SF", "sunssf", None),
-        ("VAChaMax_SF", "sunssf", None),
-        ("MinRsvPct_SF", "sunssf", None),
-        ("ChaState_SF", "sunssf", None),
-        ("StorAval_SF", "sunssf", None),
-        ("InBatV_SF", "sunssf", None),
-        ("InOutWRte_SF", "sunssf", None),
-    ],
-)
-
-# 参照官方 model_123.json 字段顺序（16 位寄存器核心子集）
-SUNSPEC_MODEL_123_DEF: SunSpecModelDef = _build_model_def(
-    123,
-    [
-        ("Conn_WinTms", "uint16", None),
-        ("Conn_RvrtTms", "uint16", None),
-        ("Conn", "enum16", None),
-        ("WMaxLimPct", "uint16", "WMaxLimPct_SF"),
-        ("WMaxLimPct_WinTms", "uint16", None),
-        ("WMaxLimPct_RvrtTms", "uint16", None),
-        ("WMaxLimPct_RmpTms", "uint16", None),
-        ("WMaxLim_Ena", "enum16", None),
-        ("OutPFSet", "int16", "OutPFSet_SF"),
-        ("OutPFSet_WinTms", "uint16", None),
-        ("OutPFSet_RvrtTms", "uint16", None),
-        ("OutPFSet_RmpTms", "uint16", None),
-        ("OutPFSet_Ena", "enum16", None),
-        ("VArWMaxPct", "int16", "VArPct_SF"),
-        ("WMaxLimPct_SF", "sunssf", None),
-        ("OutPFSet_SF", "sunssf", None),
-        ("VArPct_SF", "sunssf", None),
-    ],
-)
 
 
 def load_sunspec_model_json(path: str | Path) -> SunSpecModelDef:
@@ -158,10 +138,11 @@ def discover_sunspec_models(
     max_models: int = 32,
 ) -> Dict[int, int]:
     """扫描 'SunS' 魔数并沿链表返回 {model_id: model_base_addr}。"""
+    comm_errs = _protocol_comm_exceptions()
     for start in base_addrs:
         try:
-            resp = client.read_holding_registers(int(start), count=2, slave=unit_id)
-        except Exception:
+            resp = call_modbus(client.read_holding_registers, int(start), count=2, unit_id=unit_id)
+        except comm_errs:
             continue
         if resp.isError() or len(resp.registers) < 2:
             continue
@@ -170,7 +151,7 @@ def discover_sunspec_models(
         models: Dict[int, int] = {}
         addr = int(start) + 2
         for _ in range(max_models):
-            hdr = client.read_holding_registers(addr, count=2, slave=unit_id)
+            hdr = call_modbus(client.read_holding_registers, addr, count=2, unit_id=unit_id)
             if hdr.isError() or len(hdr.registers) < 2:
                 break
             mid = int(hdr.registers[0]) & 0xFFFF
@@ -196,7 +177,7 @@ class SunSpecTickResult:
 
 
 class SunSpecModbusAdapter:
-    """SunSpec 124/123 适配器（动态基址 + 非阻塞本拍写下拍回读状态机）。"""
+    """SunSpec 124/123 适配器（官方 JSON 动态加载 + 动态基址 + 非阻塞回读状态机）。"""
 
     def __init__(
         self,
@@ -205,23 +186,25 @@ class SunSpecModbusAdapter:
         unit_id: int = 1,
         write_enabled: bool = False,
         base_addrs: Sequence[int] = (40000, 0, 50000),
-        model_124_def: SunSpecModelDef = SUNSPEC_MODEL_124_DEF,
-        model_123_def: SunSpecModelDef = SUNSPEC_MODEL_123_DEF,
+        model_124_def: Optional[SunSpecModelDef] = None,
+        model_123_def: Optional[SunSpecModelDef] = None,
         max_consecutive_failures: int = 3,
         verify_abs_tol_kw: float = 1.0,
         verify_rel_tol: float = 0.02,
         revert_timeout_s: int = 60,
+        comm_recorder: Optional[Callable[[bool, float], None]] = None,
     ) -> None:
         self._client = client
         self.unit_id = int(unit_id)
         self.write_enabled = bool(write_enabled)
         self.base_addrs = tuple(base_addrs)
-        self.m124 = model_124_def
-        self.m123 = model_123_def
+        self.m124 = model_124_def or load_sunspec_model_json(DEFAULT_MODEL_124_PATH)
+        self.m123 = model_123_def or load_sunspec_model_json(DEFAULT_MODEL_123_PATH)
         self.max_consecutive_failures = max(1, int(max_consecutive_failures))
         self.verify_abs_tol_kw = float(verify_abs_tol_kw)
         self.verify_rel_tol = float(verify_rel_tol)
         self.revert_timeout_s = int(revert_timeout_s)
+        self._comm_recorder = comm_recorder
 
         self._models: Dict[int, int] = {}
         self.last_good_hb: float = time.monotonic()
@@ -233,6 +216,9 @@ class SunSpecModbusAdapter:
         self.last_verify_status: str = "idle"
         self.alarms: List[str] = []
 
+    def heartbeat(self) -> float:
+        return max(0.0, time.monotonic() - self.last_good_hb)
+
     def ensure_discovered(self) -> Dict[int, int]:
         if not self._models:
             self._models = discover_sunspec_models(
@@ -242,16 +228,39 @@ class SunSpecModbusAdapter:
                 raise RuntimeError("设备 SunSpec 链中未发现 Model 124（Basic Storage）")
         return self._models
 
+    def _record_comm(self, ok: bool, latency_ms: float) -> None:
+        if self._comm_recorder is not None:
+            try:
+                self._comm_recorder(ok, latency_ms)
+            except Exception as exc:
+                _log.warning("通信统计写入失败（不阻断控制）: %s", exc)
+
     def _rd1(self, addr: int) -> int:
-        resp = self._client.read_holding_registers(int(addr), count=1, slave=self.unit_id)
-        if resp.isError():
-            raise RuntimeError(f"SunSpec 读寄存器失败 @ {addr}")
-        return int(resp.registers[0]) & 0xFFFF
+        t0 = time.perf_counter()
+        try:
+            resp = call_modbus(self._client.read_holding_registers, int(addr), count=1, unit_id=self.unit_id)
+            ok = not resp.isError()
+            self._record_comm(ok, (time.perf_counter() - t0) * 1000.0)
+            if not ok:
+                raise RuntimeError(f"SunSpec 读寄存器失败 @ {addr}")
+            return int(resp.registers[0]) & 0xFFFF
+        except _protocol_comm_exceptions():
+            self._record_comm(False, (time.perf_counter() - t0) * 1000.0)
+            raise
 
     def _wr1(self, addr: int, raw: int) -> None:
-        resp = self._client.write_register(int(addr), int(raw) & 0xFFFF, slave=self.unit_id)
-        if resp.isError():
-            raise RuntimeError(f"SunSpec 写寄存器失败 @ {addr}")
+        t0 = time.perf_counter()
+        try:
+            resp = call_modbus(
+                self._client.write_register, int(addr), int(raw) & 0xFFFF, unit_id=self.unit_id
+            )
+            ok = not resp.isError()
+            self._record_comm(ok, (time.perf_counter() - t0) * 1000.0)
+            if not ok:
+                raise RuntimeError(f"SunSpec 写寄存器失败 @ {addr}")
+        except _protocol_comm_exceptions():
+            self._record_comm(False, (time.perf_counter() - t0) * 1000.0)
+            raise
 
     def _m124_addr(self, point_name: str) -> int:
         base = self.ensure_discovered()[124]
@@ -334,7 +343,6 @@ class SunSpecModbusAdapter:
 
         if self.consecutive_verify_failures >= self.max_consecutive_failures:
             self.degraded_to_manual = True
-            self.last_verify_status = "alarm_manual"
             self.alarms.append("连续回读校验失败达到阈值，自动释放控制权并降级为 manual")
             try:
                 self.release_control()
@@ -388,13 +396,11 @@ class SunSpecModbusAdapter:
             )
 
         if float(target_kw) > 0.0:
-            # 放电：bit1 = 2 使能 OutWRte，InWRte 置 0
             out_pct = min(100.0, (float(target_kw) / w_max_kw) * 100.0)
             in_pct = 0.0
             ctl_mod = 2
             eff_kw = (out_pct / 100.0) * w_max_kw
         else:
-            # 充电：bit0 = 1 使能 InWRte，OutWRte 置 0
             in_pct = min(100.0, (abs(float(target_kw)) / w_max_kw) * 100.0)
             out_pct = 0.0
             ctl_mod = 1
@@ -418,6 +424,53 @@ class SunSpecModbusAdapter:
             degraded_to_manual=self.degraded_to_manual,
             pending_verify_kw=self.pending_verify_kw,
             alarms=self.alarms[new_alarms_start:],
+        )
+
+    def write_power_setpoint(
+        self,
+        site_id: str,
+        requested_kw: float,
+        *,
+        ttl_s: int = 900,
+        actor: str = "system",
+        dry_run: Optional[bool] = None,
+    ) -> EMSCommandResult:
+        """兼容 EMSAdapter 接口，使 EdgeControlLoop 可无缝直接驱动 SunSpecModbusAdapter。"""
+        is_dry = (not self.write_enabled) if dry_run is None else bool(dry_run or not self.write_enabled)
+        if isinstance(ttl_s, bool) or int(ttl_s) <= 0:
+            return EMSCommandResult(
+                cmd_id=uuid.uuid4().hex[:12],
+                site_id=site_id,
+                requested_kw=float(requested_kw),
+                applied_kw=0.0,
+                written=False,
+                interlock_reasons=[f"非法指令 TTL（ttl_s={ttl_s} <= 0），拒绝写入 (actor={actor})"],
+                dry_run=is_dry,
+            )
+        rvrt_s = min(int(ttl_s), self.revert_timeout_s)
+        tick = self.apply_setpoint_nonblocking(requested_kw, dry_run=is_dry, revert_timeout_s=rvrt_s)
+        reasons = list(tick.alarms)
+        if self.degraded_to_manual:
+            reasons.append("适配器已因连续回读失败降级为 manual，拒绝写入")
+        elif is_dry:
+            reasons.append("write_enabled=false 或 dry_run=true，拒绝下发 SunSpec 写寄存器")
+        _log.info(
+            "sunspec site=%s actor=%s ttl_s=%d req=%.2f written=%s status=%s",
+            site_id,
+            actor,
+            int(ttl_s),
+            float(requested_kw),
+            tick.written,
+            tick.verify_status,
+        )
+        return EMSCommandResult(
+            cmd_id=uuid.uuid4().hex[:12],
+            site_id=site_id,
+            requested_kw=float(requested_kw),
+            applied_kw=float(requested_kw) if tick.written else 0.0,
+            written=bool(tick.written),
+            interlock_reasons=reasons,
+            dry_run=is_dry,
         )
 
     def reset_manual_degradation(self) -> None:

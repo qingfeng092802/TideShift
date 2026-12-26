@@ -42,6 +42,8 @@ report.xml
 config/*
 !config/market_rules/
 !config/market_rules/*.yaml
+!config/sunspec/
+!config/sunspec/*.json
 # 求解磁盘缓存（含缓存体与 HMAC 签名密钥文件）
 .solve_cache/
 *.pkl

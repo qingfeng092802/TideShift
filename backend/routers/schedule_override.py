@@ -21,12 +21,16 @@ class OverrideParseReq(BaseModel):
 
 class OverrideConfirmReq(BaseModel):
     date: str
-    start_hour: int = Field(..., ge=0, le=23)
-    end_hour: int = Field(..., ge=1, le=24)
-    load_scale: float = Field(..., ge=0.0, le=2.5)
+    start_hour: float = Field(..., ge=0.0, le=24.0)
+    end_hour: float = Field(..., ge=0.0, le=24.0)
+    load_scale: float = Field(..., ge=0.0, le=3.0)
     reason: str = "operator_schedule"
     raw_text: str = ""
     site_id: str = "default"
+
+
+def _is_quarter_hour(h: float) -> bool:
+    return abs((float(h) * 4.0) - round(float(h) * 4.0)) < 1e-6
 
 
 def build_router(srv: Any) -> APIRouter:
@@ -50,6 +54,8 @@ def build_router(srv: Any) -> APIRouter:
     def schedule_override_confirm(req: OverrideConfirmReq, request: Request):
         if req.end_hour <= req.start_hour:
             raise HTTPException(400, "end_hour 必须大于 start_hour")
+        if not (_is_quarter_hour(req.start_hour) and _is_quarter_hour(req.end_hour)):
+            raise HTTPException(400, "start_hour 与 end_hour 必须对齐 15 分钟刻点（0.25 小时步长）")
         actor = str(getattr(request.state, "user", "session") or "session")
         draft = ScheduleOverrideDraft(
             date=req.date,

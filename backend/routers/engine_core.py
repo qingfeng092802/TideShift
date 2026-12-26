@@ -1,4 +1,5 @@
 """路由模块：engine_core（通过 build_router(srv) 延迟绑定服务上下文，保持零循环依赖）。"""
+import os
 import time
 import uuid
 from dataclasses import asdict, replace
@@ -125,9 +126,22 @@ def build_router(srv: Any) -> APIRouter:
         )
         actor = str(getattr(request.state, "user", "session"))
         run_id = f"mpc-{date}-{uuid.uuid4().hex[:8]}"
+        persisted = True
+        persist_error: Optional[str] = None
         try:
             shadow_rows = [asdict(r) for r in summary.records]
-            fc_vals = [float(r.forecast_load_kw) for r in summary.records]
+            # 每拍按真实决策时刻 belief_time = ts[t] 写入前瞻预测（event_time = ts[t+j]），source 带 run_id 防覆写
+            belief_entries = []
+            recs = summary.records
+            for i, r in enumerate(recs):
+                bt_iso = r.timestamp
+                if i + 1 < len(recs):
+                    belief_entries.append((
+                        recs[i + 1].timestamp,
+                        bt_iso,
+                        f"mpc_forecast:{run_id}",
+                        float(recs[i + 1].forecast_load_kw),
+                    ))
             srv._persist_site_day(
                 site_id="default",
                 day_df=day,
@@ -144,17 +158,29 @@ def build_router(srv: Any) -> APIRouter:
                     "fallback_steps": summary.fallback_steps,
                 },
                 source="mpc_backtest",
-                belief_forecast=("mpc_forecast", fc_vals) if fc_vals else None,
+                belief_entries=belief_entries,
                 shadow_records=shadow_rows,
             )
         except Exception as exc:
-            _log.warning("MPC 回测结果落库失败（不阻断主流程）: %s", exc)
+            persisted = False
+            persist_error = str(exc)[:200]
+            _log.warning("MPC 回测结果落库失败: %s", exc)
+            if (os.getenv("ENERGY_REQUIRE_PERSISTENCE") or "").strip().lower() in ("1", "true", "yes", "on"):
+                raise HTTPException(503, f"持久化失败且已开启 ENERGY_REQUIRE_PERSISTENCE：{persist_error}") from exc
         srv._audit_safe(
             actor, "mpc_backtest",
-            {"date": date, "steps": summary.steps, "net": summary.actual_net_yuan, "run_id": run_id},
+            {
+                "date": date,
+                "steps": summary.steps,
+                "net": summary.actual_net_yuan,
+                "run_id": run_id,
+                "persisted": persisted,
+            },
         )
         return {
             "ok": True,
+            "persisted": persisted,
+            "persist_error": persist_error,
             "run_id": run_id,
             "date": date,
             "days": len(selected_dates),

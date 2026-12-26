@@ -76,7 +76,8 @@ def _parse_yaml_subset(text: str) -> Dict[str, Any]:
     """极简安全 YAML 子集解析器（无 PyYAML 时的零依赖兜底）。"""
     root: Dict[str, Any] = {}
     stack: List[tuple[int, Any]] = [(-1, root)]
-    for raw_line in text.splitlines():
+    all_lines = text.splitlines()
+    for idx, raw_line in enumerate(all_lines):
         line = _strip_comment(raw_line).rstrip()
         if not line.strip():
             continue
@@ -96,22 +97,14 @@ def _parse_yaml_subset(text: str) -> Dict[str, Any]:
         key = key.strip()
         rest = rest.strip()
         if rest == "":
-            # 预判下一非空行是否为列表
             container: Any = {}
-            next_idx = None
-            all_lines = text.splitlines()
-            for j, cand in enumerate(all_lines):
-                if cand == raw_line:
-                    next_idx = j + 1
-                    break
-            if next_idx is not None:
-                for cand in all_lines[next_idx:]:
-                    cs = _strip_comment(cand).strip()
-                    if not cs:
-                        continue
-                    if cs.startswith("- "):
-                        container = []
-                    break
+            for cand in all_lines[idx + 1 :]:
+                cs = _strip_comment(cand).strip()
+                if not cs:
+                    continue
+                if cs.startswith("- "):
+                    container = []
+                break
             if isinstance(parent, dict):
                 parent[key] = container
             stack.append((indent, container))

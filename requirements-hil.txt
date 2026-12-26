@@ -1,0 +1,3 @@
+# Optional HIL / Edge runtime dependencies (kept separate from core requirements.lock)
+pymodbus>=3.7,<4.0
+psutil>=6.0,<8.0

@@ -1,0 +1,37 @@
+{
+  "id": 123,
+  "label": "Immediate Inverter Controls",
+  "source": "SunSpec Information Model 123 (16-bit integer + SF)",
+  "group": {
+    "name": "controls",
+    "type": "group",
+    "points": [
+      {"name": "ID", "type": "uint16", "value": 123},
+      {"name": "L", "type": "uint16", "value": 24},
+      {"name": "Conn_WinTms", "type": "uint16", "units": "Secs"},
+      {"name": "Conn_RvrtTms", "type": "uint16", "units": "Secs"},
+      {"name": "Conn", "type": "enum16"},
+      {"name": "WMaxLimPct", "type": "uint16", "sf": "WMaxLimPct_SF", "units": "% WMax"},
+      {"name": "WMaxLimPct_WinTms", "type": "uint16", "units": "Secs"},
+      {"name": "WMaxLimPct_RvrtTms", "type": "uint16", "units": "Secs"},
+      {"name": "WMaxLimPct_RmpTms", "type": "uint16", "units": "Secs"},
+      {"name": "WMaxLim_Ena", "type": "enum16"},
+      {"name": "OutPFSet", "type": "int16", "sf": "OutPFSet_SF", "units": "cos()"},
+      {"name": "OutPFSet_WinTms", "type": "uint16", "units": "Secs"},
+      {"name": "OutPFSet_RvrtTms", "type": "uint16", "units": "Secs"},
+      {"name": "OutPFSet_RmpTms", "type": "uint16", "units": "Secs"},
+      {"name": "OutPFSet_Ena", "type": "enum16"},
+      {"name": "VArWMaxPct", "type": "int16", "sf": "VArPct_SF", "units": "% WMax"},
+      {"name": "VArMaxPct", "type": "int16", "sf": "VArPct_SF", "units": "% VArMax"},
+      {"name": "VArAvalPct", "type": "int16", "sf": "VArPct_SF", "units": "% VArAval"},
+      {"name": "VArPct_WinTms", "type": "uint16", "units": "Secs"},
+      {"name": "VArPct_RvrtTms", "type": "uint16", "units": "Secs"},
+      {"name": "VArPct_RmpTms", "type": "uint16", "units": "Secs"},
+      {"name": "VArPct_Mod", "type": "enum16"},
+      {"name": "VArPct_Ena", "type": "enum16"},
+      {"name": "WMaxLimPct_SF", "type": "sunssf"},
+      {"name": "OutPFSet_SF", "type": "sunssf"},
+      {"name": "VArPct_SF", "type": "sunssf"}
+    ]
+  }
+}

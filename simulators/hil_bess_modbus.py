@@ -1,28 +1,57 @@
 # -*- coding: utf-8 -*-
-"""Docker / 本地单测通用的物理 HIL 储能仿真器（暴露标准 SunSpec Model 1/123/124）。
+"""Docker / 本地单测通用的物理 HIL 储能仿真器（独立读取 config/sunspec/*.json）。
 
-特性：
-- 零强依赖 pymodbus：直接提供兼容 pymodbus 的 read_holding_registers / write_register 接口，
-  便于在无网络 CI 与本地单测中零端口开销闭环验证；
-- 安装 pymodbus 后可通过 run_tcp_server() 暴露真实 Modbus TCP 端口（默认 5020）；
-- 1s 步长积分 SOC、电池温度、BMS 动态降额以及真实 InOutWRte_RvrtTms 倒计时归零逻辑；
+设计纪律：
+- 禁止导入 src.adapters.sunspec_modbus 的偏移定义，避免驱动与仿真器共用错表互相掩盖；
+- 提供自定义桥接 DataBlock，在 self._lock 下实时映射 getValues/setValues 到 sim 状态；
+- run_tcp_server() 兼容 pymodbus 3.10+/3.17 与旧 3.7-3.9，内置 1s 后台物理线程与
+  127.0.0.1 HTTP 故障注入端点（POST /fault）；
 - 内置 5 类故障注入：disconnect、silent_drop_write、bms_derate、estop、sensor_stuck。
 """
 from __future__ import annotations
 
+import json
 import threading
+import time
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple
 
-from src.adapters.sunspec_modbus import (
-    SUNS_END_MODEL_ID,
-    SUNS_MAGIC,
-    SUNSPEC_MODEL_123_DEF,
-    SUNSPEC_MODEL_124_DEF,
-    decode_point,
-    encode_int16_clamped,
-    encode_uint16_clamped,
-)
+_SUNS_MAGIC = (0x5375, 0x6E53)
+_SUNS_END_MODEL_ID = 0xFFFF
+_SUNSPEC_DIR = Path(__file__).resolve().parents[1] / "config" / "sunspec"
+
+
+def _load_model_layout(json_path: Path) -> Tuple[int, int, Dict[str, int]]:
+    """独立解析 SunSpec JSON 模型，返回 (model_id, length, {point_name: offset})。"""
+    raw = json.loads(json_path.read_text(encoding="utf-8"))
+    model_id = int(raw["id"])
+    pts = raw.get("group", {}).get("points", [])
+    offsets: Dict[str, int] = {}
+    off = 2
+    for pt in pts:
+        name = str(pt.get("name", ""))
+        if name in ("ID", "L"):
+            continue
+        offsets[name] = off
+        off += 1
+    return model_id, off - 2, offsets
+
+
+def _decode_int16(raw: int) -> int:
+    val = int(raw) & 0xFFFF
+    return val - 0x10000 if val >= 0x8000 else val
+
+
+def _encode_int16(value: float, sf: int) -> int:
+    scaled = int(round(float(value) * (10.0 ** (-int(sf)))))
+    return max(-32768, min(32767, scaled)) & 0xFFFF
+
+
+def _encode_uint16(value: float, sf: int = 0) -> int:
+    scaled = int(round(float(value) * (10.0 ** (-int(sf)))))
+    return max(0, min(65535, scaled))
 
 
 @dataclass
@@ -50,8 +79,13 @@ class HILBessModbusSimulator:
         ambient_temp_c: float = 26.0,
         charge_eff: float = 0.95,
         discharge_eff: float = 0.95,
+        model_123_path: Optional[Path] = None,
+        model_124_path: Optional[Path] = None,
     ) -> None:
         self._lock = threading.Lock()
+        _, self.m123_len, self.m123_offsets = _load_model_layout(model_123_path or (_SUNSPEC_DIR / "model_123.json"))
+        _, self.m124_len, self.m124_offsets = _load_model_layout(model_124_path or (_SUNSPEC_DIR / "model_124.json"))
+
         self.rated_power_kw = float(rated_power_kw)
         self.capacity_kwh = float(capacity_kwh)
         self.soc = float(initial_soc)
@@ -76,14 +110,14 @@ class HILBessModbusSimulator:
         self._regs: Dict[int, int] = {}
         self.m1_addr = self.BASE_ADDR + 2
         self.m123_addr = self.m1_addr + 2 + self.M1_LEN
-        self.m124_addr = self.m123_addr + 2 + SUNSPEC_MODEL_123_DEF.length
-        self.end_addr = self.m124_addr + 2 + SUNSPEC_MODEL_124_DEF.length
+        self.m124_addr = self.m123_addr + 2 + self.m123_len
+        self.end_addr = self.m124_addr + 2 + self.m124_len
         self._init_registers()
 
     def _init_registers(self) -> None:
         self._regs.clear()
-        self._regs[self.BASE_ADDR] = SUNS_MAGIC[0]
-        self._regs[self.BASE_ADDR + 1] = SUNS_MAGIC[1]
+        self._regs[self.BASE_ADDR] = _SUNS_MAGIC[0]
+        self._regs[self.BASE_ADDR + 1] = _SUNS_MAGIC[1]
 
         # Model 1: Common
         self._regs[self.m1_addr] = 1
@@ -91,34 +125,34 @@ class HILBessModbusSimulator:
         for i in range(self.M1_LEN):
             self._regs[self.m1_addr + 2 + i] = 0
 
-        # Model 123: Immediate Controls
+        # Model 123: Immediate Controls (length=24)
         self._regs[self.m123_addr] = 123
-        self._regs[self.m123_addr + 1] = SUNSPEC_MODEL_123_DEF.length
-        for pt in SUNSPEC_MODEL_123_DEF.points.values():
-            self._regs[self.m123_addr + pt.offset] = 0
-        self._regs[self.m123_addr + SUNSPEC_MODEL_123_DEF.points["WMaxLimPct_SF"].offset] = (-2) & 0xFFFF
-        self._regs[self.m123_addr + SUNSPEC_MODEL_123_DEF.points["OutPFSet_SF"].offset] = (-3) & 0xFFFF
-        self._regs[self.m123_addr + SUNSPEC_MODEL_123_DEF.points["VArPct_SF"].offset] = (-2) & 0xFFFF
+        self._regs[self.m123_addr + 1] = self.m123_len
+        for off in self.m123_offsets.values():
+            self._regs[self.m123_addr + off] = 0
+        self._regs[self.m123_addr + self.m123_offsets["WMaxLimPct_SF"]] = (-2) & 0xFFFF
+        self._regs[self.m123_addr + self.m123_offsets["OutPFSet_SF"]] = (-3) & 0xFFFF
+        self._regs[self.m123_addr + self.m123_offsets["VArPct_SF"]] = (-2) & 0xFFFF
 
-        # Model 124: Basic Storage
+        # Model 124: Basic Storage (length=24)
         self._regs[self.m124_addr] = 124
-        self._regs[self.m124_addr + 1] = SUNSPEC_MODEL_124_DEF.length
-        for pt in SUNSPEC_MODEL_124_DEF.points.values():
-            self._regs[self.m124_addr + pt.offset] = 0
+        self._regs[self.m124_addr + 1] = self.m124_len
+        for off in self.m124_offsets.values():
+            self._regs[self.m124_addr + off] = 0
         # WChaMax_SF = 2 -> 单位 100W，1000kW = 1,000,000W -> 10000
         self._set124("WChaMax_SF", 2 & 0xFFFF)
-        self._set124("WChaMax", encode_uint16_clamped(self.rated_power_kw * 1000.0, 2))
+        self._set124("WChaMax", _encode_uint16(self.rated_power_kw * 1000.0, 2))
         self._set124("ChaState_SF", (-2) & 0xFFFF)
-        self._set124("ChaState", encode_uint16_clamped(self.soc * 100.0, -2))
+        self._set124("ChaState", _encode_uint16(self.soc * 100.0, -2))
         self._set124("InOutWRte_SF", (-2) & 0xFFFF)
         self._set124("InOutWRte_RvrtTms", 60)
 
         # End Model
-        self._regs[self.end_addr] = SUNS_END_MODEL_ID
+        self._regs[self.end_addr] = _SUNS_END_MODEL_ID
         self._regs[self.end_addr + 1] = 0
 
     def _p124(self, name: str) -> int:
-        return self.m124_addr + SUNSPEC_MODEL_124_DEF.points[name].offset
+        return self.m124_addr + self.m124_offsets[name]
 
     def _set124(self, name: str, raw: int) -> None:
         self._regs[self._p124(name)] = int(raw) & 0xFFFF
@@ -163,41 +197,53 @@ class HILBessModbusSimulator:
             temp_ratio = max(0.0, (55.0 - self.temp_c) / 10.0)
         return self.rated_power_kw * min(self.bms_derate_ratio, temp_ratio)
 
-    def read_holding_registers(self, address: int, count: int = 1, slave: int = 1) -> _SimResp:
-        del slave
-        with self._lock:
-            if self.fault_disconnect:
-                raise TimeoutError("HIL 模拟通信断开/超时")
-            src = self._stuck_snapshot if (self.fault_sensor_stuck and self._stuck_snapshot is not None) else self._regs
-            regs = [src.get(int(address) + i, 0) for i in range(int(count))]
-            return _SimResp(registers=regs, _err=False)
+    def _read_raw_locked(self, address: int, count: int) -> List[int]:
+        if self.fault_disconnect:
+            raise TimeoutError("HIL 模拟通信断开/超时")
+        src = self._stuck_snapshot if (self.fault_sensor_stuck and self._stuck_snapshot is not None) else self._regs
+        return [src.get(int(address) + i, 0) for i in range(int(count))]
 
-    def write_register(self, address: int, value: int, slave: int = 1) -> _SimResp:
-        del slave
-        with self._lock:
-            if self.fault_disconnect:
-                raise TimeoutError("HIL 模拟通信断开/超时")
-            addr = int(address)
-            val = int(value) & 0xFFFF
-            self.write_log.append((addr, val))
-            # 模拟 pymodbus 静默丢写：返回成功但不更新内部寄存器
-            if self.fault_silent_drop_write:
-                return _SimResp(registers=[val], _err=False)
-            self._regs[addr] = val
-            if addr in (
-                self._p124("OutWRte"),
-                self._p124("InWRte"),
-                self._p124("StorCtl_Mod"),
-                self._p124("InOutWRte_RvrtTms"),
-            ):
-                rvrt = self._get124("InOutWRte_RvrtTms")
-                self.revert_countdown_s = float(rvrt) if rvrt > 0 else 0.0
-            return _SimResp(registers=[val], _err=False)
+    def _write_raw_locked(self, address: int, value: int) -> None:
+        if self.fault_disconnect:
+            raise TimeoutError("HIL 模拟通信断开/超时")
+        addr = int(address)
+        val = int(value) & 0xFFFF
+        self.write_log.append((addr, val))
+        if self.fault_silent_drop_write:
+            return
+        self._regs[addr] = val
+        if addr in (
+            self._p124("OutWRte"),
+            self._p124("InWRte"),
+            self._p124("StorCtl_Mod"),
+            self._p124("InOutWRte_RvrtTms"),
+        ):
+            rvrt = self._get124("InOutWRte_RvrtTms")
+            self.revert_countdown_s = float(rvrt) if rvrt > 0 else 0.0
 
-    def write_registers(self, address: int, values: Sequence[int], slave: int = 1) -> _SimResp:
-        for i, v in enumerate(values):
-            self.write_register(int(address) + i, int(v), slave=slave)
-        return _SimResp(registers=[int(v) & 0xFFFF for v in values], _err=False)
+    def read_holding_registers(
+        self, address: int, count: int = 1, slave: int = 1, device_id: Optional[int] = None
+    ) -> _SimResp:
+        del slave, device_id
+        with self._lock:
+            return _SimResp(registers=self._read_raw_locked(address, count), _err=False)
+
+    def write_register(
+        self, address: int, value: int, slave: int = 1, device_id: Optional[int] = None
+    ) -> _SimResp:
+        del slave, device_id
+        with self._lock:
+            self._write_raw_locked(address, value)
+            return _SimResp(registers=[int(value) & 0xFFFF], _err=False)
+
+    def write_registers(
+        self, address: int, values: Sequence[int], slave: int = 1, device_id: Optional[int] = None
+    ) -> _SimResp:
+        del slave, device_id
+        with self._lock:
+            for i, v in enumerate(values):
+                self._write_raw_locked(int(address) + i, int(v))
+            return _SimResp(registers=[int(v) & 0xFFFF for v in values], _err=False)
 
     def step(self, dt_s: float = 1.0) -> Dict[str, float]:
         """推进物理仿真 dt_s 秒：看门狗倒计时、SOC 演化、简化 RC 温升与 BMS 限流。"""
@@ -209,14 +255,13 @@ class HILBessModbusSimulator:
             if ctl_mod != 0 and rvrt_cfg > 0:
                 self.revert_countdown_s = max(0.0, self.revert_countdown_s - float(dt_s))
                 if self.revert_countdown_s <= 0.0:
-                    # 硬件看门狗到期：自动释放控制权并归零
                     ctl_mod = 0
                     self._set124("StorCtl_Mod", 0)
                     self._set124("OutWRte", 0)
                     self._set124("InWRte", 0)
 
-            out_pct = decode_point(self._get124("OutWRte"), "int16") * 0.01
-            in_pct = decode_point(self._get124("InWRte"), "int16") * 0.01
+            out_pct = _decode_int16(self._get124("OutWRte")) * 0.01
+            in_pct = _decode_int16(self._get124("InWRte")) * 0.01
             if self.fault_estop or ctl_mod == 0:
                 target_kw = 0.0
             elif ctl_mod & 2:
@@ -234,18 +279,16 @@ class HILBessModbusSimulator:
                 self.soc += (-p_kw) * dt_h * self.charge_eff / self.capacity_kwh
             self.soc = max(0.0, min(1.0, self.soc))
 
-            # 简化一阶热模型
             heat_c_per_s = 0.0005 * (abs(p_kw) / max(self.rated_power_kw, 1.0)) ** 2
             cool_c_per_s = 0.0002 * (self.temp_c - self.ambient_temp_c)
             self.temp_c += (heat_c_per_s - cool_c_per_s) * float(dt_s)
             self.actual_power_kw = p_kw
 
-            self._set124("ChaState", encode_uint16_clamped(self.soc * 100.0, -2))
-            self._set124("WChaMax", encode_uint16_clamped(self.rated_power_kw * 1000.0, 2))
-            # 维持 InOutWRte 编码一致
+            self._set124("ChaState", _encode_uint16(self.soc * 100.0, -2))
+            self._set124("WChaMax", _encode_uint16(self.rated_power_kw * 1000.0, 2))
             if ctl_mod == 0:
-                self._set124("OutWRte", encode_int16_clamped(0.0, -2))
-                self._set124("InWRte", encode_int16_clamped(0.0, -2))
+                self._set124("OutWRte", _encode_int16(0.0, -2))
+                self._set124("InWRte", _encode_int16(0.0, -2))
 
             return {
                 "soc": self.soc,
@@ -258,24 +301,139 @@ class HILBessModbusSimulator:
             }
 
 
-def run_tcp_server(host: str = "0.0.0.0", port: int = 5020) -> None:  # pragma: no cover
-    """可选：安装 pymodbus 后启动真实 Modbus TCP 服务端。"""
+class SimBridgeDataBlock:
+    """动态桥接 DataBlock（实时将读写转发至 HILBessModbusSimulator，不静态拷贝）。"""
+
+    def __init__(self, sim: HILBessModbusSimulator) -> None:
+        self.sim = sim
+        self.address = sim.BASE_ADDR
+        self.count = sim.end_addr - sim.BASE_ADDR + 4
+
+    def validate(self, address: int, count: int = 1) -> bool:
+        with self.sim._lock:
+            if self.sim.fault_disconnect:
+                return False
+            return address >= self.address and (address + count) <= (self.address + self.count)
+
+    def getValues(self, address: int, count: int = 1) -> List[int]:  # noqa: N802
+        with self.sim._lock:
+            return self.sim._read_raw_locked(address, count)
+
+    def setValues(self, address: int, values: Sequence[int]) -> None:  # noqa: N802
+        with self.sim._lock:
+            for i, v in enumerate(values):
+                self.sim._write_raw_locked(int(address) + i, int(v))
+
+    def reset(self) -> None:
+        with self.sim._lock:
+            self.sim._init_registers()
+
+
+def start_fault_http_server(
+    sim: HILBessModbusSimulator,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 0,
+) -> ThreadingHTTPServer:
+    """启动轻量故障注入 HTTP 服务（仅监听 127.0.0.1：POST /fault）。"""
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            if self.path != "/fault":
+                self.send_response(404)
+                self.end_headers()
+                return
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+            try:
+                sim.inject_fault(str(body["kind"]), body.get("value", True))
+                resp = json.dumps({"ok": True, "kind": body["kind"]}).encode("utf-8")
+                self.send_response(200)
+            except (KeyError, ValueError) as exc:
+                resp = json.dumps({"ok": False, "detail": str(exc)}).encode("utf-8")
+                self.send_response(400)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+
+        def log_message(self, format: str, *args) -> None:  # noqa: A002
+            del format, args
+
+    return ThreadingHTTPServer((host, int(port)), _Handler)
+
+
+def build_pymodbus_context(sim: HILBessModbusSimulator):
+    """兼容 pymodbus 3.10+/3.17 (ModbusDeviceContext/devices=) 与 3.7-3.9 (ModbusSlaveContext/slaves=)。"""
+    from pymodbus.datastore import ModbusSequentialDataBlock, ModbusServerContext  # type: ignore[import-not-found]
+
+    class _PyModbusBridge(ModbusSequentialDataBlock):  # type: ignore[misc]
+        def __init__(self, inner: SimBridgeDataBlock) -> None:
+            super().__init__(inner.address, [0] * inner.count)
+            self._inner = inner
+
+        def validate(self, address: int, count: int = 1) -> bool:
+            return self._inner.validate(address, count)
+
+        def getValues(self, address: int, count: int = 1) -> List[int]:  # noqa: N802
+            return self._inner.getValues(address, count)
+
+        def setValues(self, address: int, values: Sequence[int]) -> None:  # noqa: N802
+            self._inner.setValues(address, values)
+
+    block = _PyModbusBridge(SimBridgeDataBlock(sim))
     try:
-        from pymodbus.datastore import (  # type: ignore[import-not-found]
-            ModbusSequentialDataBlock,
-            ModbusServerContext,
-            ModbusSlaveContext,
-        )
+        from pymodbus.datastore import ModbusDeviceContext  # type: ignore[import-not-found]
+
+        dev = ModbusDeviceContext(hr=block)
+        return ModbusServerContext(devices=dev, single=True)
+    except (ImportError, TypeError):
+        from pymodbus.datastore import ModbusSlaveContext  # type: ignore[import-not-found]
+
+        slv = ModbusSlaveContext(hr=block)
+        return ModbusServerContext(slaves=slv, single=True)
+
+
+def run_tcp_server(
+    host: str = "127.0.0.1",
+    port: int = 5020,
+    *,
+    sim: Optional[HILBessModbusSimulator] = None,
+    step_interval_s: float = 1.0,
+    fault_http_port: Optional[int] = None,
+    stop_event: Optional[threading.Event] = None,
+) -> None:  # pragma: no cover
+    """安装 pymodbus 后启动动态桥接 Modbus TCP HIL 服务端与 1s 后台物理线程。"""
+    try:
         from pymodbus.server import StartTcpServer  # type: ignore[import-not-found]
     except ImportError as exc:
-        raise RuntimeError("启动 Modbus TCP HIL 服务需要安装可选依赖 edge：pip install -e '.[edge]'") from exc
+        raise RuntimeError("启动 Modbus TCP HIL 服务需要安装 requirements-hil.txt（pymodbus）") from exc
 
-    sim = HILBessModbusSimulator()
-    vals = [sim._regs.get(sim.BASE_ADDR + i, 0) for i in range(sim.end_addr - sim.BASE_ADDR + 4)]
-    store = ModbusSlaveContext(hr=ModbusSequentialDataBlock(sim.BASE_ADDR, vals))
-    context = ModbusServerContext(slaves=store, single=True)
-    StartTcpServer(context=context, address=(host, int(port)))
+    active_sim = sim or HILBessModbusSimulator()
+    stopper = stop_event or threading.Event()
+
+    def _phys_loop() -> None:
+        while not stopper.is_set():
+            t0 = time.monotonic()
+            active_sim.step(step_interval_s)
+            rem = max(0.0, float(step_interval_s) - (time.monotonic() - t0))
+            stopper.wait(rem)
+
+    threading.Thread(target=_phys_loop, daemon=True, name="hil-phys").start()
+    fault_srv = None
+    if fault_http_port is not None:
+        fault_srv = start_fault_http_server(active_sim, host="127.0.0.1", port=fault_http_port)
+        threading.Thread(target=fault_srv.serve_forever, daemon=True, name="hil-fault-http").start()
+
+    context = build_pymodbus_context(active_sim)
+    try:
+        StartTcpServer(context=context, address=(host, int(port)))
+    finally:
+        stopper.set()
+        if fault_srv is not None:
+            fault_srv.shutdown()
+            fault_srv.server_close()
 
 
 if __name__ == "__main__":  # pragma: no cover
-    run_tcp_server()
+    run_tcp_server(fault_http_port=9109)

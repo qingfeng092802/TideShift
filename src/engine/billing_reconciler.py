@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import io
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Dict, List, Optional
 
 import numpy as np
@@ -21,6 +21,7 @@ from src.agents.storage_optimization_agent import StorageOptimizationAgent
 from src.utils.config import CONFIG, SystemConfig
 from src.utils.demand_charge import basic_charge
 from src.utils.logger import get_logger
+from src.utils.market_rules import load_market_rule_pack
 
 _log = get_logger("billing_reconciler")
 
@@ -97,6 +98,9 @@ class MonthlyBillReport:
     project_economics: Optional[ProjectEconomicsReport] = None
     skipped_incomplete_days: List[str] = field(default_factory=list)
     incomplete_day_warnings: List[str] = field(default_factory=list)
+    no_storage_526_discount_applied: bool = False
+    with_storage_526_discount_applied: bool = False
+    market_rule_pack: str = ""
 
     def to_dict(self) -> Dict[str, object]:
         d = asdict(self)
@@ -128,6 +132,20 @@ def reconcile_month_bill(
 ) -> MonthlyBillReport:
     """并发求解某月全部日期并生成严格闭合的 Bid-to-Bill 月度对账单。"""
     c = cfg or CONFIG
+    rule_pack = load_market_rule_pack()
+    dem_cfg = replace(
+        c.demand,
+        min_contract_capacity_ratio=float(
+            rule_pack.region.get("demand_contract_min_ratio", c.demand.min_contract_capacity_ratio)
+        ),
+        over_contract_band=float(rule_pack.region.get("demand_over_penalty_threshold", c.demand.over_contract_band)),
+        high_load_factor_kwh_per_kva=float(
+            rule_pack.region.get("high_load_factor_kwh_per_kva", c.demand.high_load_factor_kwh_per_kva)
+        ),
+        high_load_factor_discount=float(
+            rule_pack.region.get("high_load_factor_discount", c.demand.high_load_factor_discount)
+        ),
+    )
     dt = float(c.battery.time_step_hours)
     n_steps = int(c.battery.num_steps)
     work = df_month.copy()
@@ -181,7 +199,9 @@ def reconcile_month_bill(
     period_kwh = {"尖": 0.0, "峰": 0.0, "平": 0.0, "谷": 0.0}
     period_cost = {"尖": 0.0, "峰": 0.0, "平": 0.0, "谷": 0.0}
     no_stor_energy = 0.0
+    no_stor_energy_kwh = 0.0
     with_stor_imp = 0.0
+    with_stor_energy_kwh = 0.0
     exp_rev = 0.0
     anc_auto = 0.0
     deg_total = 0.0
@@ -208,7 +228,9 @@ def reconcile_month_bill(
                 period_cost[tag] += float(np.sum(g_imp[mask] * prices[mask]) * dt)
 
         no_stor_energy += day_base
+        no_stor_energy_kwh += float(np.sum(loads) * dt)
         with_stor_imp += day_imp
+        with_stor_energy_kwh += float(np.sum(g_imp) * dt)
         exp_rev += day_exp
         deg_total += day_deg
         no_stor_peak = max(no_stor_peak, p_no)
@@ -225,8 +247,10 @@ def reconcile_month_bill(
             eq_cycles=round(float(res.equivalent_cycles), 4),
         ))
 
-    bc_no = basic_charge(no_stor_peak, cfg=c.demand).charge_yuan
-    bc_with = basic_charge(with_stor_peak, cfg=c.demand).charge_yuan
+    bc_no_obj = basic_charge(no_stor_peak, cfg=dem_cfg, monthly_energy_kwh=no_stor_energy_kwh)
+    bc_with_obj = basic_charge(with_stor_peak, cfg=dem_cfg, monthly_energy_kwh=with_stor_energy_kwh)
+    bc_no = bc_no_obj.charge_yuan
+    bc_with = bc_with_obj.charge_yuan
     dr_net = float(dr_subsidy_yuan) - float(dr_penalty_yuan)
     anc_net = float(ancillary_net_yuan) + anc_auto
     hvac_cost = float(hvac_cost_yuan)
@@ -299,6 +323,9 @@ def reconcile_month_bill(
         project_economics=project_economics,
         skipped_incomplete_days=skipped_incomplete_days,
         incomplete_day_warnings=incomplete_day_warnings,
+        no_storage_526_discount_applied=bool(bc_no_obj.discount_applied),
+        with_storage_526_discount_applied=bool(bc_with_obj.discount_applied),
+        market_rule_pack=rule_pack.pack_id,
     )
 
 
