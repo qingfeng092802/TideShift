@@ -71,6 +71,8 @@ const ICONS = {
   hexagon: '<path d="M12 3.2l7.6 4.4v8.8L12 20.8 4.4 16.4V7.6z"/>',
   sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41-1.41"/>',
   moon: '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>',
+  copy: '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>',
+  alertFilled: '<path fill="currentColor" stroke="none" d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0ZM12 9a1 1 0 0 1 1 1v3a1 1 0 1 1-2 0v-3a1 1 0 0 1 1-1Zm0 8a1.15 1.15 0 1 1 0-2.3 1.15 1.15 0 0 1 0 2.3Z"/>',
 };
 
 function ico(name, extraClass) {
@@ -292,6 +294,8 @@ const State = {
   subTabs: {},         // 页内 tab 状态
   thermalMode: "eng",  // 工程可行 / 纯经济
   thermalScope: [0, 24],
+  dashScenario: "milp",
+  zoomWindow: "all",
   mpEditId: null,
 };
 
@@ -312,11 +316,98 @@ function fmtMoney(v) {
 function tempBadgeInfo(tempC) {
   const t = Number(tempC || 0);
   if (t >= 45) return { pill: "danger", label: "超过 45℃ 降额线", sbLabel: "已降额", bar: "var(--thermal)", cls: "delta-neg" };
-  if (t > 43.5) return { pill: "warn", label: `距 45℃ 降额线 ${(45 - t).toFixed(1)}℃`, sbLabel: "近降额线", bar: "var(--discharge)", cls: "delta-warn" };
-  return { pill: "safe", label: "低于 45℃ 降额线", sbLabel: "热安全", bar: "var(--charge)", cls: "delta-pos" };
+  if (t > 43.5) return { pill: "warn", label: `距 45℃ 降额线 ${(45 - t).toFixed(1)}℃`, sbLabel: "近降额线", bar: "var(--ts-warning-bg)", cls: "delta-warn" };
+  return { pill: "safe", label: "低于 45℃ 降额线", sbLabel: "热安全", bar: "var(--discharge)", cls: "delta-pos" };
 }
 function fmtNum(v, d = 0) { return v.toLocaleString("zh-CN", { minimumFractionDigits: d, maximumFractionDigits: d }); }
 function fmtPct(v) { return `${v.toFixed(1)}%`; }
+
+/* 一键复制并给出内联绿勾回执（2 秒后自动复原） */
+async function copyTextWithFeedback(text, btn, idleLabel = "复制") {
+  let ok = false;
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(String(text));
+      ok = true;
+    }
+  } catch (e) { ok = false; }
+  if (!ok) {
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = String(text);
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      ok = document.execCommand("copy");
+      ta.remove();
+    } catch (e) { ok = false; }
+  }
+  if (btn && btn.isConnected) {
+    const prev = btn.innerHTML;
+    btn.innerHTML = ok ? `${ico("check")}<span>已复制</span>` : `${ico("warn")}<span>复制失败</span>`;
+    setTimeout(() => { if (btn.isConnected) btn.innerHTML = prev || idleLabel; }, 2000);
+  }
+  if (ok) toast("已复制到剪贴板", "ok");
+  return ok;
+}
+
+/* 高危操作长按确认（0.8s 填充反馈；reduced-motion 或键盘触发退化为确认弹窗） */
+function bindHoldToConfirm(btn, onConfirm, confirmMsg, holdMs = 800) {
+  if (!btn) return;
+  let timer = null;
+  let raf = null;
+  let startTs = 0;
+  let triggered = false;
+  const fill = btn.querySelector(".hold-fill");
+  const reset = () => {
+    clearTimeout(timer);
+    if (raf) cancelAnimationFrame(raf);
+    timer = null; raf = null;
+    if (fill) fill.style.width = "0%";
+  };
+  const fire = async () => {
+    reset();
+    triggered = true;
+    await onConfirm();
+    setTimeout(() => { triggered = false; }, 120);
+  };
+  btn.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    if (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    reset();
+    startTs = performance.now();
+    const tick = () => {
+      const pct = Math.min(100, ((performance.now() - startTs) / holdMs) * 100);
+      if (fill) fill.style.width = `${pct}%`;
+      if (pct < 100 && timer !== null) raf = requestAnimationFrame(tick);
+    };
+    timer = setTimeout(fire, holdMs);
+    raf = requestAnimationFrame(tick);
+  });
+  ["pointerup", "pointerleave", "pointercancel"].forEach((ev) => btn.addEventListener(ev, reset));
+  btn.addEventListener("click", async (e) => {
+    e.preventDefault();
+    if (triggered) return;
+    const ok = await uiConfirm(confirmMsg || "确认执行该高危操作？", "高危操作确认");
+    if (ok) await onConfirm();
+  });
+}
+
+/* 同步顶栏告警一键定位按钮（非零告警时亮起实心三角图标 + 数量） */
+function syncAlertJumpBtn(alerts) {
+  const btn = $("#btn-alert-jump");
+  const cnt = $("#alert-jump-count");
+  if (!btn || !cnt) return;
+  const list = Array.isArray(alerts) ? alerts.filter(Boolean) : [];
+  if (list.length > 0) {
+    cnt.textContent = String(list.length);
+    btn.style.display = "inline-flex";
+    btn.title = list[0];
+  } else {
+    btn.style.display = "none";
+  }
+}
 
 function toast(msg, type = "") {
   const el = document.createElement("div");

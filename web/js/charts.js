@@ -2,39 +2,45 @@
 function chartPalette() {
   const dark = State.theme === "dark";
   return dark ? {
-    charge: "#2dd4bf", chargeSoft: "rgba(45,212,191,0.14)", chargeLight: "#5eead4",
-    discharge: "#ff9f0a", dischargeSoft: "rgba(255,159,10,0.14)", dischargeLight: "#ffd60a",
-    accent: "#0a84ff", accentSoft: "rgba(10,132,255,0.22)",
-    price: "#ff9f0a", soc: "#0a84ff",
-    temp: "#ff453a", thermalSoft: "rgba(255,69,58,0.18)", thermalZero: "rgba(255,69,58,0.01)",
-    ambient: "#0a84ff", load: "#0a84ff", loadAct: "#a1a1a6",
-    text: "#a1a1a6", label3: "#98989f", title: "#f5f5f7",
-    grid: "rgba(255,255,255,0.075)", axis: "rgba(255,255,255,0.08)",
-    peakBand: "rgba(255,159,10,0.065)", valleyBand: "rgba(45,212,191,0.06)",
-    tooltipBg: "rgba(26,28,36,0.82)", tooltipBorder: "rgba(255,255,255,0.10)",
-    tooltipRim: "inset 0 1px 0 rgba(255,255,255,0.12)",
-    tooltipShadow: "0 20px 50px -12px rgba(0,0,0,0.72), 0 4px 12px rgba(0,0,0,0.38)",
-    cardSolid: "#181a20",
-    seq: ["#0a84ff", "#2dd4bf", "#ff9f0a", "#ff453a", "#ffd60a"],
+    charge: "#3b82f6", chargeSoft: "rgba(59,130,246,0.16)", chargeLight: "#60a5fa",
+    discharge: "#10b981", dischargeSoft: "rgba(16,185,129,0.16)", dischargeLight: "#34d399",
+    accent: "#60a5fa", accentSoft: "rgba(59,130,246,0.22)",
+    price: "#f59e0b", soc: "#94a3b8", warning: "#fbbf24",
+    temp: "#f43f5e", thermalSoft: "rgba(244,63,94,0.18)", thermalZero: "rgba(244,63,94,0.01)",
+    ambient: "#60a5fa", load: "#60a5fa", loadAct: "#cbd5e1",
+    text: "#94a3b8", label3: "#94a3b8", title: "#f1f5f9",
+    grid: "rgba(148,163,184,0.14)", axis: "rgba(148,163,184,0.24)",
+    peakBand: "rgba(245,158,11,0.08)", valleyBand: "rgba(59,130,246,0.07)",
+    valleyLabel: "#7dd3fc",
+    tooltipBg: "rgba(15,23,42,0.92)", tooltipBorder: "#334155",
+    tooltipRim: "inset 0 1px 0 rgba(255,255,255,0.08)",
+    tooltipShadow: "0 16px 36px -8px rgba(0,0,0,0.72)",
+    cardSolid: "#111827",
+    seq: ["#10b981", "#3b82f6", "#f59e0b", "#f43f5e", "#a78bfa"],
   } : {
-    charge: "#0d9488", chargeSoft: "rgba(13,148,136,0.12)", chargeLight: "#2dd4bf",
-    discharge: "#ea580c", dischargeSoft: "rgba(234,88,12,0.12)", dischargeLight: "#fb923c",
-    accent: "#007aff", accentSoft: "rgba(0,122,255,0.14)",
-    price: "#ea580c", soc: "#007aff",
-    temp: "#ff3b30", thermalSoft: "rgba(255,59,48,0.14)", thermalZero: "rgba(255,59,48,0.01)",
-    ambient: "#007aff", load: "#007aff", loadAct: "#636366",
-    text: "#636366", label3: "#5f5f66", title: "#1d1d1f",
-    grid: "rgba(15,23,42,0.065)", axis: "rgba(15,23,42,0.08)",
-    peakBand: "rgba(234,88,12,0.05)", valleyBand: "rgba(13,148,136,0.05)",
-    tooltipBg: "rgba(255,255,255,0.84)", tooltipBorder: "rgba(15,23,42,0.08)",
-    tooltipRim: "inset 0 1px 0 rgba(255,255,255,0.92)",
-    tooltipShadow: "0 20px 50px -12px rgba(15,23,42,0.18), 0 4px 12px rgba(15,23,42,0.06)",
+    charge: "#2563eb", chargeSoft: "rgba(37,99,235,0.12)", chargeLight: "#60a5fa",
+    discharge: "#10b981", dischargeSoft: "rgba(16,185,129,0.12)", dischargeLight: "#34d399",
+    accent: "#005ec4", accentSoft: "rgba(0,94,196,0.12)",
+    price: "#d97706", soc: "#475569", warning: "#b45309",
+    temp: "#e11d48", thermalSoft: "rgba(225,29,72,0.12)", thermalZero: "rgba(225,29,72,0.01)",
+    ambient: "#2563eb", load: "#0f172a", loadAct: "#64748b",
+    text: "#475569", label3: "#526074", title: "#0f172a",
+    grid: "rgba(148,163,184,0.24)", axis: "rgba(148,163,184,0.38)",
+    peakBand: "rgba(245,158,11,0.07)", valleyBand: "rgba(37,99,235,0.05)",
+    valleyLabel: "#1d4ed8",
+    tooltipBg: "rgba(255,255,255,0.95)", tooltipBorder: "#e2e8f0",
+    tooltipRim: "inset 0 1px 0 rgba(255,255,255,0.9)",
+    tooltipShadow: "0 14px 32px -10px rgba(15,23,42,0.18), 0 2px 6px rgba(15,23,42,0.06)",
     cardSolid: "#ffffff",
-    seq: ["#007aff", "#0d9488", "#ea580c", "#ff3b30", "#f59e0b"],
+    seq: ["#10b981", "#2563eb", "#d97706", "#e11d48", "#6366f1"],
   };
 }
 
-const AX_TEXT = () => ({ color: chartPalette().label3, fontSize: 11 });
+const AX_TEXT = () => ({
+  color: chartPalette().label3,
+  fontSize: 11,
+  fontFamily: "'IBM Plex Mono',ui-monospace,SFMono-Regular,Menlo,Consolas,monospace",
+});
 
 function glassTooltip(overrides = {}) {
   const p = chartPalette();
@@ -48,7 +54,7 @@ function glassTooltip(overrides = {}) {
     textStyle: {
       color: p.title,
       fontSize: 12,
-      fontFamily: "-apple-system,BlinkMacSystemFont,'SF Pro Text','PingFang SC','Microsoft YaHei',sans-serif",
+      fontFamily: "'IBM Plex Sans',-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',sans-serif",
     },
     extraCssText:
       `backdrop-filter:blur(24px) saturate(200%);-webkit-backdrop-filter:blur(24px) saturate(200%);` +
@@ -78,7 +84,7 @@ function chartOption() {
     animationEasing: "cubicOut",
     textStyle: {
       color: p.text,
-      fontFamily: "-apple-system,BlinkMacSystemFont,'SF Pro Text','PingFang SC','Segoe UI','Microsoft YaHei',sans-serif",
+      fontFamily: "'IBM Plex Sans',-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',sans-serif",
       fontSize: 11,
     },
     tooltip: glassTooltip(),
@@ -242,8 +248,8 @@ function tariffMarkAreas(prices, highlightRange) {
           xAxis: g.s,
           itemStyle: { color: isPeak ? p.peakBand : p.valleyBand },
           label: showLbl ? {
-            show: true, position: "top", distance: 6,
-            color: isPeak ? p.discharge : p.charge, fontSize: 10, fontWeight: 600,
+            show: true, position: "top", distance: 10,
+            color: isPeak ? p.warning : (p.valleyLabel || p.charge), fontSize: 10.5, fontWeight: 600,
             formatter: `${isPeak ? "峰段" : "谷段"} ¥${g.price.toFixed(2)}`,
           } : { show: false },
         },
@@ -268,8 +274,23 @@ function fmtPowerTick(v, yLim) {
   return `${v > 0 ? "+" : ""}${Math.round(v)} kW`;
 }
 
-/* ========== 图1：总览 24h Swift Charts 主调度图（圆角渐变柱 + 平滑 SOC 面积曲线） ========== */
-function chartSched24(el, d, highlightRange = null) {
+/* 快捷缩放窗口区间：[startHour, endHour] */
+function zoomWindowBounds(hoursRaw, zoomWindow) {
+  if (!Array.isArray(hoursRaw) || !hoursRaw.length) return [0, 100];
+  if (zoomWindow === "peak") {
+    const s = _nearestHourIdx(hoursRaw, 13);
+    const e = _nearestHourIdx(hoursRaw, 19);
+    if (e > s) return [s / Math.max(1, hoursRaw.length - 1) * 100, e / Math.max(1, hoursRaw.length - 1) * 100];
+  } else if (zoomWindow === "valley") {
+    const s = _nearestHourIdx(hoursRaw, 0);
+    const e = _nearestHourIdx(hoursRaw, 6);
+    if (e > s) return [s / Math.max(1, hoursRaw.length - 1) * 100, e / Math.max(1, hoursRaw.length - 1) * 100];
+  }
+  return [0, 100];
+}
+
+/* ========== 图1：总览 24h 主调度流图（功率柱 + 分时电价阶梯线 + SOC + 点击联动） ========== */
+function chartSched24(el, d, highlightRange = null, opts = {}) {
   const p = chartPalette();
   const s = d.series;
   const hoursRaw = s.hours || [];
@@ -277,20 +298,71 @@ function chartSched24(el, d, highlightRange = null) {
   const netPower = s.discharge_power.map((dis, i) => Number((dis - (s.charge_power[i] || 0)).toFixed(1)));
   const maxAbs = Math.max(500, ...netPower.map((v) => Math.abs(v)));
   const yLim = _niceSymLimit(maxAbs);
-  const interval = _hourTickInterval(hours.length);
-  const disGrad = new echarts.graphic.LinearGradient(0, 0, 0, 1, [
-    { offset: 0, color: p.discharge }, { offset: 1, color: p.dischargeSoft },
-  ]);
-  const chgGrad = new echarts.graphic.LinearGradient(0, 0, 0, 1, [
-    { offset: 0, color: p.chargeSoft }, { offset: 1, color: p.charge },
-  ]);
+  const interval = opts.zoomWindow && opts.zoomWindow !== "all" ? 3 : _hourTickInterval(hours.length);
+  const [zStart, zEnd] = zoomWindowBounds(hoursRaw, opts.zoomWindow || "all");
+  const showPrice = opts.showPrice !== false && Array.isArray(s.price) && s.price.length === hours.length;
+  const priceMax = showPrice ? Math.max(1.6, Math.ceil(Math.max(...s.price) * 10) / 10 + 0.2) : 1.6;
   const hasDrRev = Boolean(d.waterfall && d.waterfall.y && d.waterfall.y[1] > 0.01);
   const areas = tariffMarkAreas(s.price, highlightRange);
   if (d.dr_windows && d.dr_windows.length) areas.push(...drMarkAreas(d.dr_windows, hoursRaw, hasDrRev));
 
+  const series = [
+    {
+      name: "充放电功率",
+      type: "bar",
+      yAxisIndex: 0,
+      z: 2,
+      barMaxWidth: 16,
+      barWidth: hours.length > 36 ? "68%" : "54%",
+      cursor: opts.onSlotClick ? "pointer" : "default",
+      data: netPower.map((v) => ({
+        value: v,
+        itemStyle: v >= 0
+          ? { color: p.discharge, opacity: 0.88, borderRadius: [4, 4, 0, 0] }
+          : { color: p.charge, opacity: 0.84, borderRadius: [0, 0, 4, 4] },
+      })),
+      markLine: {
+        silent: true, symbol: "none",
+        lineStyle: { color: p.axis, width: 1, type: "solid" },
+        label: { show: false },
+        data: [{ yAxis: 0 }],
+      },
+      markArea: areas.length ? { silent: true, data: areas } : undefined,
+    },
+    {
+      name: "SOC",
+      type: "line",
+      yAxisIndex: 1,
+      z: 3,
+      data: s.soc,
+      smooth: 0.4,
+      symbol: "circle",
+      symbolSize: 5,
+      showSymbol: false,
+      lineStyle: { color: p.soc, width: 2, cap: "round" },
+      itemStyle: { color: p.soc, borderColor: p.cardSolid, borderWidth: 1.5 },
+    },
+  ];
+  if (showPrice) {
+    series.push({
+      name: "分时电价",
+      type: "line",
+      yAxisIndex: 2,
+      z: 4,
+      step: "end",
+      data: s.price,
+      symbol: "none",
+      lineStyle: { color: p.price, width: 1.8, type: [4, 3] },
+      itemStyle: { color: p.price },
+    });
+  }
+
   const opt = {
     ...chartOption(),
-    grid: { left: 12, right: 16, top: 30, bottom: 16, containLabel: true },
+    grid: { left: 10, right: 14, top: 42, bottom: 16, containLabel: true },
+    dataZoom: opts.zoomWindow && opts.zoomWindow !== "all"
+      ? [{ type: "inside", xAxisIndex: 0, start: zStart, end: zEnd }]
+      : undefined,
     xAxis: axis({
       type: "category",
       data: hours,
@@ -312,6 +384,13 @@ function chartSched24(el, d, highlightRange = null) {
         splitLine: { show: false },
         axisLabel: { ...AX_TEXT(), formatter: (v) => `${v}%` },
       }),
+      {
+        type: "value",
+        min: 0,
+        max: priceMax,
+        show: false,
+        splitLine: { show: false },
+      },
     ],
     tooltip: glassTooltip({
       formatter: (params) => {
@@ -320,60 +399,95 @@ function chartSched24(el, d, highlightRange = null) {
         const pVal = netPower[idx];
         const act = pVal > 0 ? `放电 ${Math.round(pVal)} kW` : (pVal < 0 ? `充电 ${Math.round(Math.abs(pVal))} kW` : "静置 0 kW");
         const actColor = pVal > 0 ? p.discharge : (pVal < 0 ? p.charge : p.text);
-        let html = ttHeader(hours[idx], s.price ? `¥${Number(s.price[idx]).toFixed(2)}/kWh` : "");
+        let html = ttHeader(hours[idx], s.price ? `¥${Number(s.price[idx]).toFixed(3)}/kWh` : "");
         html += ttRow("调度功率", act, actColor);
-        html += ttRow("电池 SOC", `${Number(s.soc[idx]).toFixed(1)}%`, p.accent);
+        html += ttRow("电池 SOC", `${Number(s.soc[idx]).toFixed(1)}%`, p.soc);
+        if (s.battery_temp && s.battery_temp[idx] !== undefined) {
+          html += ttRow("电芯温度", `${Number(s.battery_temp[idx]).toFixed(2)}°C`, s.battery_temp[idx] >= 45 ? p.temp : p.discharge);
+        }
         if (s.load_forecast && s.load_forecast[idx] !== undefined) {
           html += ttRow("预测负荷", `${Math.round(s.load_forecast[idx])} kW`, p.label3);
         }
         return html;
       },
     }),
-    series: [
-      {
-        name: "充放电功率",
-        type: "bar",
-        yAxisIndex: 0,
-        z: 2,
-        barMaxWidth: 16,
-        barWidth: hours.length > 36 ? "68%" : "54%",
-        data: netPower.map((v) => ({
-          value: v,
-          itemStyle: v >= 0
-            ? { color: disGrad, borderRadius: [4, 4, 0, 0] }
-            : { color: chgGrad, borderRadius: [0, 0, 4, 4] },
-        })),
-        markLine: {
-          silent: true, symbol: "none",
-          lineStyle: { color: p.axis, width: 1, type: "solid" },
-          label: { show: false },
-          data: [{ yAxis: 0 }],
-        },
-        markArea: areas.length ? { silent: true, data: areas } : undefined,
-      },
-      {
-        name: "SOC",
-        type: "line",
-        yAxisIndex: 1,
-        z: 4,
-        data: s.soc,
-        smooth: 0.48,
-        symbol: "circle",
-        symbolSize: 6,
-        showSymbol: false,
-        lineStyle: { color: p.accent, width: 2.5, cap: "round" },
-        itemStyle: { color: p.accent, borderColor: p.cardSolid, borderWidth: 2 },
-        areaStyle: {
-          origin: "start",
-          color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
-            { offset: 0, color: State.theme === "dark" ? "rgba(10,132,255,0.28)" : "rgba(0,122,255,0.20)" },
-            { offset: 1, color: "rgba(0,122,255,0.01)" },
-          ]),
-        },
-      },
-    ],
+    series,
   };
-  return mountChart(el, opt);
+  const inst = mountChart(el, opt);
+  if (typeof opts.onSlotClick === "function") {
+    inst.on("click", (params) => {
+      if (params && Number.isInteger(params.dataIndex)) opts.onSlotClick(params.dataIndex);
+    });
+  }
+  return inst;
+}
+
+/* ========== 图2B：总览 温升安全对比（MILP vs 无热约束 + 45℃/55℃ 双红线） ========== */
+function chartTempCompare(el, milpSeries, econSeries) {
+  const p = chartPalette();
+  const s = milpSeries || {};
+  const fHours = fmtHours(s.hours || []);
+  const interval = _hourTickInterval(fHours.length);
+  const milpT = s.battery_temp || [];
+  const econT = econSeries && Array.isArray(econSeries.battery_temp) ? econSeries.battery_temp : null;
+  const maxT = Math.max(58, ...milpT, ...(econT || []));
+  const series = [
+    {
+      name: "MILP 热约束电芯温度",
+      type: "line",
+      data: milpT,
+      smooth: 0.35,
+      symbol: "none",
+      lineStyle: { color: p.discharge, width: 2.3 },
+      itemStyle: { color: p.discharge },
+      markLine: {
+        silent: true, symbol: "none",
+        data: [
+          {
+            yAxis: 45,
+            lineStyle: { color: p.price, type: [5, 4], width: 1.4 },
+            label: { position: "insideEndTop", color: p.warning, fontSize: 10.5, fontWeight: 600, formatter: "45℃ 降额硬约束" },
+          },
+          {
+            yAxis: 55,
+            lineStyle: { color: p.temp, type: "solid", width: 1.5 },
+            label: { position: "insideEndTop", color: p.temp, fontSize: 10.5, fontWeight: 600, formatter: "55℃ BMS 停机红线" },
+          },
+        ],
+      },
+    },
+  ];
+  if (econT) {
+    series.push({
+      name: "无热约束对照温度",
+      type: "line",
+      data: econT,
+      smooth: 0.35,
+      symbol: "none",
+      lineStyle: { color: p.temp, width: 2, type: [5, 4] },
+      itemStyle: { color: p.temp },
+    });
+  }
+  return mountChart(el, {
+    ...chartOption(),
+    grid: { left: 12, right: 16, top: 32, bottom: 16, containLabel: true },
+    legend: { top: 0, textStyle: { color: p.text, fontSize: 11 } },
+    xAxis: axis({ type: "category", data: fHours, axisLabel: { ...AX_TEXT(), interval } }),
+    yAxis: axis({ type: "value", min: 22, max: Math.ceil(maxT / 5) * 5, axisLabel: { ...AX_TEXT(), formatter: (v) => `${v}℃` } }),
+    tooltip: glassTooltip({
+      formatter: (params) => {
+        if (!params || !params.length) return "";
+        const idx = params[0].dataIndex;
+        let html = ttHeader(fHours[idx], "电芯温升对比");
+        html += ttRow("MILP 热约束", `${Number(milpT[idx]).toFixed(2)}℃`, p.discharge);
+        if (econT && econT[idx] !== undefined) {
+          html += ttRow("无热约束对照", `${Number(econT[idx]).toFixed(2)}℃`, p.temp);
+        }
+        return html;
+      },
+    }),
+    series,
+  });
 }
 
 /* ========== 图2：收益瀑布图（圆角微柱） ========== */
@@ -539,7 +653,7 @@ function chartTemp(el, d, scope) {
   const cell = pick(d.eng.series.battery_temp);
   const ambRaw = pick(d.eng.series.ambient_temp);
   const ambDraw = _movingSmooth(ambRaw);
-  const yMax = Math.max(49, Math.ceil((Math.max(...cell, 45) + 4) / 5) * 5);
+  const yMax = Math.max(58, Math.ceil((Math.max(...cell, 55) + 3) / 5) * 5);
   const yMin = Math.min(20, Math.floor((Math.min(...ambRaw, 22) - 2) / 5) * 5);
   const interval = _hourTickInterval(fHours.length);
 
@@ -625,21 +739,31 @@ function chartTemp(el, d, scope) {
         itemStyle: { color: p.temp, borderColor: p.cardSolid, borderWidth: 2 },
         markLine: {
           silent: true, symbol: "none",
-          lineStyle: { color: p.temp, type: [4, 4], width: 1.2, opacity: 0.78 },
-          label: { position: "insideEndTop", color: p.temp, fontSize: 11, fontWeight: 600, formatter: "45°C 安全红线" },
-          data: [{ yAxis: 45 }],
+          data: [
+            {
+              yAxis: 45,
+              lineStyle: { color: p.price, type: [4, 4], width: 1.3 },
+              label: { position: "insideEndTop", color: p.warning, fontSize: 10.5, fontWeight: 600, formatter: "45°C MILP 降额硬约束" },
+            },
+            {
+              yAxis: 55,
+              lineStyle: { color: p.temp, type: "solid", width: 1.5 },
+              label: { position: "insideEndTop", color: p.temp, fontSize: 10.5, fontWeight: 600, formatter: "55°C BMS 过温停机红线" },
+            },
+          ],
         },
       },
     ],
   });
 }
 
-/* ========== 图6：负荷预测 vs 实际 ========== */
-function chartLoad(el, d, withPhysZone = false, seriesKey = "eng") {
+/* ========== 图6：负荷预测 vs 实际（支持快捷缩放窗口） ========== */
+function chartLoad(el, d, withPhysZone = false, seriesKey = "eng", zoomWindow = "all") {
   const p = chartPalette();
   const s = d[seriesKey] ? d[seriesKey].series : d.series;
   const fHours = fmtHours(s.hours);
-  const interval = _hourTickInterval(fHours.length);
+  const interval = zoomWindow && zoomWindow !== "all" ? 3 : _hourTickInterval(fHours.length);
+  const [zStart, zEnd] = zoomWindowBounds(s.hours || [], zoomWindow || "all");
   const series = [
     {
       name: "预测负荷", type: "line", data: s.load_forecast, smooth: 0.38, symbol: "none",
@@ -667,6 +791,9 @@ function chartLoad(el, d, withPhysZone = false, seriesKey = "eng") {
   return mountChart(el, {
     ...chartOption(),
     grid: { left: 12, right: 14, top: 32, bottom: 12, containLabel: true },
+    dataZoom: zoomWindow && zoomWindow !== "all"
+      ? [{ type: "inside", xAxisIndex: 0, start: zStart, end: zEnd }]
+      : undefined,
     legend: { top: 0, textStyle: { color: p.text, fontSize: 11 } },
     xAxis: axis({ type: "category", data: fHours, axisLabel: { ...AX_TEXT(), interval } }),
     yAxis: axis({ type: "value", name: "kW", nameTextStyle: { color: p.label3, fontSize: 10.5 } }),

@@ -84,9 +84,10 @@ const App = {
         if (e.matches) $("#sidebar").classList.add("collapsed");
       });
     }
-    // 外观偏好：侧边栏默认收起（桌面端也生效）
+    // 外观偏好：侧边栏默认收起（桌面端收起至 72px 图标轨，窄屏完全隐藏）
     if (localStorage.getItem("sb_default") === "1") {
-      $("#sidebar").classList.add("collapsed");
+      if (narrowMQ.matches) $("#sidebar").classList.add("collapsed");
+      else $("#sidebar").classList.add("icon-rail");
     }
     // 窄屏下点击遮罩区域（侧栏与收起按钮之外）即收起侧栏
     document.addEventListener("click", (e) => {
@@ -231,6 +232,12 @@ const App = {
       $("#upload-dlg").showModal();
     });
     document.addEventListener("keydown", (e) => {
+      // 全局命令面板 Ctrl+K / Cmd+K
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        if (this.toggleCmdPalette) this.toggleCmdPalette();
+        return;
+      }
       if (e.key === "Escape") {
         if (document.querySelector("dialog[open]")) return;
         const wel = $("#welcome");
@@ -249,10 +256,14 @@ const App = {
       }
       const tag = (e.target && e.target.tagName || "").toLowerCase();
       if (tag === "input" || tag === "textarea" || tag === "select" || (e.target && e.target.isContentEditable)) return;
+      if (document.querySelector("dialog[open]")) return;
       if (e.key === "[") {
-        $("#sidebar").classList.toggle("collapsed");
+        this.toggleSidebar();
       } else if (e.key === "]") {
         this.setChatOpen(!document.body.classList.contains("chat-open"));
+      } else if (!e.ctrlKey && !e.metaKey && !e.altKey && /^[1-8]$/.test(e.key)) {
+        const idx = Number(e.key) - 1;
+        if (NAV[idx]) this.showPage(NAV[idx].id);
       }
     });
     const dUp = $("#demo-upload");
@@ -292,13 +303,38 @@ const App = {
     setTimeout(reflowCharts, 250);
   },
 
+  toggleSidebar() {
+    const sb = $("#sidebar");
+    if (!sb) return;
+    if (window.matchMedia("(max-width: 900px)").matches) {
+      sb.classList.remove("icon-rail");
+      sb.classList.toggle("collapsed");
+    } else {
+      sb.classList.remove("collapsed");
+      sb.classList.toggle("icon-rail");
+    }
+    if (!hasChartObserver()) setTimeout(reflowCharts, 300);
+    else setTimeout(reflowCharts, 200);
+  },
+
   bindGlobal() {
-    // 侧栏折叠会改变主区宽度；无 ResizeObserver 的老浏览器退回定时 reflowCharts。
-    const afterSidebarLayout = () => { if (!hasChartObserver()) setTimeout(reflowCharts, 300); };
-    $("#btn-sidebar").addEventListener("click", () => {
-      $("#sidebar").classList.toggle("collapsed");
-      afterSidebarLayout();
+    $("#btn-sidebar").addEventListener("click", () => this.toggleSidebar());
+    const cmdBtn = $("#btn-cmdk");
+    if (cmdBtn) cmdBtn.addEventListener("click", () => this.openCmdPalette());
+    const alertJump = $("#btn-alert-jump");
+    if (alertJump) alertJump.addEventListener("click", () => {
+      const box = $("#dash-alerts");
+      if (box && State.page === "dashboard") {
+        box.scrollIntoView({ behavior: "smooth", block: "center" });
+        box.classList.add("shake");
+        setTimeout(() => box.classList.remove("shake"), 260);
+      } else {
+        this.showPage("thermal");
+      }
     });
+    const traceLink = $("#ss-view-trace");
+    if (traceLink) traceLink.addEventListener("click", () => this.showPage("traces"));
+    this.bindCmdPalette();
     const stage = $("#stage");
     if (stage) {
       stage.addEventListener("scroll", () => {
@@ -396,45 +432,60 @@ const App = {
       if (e.key === "Enter" || e.key === " ") { e.preventDefault(); $("#file-input").click(); }
     });
     $("#file-input").addEventListener("change", async (e) => {
-      if (e.target.files[0]) await this.doUpload(e.target.files[0]);
+      const f = e.target.files[0];
+      if (!f) return;
+      const warn = await this.inspectCsvClientSide(f);
+      if (warn) {
+        const resBox = $("#upload-result");
+        if (resBox) { resBox.className = "upload-msg warn"; resBox.textContent = warn; }
+      }
+      await this.doUpload(f);
     });
     const dz = $("#dropzone");
     dz.addEventListener("dragover", (e) => { e.preventDefault(); dz.classList.add("drag"); });
     dz.addEventListener("dragleave", () => dz.classList.remove("drag"));
     dz.addEventListener("drop", async (e) => {
       e.preventDefault(); dz.classList.remove("drag");
-      if (e.dataTransfer.files[0]) await this.doUpload(e.dataTransfer.files[0]);
+      const f = e.dataTransfer.files[0];
+      if (!f) return;
+      await this.inspectCsvClientSide(f);
+      await this.doUpload(f);
     });
-    $("#btn-upload-clear").addEventListener("click", async () => {
-      // 改走统一 API 层（API.delete → _handleResp）——401 时自动弹统一登录层，
-      // 其余错误给明确 toast；此前裸 fetch 绕过统一错误处理，体验与安全策略不一致。
-      try {
-        await API.delete("/api/upload");
-        toast("已清除上传数据，恢复内置演示数据", "ok");
-        State.boot = await API.get("/api/bootstrap");
-        State.pages = {};
-        this.renderDataCaption();
-        this.syncDemoBanner();
-        dlg.close();
-        this.runSolve();
-      } catch (e) {
-        if (e.status !== 401) toast("清除上传数据失败：" + e.message, "err");
-      }
-    });
+    bindHoldToConfirm(
+      $("#btn-upload-clear"),
+      async () => {
+        try {
+          await API.delete("/api/upload");
+          toast("已清除上传数据，恢复内置演示数据", "ok");
+          State.boot = await API.get("/api/bootstrap");
+          State.pages = {};
+          this.renderDataCaption();
+          this.syncDemoBanner();
+          dlg.close();
+          this.runSolve();
+        } catch (e) {
+          if (e.status !== 401) toast("清除上传数据失败：" + e.message, "err");
+        }
+      },
+      "确认清除当前上传的负荷 CSV 数据并恢复内置演示数据集？",
+      800
+    );
     // 键盘可达性：对话面板
     $("#btn-chat").addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); $("#btn-chat").click(); } });
   },
 
-  /* ---------- 导航（macOS Source List 分组） ---------- */
+  /* ---------- 导航（macOS Source List 分组 + 72px 图标轨兼容） ---------- */
   renderNav() {
     const byId = Object.fromEntries(NAV.map((n) => [n.id, n]));
+    const idxById = Object.fromEntries(NAV.map((n, i) => [n.id, i + 1]));
     $("#nav").innerHTML = NAV_GROUPS.map((g) => `
       <div class="nav-group">
         <div class="nav-group-label">${g.label}</div>
         ${g.ids.filter((id) => byId[id]).map((id) => {
           const n = byId[id];
-          return `<button class="nav-item ${State.page === n.id ? "active" : ""}" data-page="${n.id}" type="button">
-            ${ico(n.icon)}<span>${n.label}</span>
+          const k = idxById[id];
+          return `<button class="nav-item ${State.page === n.id ? "active" : ""}" data-page="${n.id}" type="button" title="${n.label} (快捷键 ${k})">
+            ${ico(n.icon)}<span class="sidebar-text">${n.label}</span>
           </button>`;
         }).join("")}
       </div>`).join("");
@@ -607,10 +658,11 @@ const App = {
       const hasCtx = Boolean(State.pages && State.pages[State.page]);
       const bar = $("#solve-bar");
       if (hasCtx && bar) {
-        // 已有上下文时绝不全屏阻塞：仅驱动顶栏下方 2.5px 渐变进度条
+        // 已有上下文时绝不全屏阻塞：驱动顶栏进度条与右下角非阻塞时间线 Toast
         $("#solve-veil").style.display = "none";
         $("#pages-root").style.display = "block";
         bar.style.width = Math.max(12, Math.min(96, pr.percent || 12)) + "%";
+        this.updateSolveStepper(pr);
       } else {
         this.showVeil(true);
       }
@@ -649,6 +701,7 @@ const App = {
       $("#solve-fill").style.width = "100%";
       setTimeout(async () => {
         this.hideVeil();
+        this.hideSolveStepper();
         if (bar) setTimeout(() => { bar.style.width = "0%"; }, 240);
         if (pr.error) { toast("求解失败：" + pr.error, "err"); return; }
         if (pr.warning) toast(pr.warning);
@@ -1120,6 +1173,165 @@ Object.assign(App, {
     $("#btn-theme").innerHTML = State.theme === "light"
       ? ico("sun")
       : ico("moon");
+  },
+
+  /* ---------- 全局命令面板（Ctrl/Cmd+K） ---------- */
+  _cmdItems() {
+    return [
+      ...NAV.map((n, i) => ({
+        group: "页面跳转", label: `${i + 1}. ${n.label}`, icon: n.icon,
+        run: () => this.showPage(n.id),
+      })),
+      { group: "高频操作", label: "重新运行 24h MILP 调度", icon: "play", run: () => this.runSolve({ force: true }) },
+      { group: "高频操作", label: "切换至无热约束对照", icon: "thermometer", run: async () => { State.dashScenario = "unconstrained"; await this.showPage("dashboard"); } },
+      { group: "高频操作", label: "打开 CSV 上传 / 管理", icon: "folderPlus", run: () => { this.refreshUploadDlg(); $("#upload-dlg").showModal(); } },
+      { group: "高频操作", label: "切换浅色 / 深色主题", icon: State.theme === "dark" ? "sun" : "moon", run: () => this.setTheme(State.theme === "dark" ? "light" : "dark") },
+      { group: "高频操作", label: "前往运维排班 / 检修覆盖", icon: "clock", run: () => this.showPage("traces", { query: { tab: "ops" } }) },
+      { group: "AI 助手", label: "询问 AI：为什么尖峰时段没有满功率放电？", icon: "bot", run: () => this.askAiWithContext("为什么尖峰时段没有满功率放电？") },
+      { group: "AI 助手", label: "询问 AI：关闭热安全约束会多赚多少？", icon: "bot", run: () => this.askAiWithContext("关闭热安全约束会多赚多少？") },
+      { group: "AI 助手", label: "打开系统概览弹窗", icon: "info", run: () => this.showWelcome($("#btn-cmdk")) },
+    ];
+  },
+  bindCmdPalette() {
+    const dlg = $("#cmd-palette");
+    if (!dlg) return;
+    const inp = $("#cmdk-input");
+    const close = () => this.closeCmdPalette();
+    const closeBtn = $("#cmdk-close");
+    if (closeBtn) closeBtn.addEventListener("click", close);
+    dlg.addEventListener("click", (e) => { if (e.target === dlg) close(); });
+    if (inp) {
+      inp.addEventListener("input", () => { this._cmdIdx = 0; this.renderCmdList(inp.value); });
+      inp.addEventListener("keydown", (e) => {
+        const list = $$("#cmdk-list .cmdk-item");
+        if (!list.length) return;
+        if (e.key === "ArrowDown") {
+          e.preventDefault();
+          this._cmdIdx = ((this._cmdIdx || 0) + 1) % list.length;
+          list.forEach((b, i) => b.classList.toggle("active", i === this._cmdIdx));
+        } else if (e.key === "ArrowUp") {
+          e.preventDefault();
+          this._cmdIdx = ((this._cmdIdx || 0) - 1 + list.length) % list.length;
+          list.forEach((b, i) => b.classList.toggle("active", i === this._cmdIdx));
+        } else if (e.key === "Enter") {
+          e.preventDefault();
+          const cur = list[this._cmdIdx || 0];
+          if (cur) cur.click();
+        }
+      });
+    }
+  },
+  toggleCmdPalette() {
+    const dlg = $("#cmd-palette");
+    if (!dlg) return;
+    if (dlg.open) this.closeCmdPalette();
+    else this.openCmdPalette();
+  },
+  openCmdPalette() {
+    const dlg = $("#cmd-palette");
+    if (!dlg) return;
+    this._cmdTrigger = document.activeElement;
+    this._cmdIdx = 0;
+    const inp = $("#cmdk-input");
+    if (inp) inp.value = "";
+    this.renderCmdList("");
+    if (typeof dlg.showModal === "function" && !dlg.open) dlg.showModal();
+    if (inp) setTimeout(() => inp.focus(), 20);
+  },
+  closeCmdPalette() {
+    const dlg = $("#cmd-palette");
+    if (!dlg || !dlg.open) return;
+    dlg.close();
+    if (this._cmdTrigger && this._cmdTrigger.isConnected && typeof this._cmdTrigger.focus === "function") {
+      this._cmdTrigger.focus();
+    }
+  },
+  renderCmdList(query) {
+    const box = $("#cmdk-list");
+    if (!box) return;
+    const q = String(query || "").trim().toLowerCase();
+    const items = this._cmdItems().filter((it) => !q || it.label.toLowerCase().includes(q) || it.group.toLowerCase().includes(q));
+    if (!items.length) {
+      box.innerHTML = `<div class="cmdk-empty">未找到匹配命令</div>`;
+      return;
+    }
+    box.innerHTML = items.map((it, i) => `
+      <button type="button" class="cmdk-item${i === (this._cmdIdx || 0) ? " active" : ""}" data-cmd-i="${i}" role="option">
+        <span class="cmdk-item-left">${ico(it.icon)}<span>${esc(it.label)}</span></span>
+        <span class="cmdk-item-group">${esc(it.group)}</span>
+      </button>`).join("");
+    $$("[data-cmd-i]", box).forEach((btn) => btn.addEventListener("click", () => {
+      const it = items[Number(btn.dataset.cmdI)];
+      this.closeCmdPalette();
+      if (it && it.run) it.run();
+    }));
+  },
+
+  /* ---------- 一键带上下文追问 AI ---------- */
+  askAiWithContext(question) {
+    if (!question) return;
+    this.setChatOpen(true, { focus: true });
+    const ciEl = $("#chat-input");
+    if (!ciEl) return;
+    ciEl.value = question;
+    this.sendChat();
+  },
+
+  /* ---------- 非阻塞求解时间线 Toast ---------- */
+  updateSolveStepper(pr) {
+    const box = $("#solve-stepper");
+    if (!box) return;
+    box.style.display = "block";
+    const pct = Math.max(0, Math.min(100, Number(pr.percent || 0)));
+    const pctEl = $("#ss-pct");
+    if (pctEl) pctEl.textContent = `${Math.round(pct)}%`;
+    const titleEl = $("#ss-title");
+    if (titleEl) titleEl.textContent = pr.label || "后台求解中…";
+    const stepsEl = $("#ss-steps");
+    if (stepsEl) {
+      const stages = this.solveStages();
+      if (!stages.length) {
+        stepsEl.innerHTML = `<div class="ss-step cur">${ico("play")}<span>${esc(pr.label || "正在计算…")}</span></div>`;
+      } else {
+        const picked = stages.slice(0, 4);
+        let cur = picked.findIndex((s) => pct < s.percent);
+        if (cur === -1) cur = picked.length - 1;
+        stepsEl.innerHTML = picked.map((s, i) => {
+          const st = pct >= s.percent ? "done" : i === cur ? "cur" : "";
+          const mark = st === "done" ? ico("check") : st === "cur" ? ico("play") : ico("circle");
+          return `<div class="ss-step ${st}">${mark}<span>${esc(s.label)}</span></div>`;
+        }).join("");
+      }
+    }
+  },
+  hideSolveStepper() {
+    const box = $("#solve-stepper");
+    if (box) box.style.display = "none";
+  },
+
+  /* ---------- CSV 前端预检（不替代后端校验，仅提前高亮提示） ---------- */
+  async inspectCsvClientSide(file) {
+    try {
+      if (!file || !file.name.toLowerCase().endsWith(".csv")) return "请上传 .csv 格式文件";
+      if (file.size > 50 * 1024 * 1024) return "文件超过 50 MB 限制，请裁剪后再试";
+      const sample = await file.slice(0, 65536).text();
+      const lines = sample.split(/\r?\n/).filter((l) => l.trim().length > 0);
+      const header = (lines[0] || "").toLowerCase();
+      let fmt = "未知格式";
+      if (header.includes("timestamp") && header.includes("load_kw")) fmt = "标准格式";
+      else if (header.includes("timestamp") && header.includes("consumption")) fmt = "中国工业负荷";
+      else if (header.includes("in.comstock") || header.includes("electricity")) fmt = "NREL ComStock";
+      const approxRows = file.size <= 65536 ? Math.max(0, lines.length - 1) : 100;
+      if (approxRows < 96) {
+        return `识别为「${fmt}」，当前仅约 ${approxRows} 行（少于 96 条），请补全完整 1 天以上 15min 序列`;
+      }
+      if (approxRows < 96 * 11 && file.size <= 65536) {
+        return `识别为「${fmt}」（约 ${approxRows} 行，不足 11 天，XGBoost 将自动降级至稳健基线）`;
+      }
+      return `已识别格式：${fmt}`;
+    } catch (e) {
+      return "";
+    }
   },
 });
 

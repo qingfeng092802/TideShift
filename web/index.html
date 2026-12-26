@@ -21,7 +21,7 @@
           <path d="M13 2 4 14h7l-1 8 10-12h-7l0-8Z"/>
         </svg>
       </div>
-      <div>
+      <div class="sidebar-text">
         <div class="brand-name">汐储 TideShift</div>
         <div class="brand-sub num" id="brand-sub">v4.3.2</div>
       </div>
@@ -68,8 +68,18 @@
       </div>
 
       <div class="toolbar-right">
+        <button class="alert-jump-btn" id="btn-alert-jump" type="button" style="display:none;" aria-label="跳转到当前告警">
+          <i class="ico-slot" aria-hidden="true" data-icon="alertFilled"></i>
+          <span id="alert-jump-count">0</span>
+          <span>项告警</span>
+        </button>
+        <button class="cmdk-trigger" id="btn-cmdk" type="button" title="打开命令面板 (Ctrl+K / Cmd+K)" aria-label="打开命令面板">
+          <i class="ico-slot" aria-hidden="true" data-icon="search"></i>
+          <span>快捷命令</span>
+          <kbd class="kbd-chip">Ctrl K</kbd>
+        </button>
         <button class="icon-btn" id="btn-theme" title="切换浅色/深色模式" aria-label="切换浅色与深色模式"></button>
-        <button class="pill-btn subtle" id="btn-chat" type="button" title="打开 AI 决策助手" aria-label="打开 AI 决策助手" aria-expanded="false" aria-controls="chatpanel">
+        <button class="pill-btn hero-btn" id="btn-chat" type="button" title="打开 AI 决策助手" aria-label="打开 AI 决策助手" aria-expanded="false" aria-controls="chatpanel">
           <i class="ico-slot" aria-hidden="true" data-icon="bot"></i>
           <span>AI 决策助手</span>
         </button>
@@ -142,6 +152,7 @@
     <div class="drawer-head">
       <div>
         <div class="drawer-title">AI 决策助手</div>
+        <div class="drawer-sub">DecisionDigest · 数值回查校验</div>
       </div>
       <div class="drawer-head-actions">
         <button class="icon-btn" id="btn-chat-clear" title="清空对话" aria-label="清空对话">
@@ -156,6 +167,7 @@
     <div class="quick-prompts" id="quick-prompts">
       <button class="qp-chip" type="button" data-q="为什么尖峰时段没有满功率放电？">为何尖峰限功？</button>
       <button class="qp-chip" type="button" data-q="关闭热安全约束会多赚多少？">关闭热约束收益？</button>
+      <button class="qp-chip" type="button" data-q="双账本现金节省和项目经济净收益有什么区别？">双账本口径？</button>
     </div>
     <form class="drawer-form chat-form" id="chat-form">
       <input class="drawer-input" id="chat-input" type="text" placeholder="询问调度策略或温升原因…" autocomplete="off">
@@ -205,7 +217,7 @@
     <div class="upload-foot">
       <button type="button" class="pill-btn subtle btn-compact" id="btn-upload-template"><i class="ico-slot" aria-hidden="true" data-icon="download"></i> 下载标准格式模板</button>
       <div id="upload-loaded" style="display:none;">
-        <button class="btn btn-sm btn-danger-ghost" id="btn-upload-clear" type="button"><i class="ico-slot" aria-hidden="true" data-icon="trash"></i> 清除当前数据</button>
+        <button class="btn btn-sm btn-danger-ghost btn-hold" id="btn-upload-clear" type="button" title="按住 0.8 秒清除当前上传数据"><span class="hold-fill" aria-hidden="true"></span><i class="ico-slot" aria-hidden="true" data-icon="trash"></i><span>按住清除数据</span></button>
       </div>
     </div>
   </div>
@@ -247,6 +259,31 @@
     <div class="wl-foot"><span class="wl-dot"></span>汐储 TideShift <span id="wl-version">v—</span> · LangGraph + MILP + XGBoost · 峰谷套利，向谷而储</div>
   </div>
 </div>
+
+<div id="solve-stepper" class="solve-stepper" role="status" aria-live="polite" style="display:none;">
+  <div class="ss-head">
+    <span id="ss-title">正在求解调度方案…</span>
+    <span class="mono-num" id="ss-pct">0%</span>
+  </div>
+  <div class="ss-steps" id="ss-steps"></div>
+  <div class="ss-foot">
+    <span id="ss-meta" class="mono-num" style="color:#94a3b8;">非阻塞后台计算</span>
+    <button type="button" class="ss-link" id="ss-view-trace">查看 Trace</button>
+  </div>
+</div>
+
+<dialog id="cmd-palette" class="cmd-palette" aria-label="全局命令面板">
+  <div class="cmdk-head">
+    <i class="ico-slot" aria-hidden="true" data-icon="search" style="color:var(--label-3);"></i>
+    <input id="cmdk-input" class="cmdk-input" type="text" placeholder="搜索页面、调度操作或快捷提问…" autocomplete="off" aria-label="搜索命令">
+    <button class="icon-btn" id="cmdk-close" type="button" aria-label="关闭命令面板"><i class="ico-slot" aria-hidden="true" data-icon="cross"></i></button>
+  </div>
+  <div class="cmdk-list" id="cmdk-list" role="listbox" aria-label="命令列表"></div>
+  <div class="cmdk-foot">
+    <span><kbd class="kbd-chip">↑↓</kbd> 选择 · <kbd class="kbd-chip">Enter</kbd> 执行 · <kbd class="kbd-chip">Esc</kbd> 关闭</span>
+    <span>数字键 <kbd class="kbd-chip">1–8</kbd> 快捷切页</span>
+  </div>
+</dialog>
 
 <div id="toasts" role="status" aria-live="polite"></div>
 
