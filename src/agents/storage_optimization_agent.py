@@ -103,6 +103,7 @@ class ScheduleResult:
     reserve_up_kw: Optional[np.ndarray] = None
     reserve_down_kw: Optional[np.ndarray] = None
     reserve_reg_kw: Optional[np.ndarray] = None
+    hvac_included_in_grid: bool = False
 
 
 @dataclass
@@ -169,6 +170,7 @@ class _ProblemInputs:
     deviation_penalty_yuan_per_kwh: float = 0.0
     carbon_intensity: Optional[np.ndarray] = None
     carbon_price_yuan_per_kg: float = 0.0
+    hvac_arr: Optional[np.ndarray] = None
 
 
 def _fixed_soc_decomp(
@@ -243,6 +245,7 @@ class StorageOptimizationAgent:
         carbon_intensity_profile: Optional[np.ndarray] = None,
         carbon_price_yuan_per_kg: Optional[float] = None,
         dr_baseline_kw: Optional[np.ndarray] = None,
+        hvac_kw: Optional[np.ndarray] = None,
     ) -> ScheduleResult:
         """执行储能日优化调度，返回 ScheduleResult。"""
         inp = self._prepare_inputs(
@@ -272,6 +275,7 @@ class StorageOptimizationAgent:
             carbon_intensity_profile=carbon_intensity_profile,
             carbon_price_yuan_per_kg=carbon_price_yuan_per_kg,
             dr_baseline_kw=dr_baseline_kw,
+            hvac_kw=hvac_kw,
             time_limit_s=time_limit_s,
             mip_gap=mip_gap,
         )
@@ -344,6 +348,7 @@ class StorageOptimizationAgent:
         carbon_intensity_profile: Optional[np.ndarray],
         carbon_price_yuan_per_kg: Optional[float],
         dr_baseline_kw: Optional[np.ndarray] = None,
+        hvac_kw: Optional[np.ndarray] = None,
         time_limit_s: int,
         mip_gap: float,
     ) -> _ProblemInputs:
@@ -392,6 +397,7 @@ class StorageOptimizationAgent:
             and not (allow_export if allow_export is not None else self.cfg.pv.allow_export)
             and not (enable_ancillary if enable_ancillary is not None else self.cfg.ancillary.enable_ancillary)
             and carbon_intensity_profile is None
+            and hvac_kw is None
             and (demand_cap_kw is None) != (load_profile_kw is None)
         ):
             raise ValueError(
@@ -543,10 +549,20 @@ class StorageOptimizationAgent:
         if not math.isfinite(curt_pen) or curt_pen < 0.0:
             raise ValueError(f"curtail_penalty_yuan_per_kwh 须非负，收到 {curt_pen!r}")
 
+        hvac_arr: Optional[np.ndarray] = None
+        if hvac_kw is not None:
+            ha = np.asarray(hvac_kw, dtype=float)
+            if ha.ndim != 1 or ha.size != n:
+                raise ValueError(f"hvac_kw 长度须为 {n}，收到 {ha.size}")
+            if not np.isfinite(ha).all() or np.any(ha < 0.0):
+                raise ValueError("hvac_kw 须为非负有限数组")
+            hvac_arr = ha
+
         use_mg = (
             pv_arr is not None
             or bool(def_loads)
             or xfmr_lim is not None
+            or hvac_arr is not None
             or (eff_allow_exp and eff_exp_lim > 0.0)
         )
         exp_price_arr: Optional[np.ndarray] = None
@@ -667,6 +683,7 @@ class StorageOptimizationAgent:
             deviation_penalty_yuan_per_kwh=dev_pen,
             carbon_intensity=c_int,
             carbon_price_yuan_per_kg=c_price,
+            hvac_arr=hvac_arr,
         )
 
     # ------------------------------------------------------------------ #
@@ -1013,6 +1030,7 @@ class StorageOptimizationAgent:
             if inp.use_microgrid:
                 pv_t = 0.0 if inp.pv_arr is None else float(inp.pv_arr[t])
                 ld_t = 0.0 if inp.load_arr is None else float(inp.load_arr[t])
+                hv_t = 0.0 if inp.hvac_arr is None else float(inp.hvac_arr[t])
                 c_bal = [idx_g_imp[t], idx_g_exp[t], idx_pc[t], idx_pd[t], idx_p_curt[t]]
                 v_bal = [1.0, -1.0, -1.0, 1.0, -1.0]
                 for k in range(len(inp.deferrable_loads)):
@@ -1020,7 +1038,7 @@ class StorageOptimizationAgent:
                     if dc is not None:
                         c_bal.append(dc)
                         v_bal.append(-1.0)
-                add_row(ld_t - pv_t, ld_t - pv_t, c_bal, v_bal)
+                add_row(ld_t + hv_t - pv_t, ld_t + hv_t - pv_t, c_bal, v_bal)
                 if t in idx_z_grid:
                     big_m_imp = (
                         float(inp.transformer_limit_kw)
@@ -1435,10 +1453,11 @@ class StorageOptimizationAgent:
             if inp.use_microgrid:
                 pv_t = 0.0 if inp.pv_arr is None else float(inp.pv_arr[t])
                 ld_t = 0.0 if inp.load_arr is None else float(inp.load_arr[t])
+                hv_t = 0.0 if inp.hvac_arr is None else float(inp.hvac_arr[t])
                 def_sum = pulp.lpSum([mg_def[k][t] for k in range(len(inp.deferrable_loads)) if t in mg_def[k]])
                 prob += (
                     mg_g_imp[t] - mg_g_exp[t]
-                    == ld_t + def_sum + P_charge[t] - P_discharge[t] - (pv_t - mg_curt[t])
+                    == ld_t + hv_t + def_sum + P_charge[t] - P_discharge[t] - (pv_t - mg_curt[t])
                 )
                 if t in inp.grid_mutex_steps:
                     big_m_imp = (
@@ -1696,6 +1715,7 @@ class StorageOptimizationAgent:
             reserve_up_kw=r_up_out,
             reserve_down_kw=r_dn_out,
             reserve_reg_kw=r_reg_out,
+            hvac_included_in_grid=bool(inp.hvac_arr is not None and inp.use_microgrid),
         )
 
     # ------------------------------------------------------------------ #

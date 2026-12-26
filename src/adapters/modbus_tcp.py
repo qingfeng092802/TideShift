@@ -179,7 +179,21 @@ class ModbusTCPAdapter(EMSAdapter):
             resp = cli.write_register(spec.address, reg_val, slave=self.unit_id)
             if resp.isError():
                 raise RuntimeError(f"Modbus 写寄存器失败 @ {spec.address}")
-            written = True
+            rb = cli.read_holding_registers(spec.address, count=1, slave=self.unit_id)
+            if rb.isError() or not getattr(rb, "registers", None):
+                written = False
+                reasons.append(f"写后回读失败 @ {spec.address}，判定写入未生效")
+            else:
+                rb_kw = decode_register(rb.registers[0], spec)
+                tol = max(1.0, 0.02 * abs(float(applied)))
+                if abs(rb_kw - float(applied)) > tol:
+                    written = False
+                    reasons.append(
+                        f"写后回读偏差超标（目标={float(applied):.2f}kW，"
+                        f"回读={rb_kw:.2f}kW，容差={tol:.2f}kW），判定写入未生效"
+                    )
+                else:
+                    written = True
         _log.info(
             "site=%s actor=%s ttl_s=%d req=%.2f applied=%.2f written=%s dry_run=%s",
             site_id,

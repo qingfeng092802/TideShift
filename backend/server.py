@@ -45,7 +45,7 @@ from middleware import (
     _login_record_fail,
     _login_record_success,
     _login_sweeper_loop,
-    is_same_origin_request,
+    is_csrf_allowed_request,
 )
 from routers import auth_ops, data, dr_chat, edge_plans, engine_core, engine_market, pages, schedule_override
 from routers.engine_market import _resolve_month_df
@@ -412,7 +412,7 @@ async def _jwt_auth_middleware(request: Request, call_next):
             auth_source == "cookie"
             and request.method.upper() in _CSRF_METHODS
             and path != "/api/auth/login"
-            and not is_same_origin_request(request)
+            and not is_csrf_allowed_request(request)
         ):
             return JSONResponse({"detail": "跨站请求被拦截（CSRF 校验失败）"}, status_code=403)
         fp = payload.get("ua_fp")

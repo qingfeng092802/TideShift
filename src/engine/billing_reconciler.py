@@ -101,6 +101,7 @@ class MonthlyBillReport:
     no_storage_526_discount_applied: bool = False
     with_storage_526_discount_applied: bool = False
     market_rule_pack: str = ""
+    hvac_included_in_grid: bool = False
 
     def to_dict(self) -> Dict[str, object]:
         d = asdict(self)
@@ -126,6 +127,7 @@ def reconcile_month_bill(
     dr_penalty_yuan: float = 0.0,
     ancillary_net_yuan: float = 0.0,
     hvac_cost_yuan: float = 0.0,
+    hvac_included_in_grid: bool = False,
     enable_ancillary: bool = False,
     max_workers: int = 8,
     executor: Optional[ThreadPoolExecutor] = None,
@@ -174,6 +176,7 @@ def reconcile_month_bill(
         loads = g["load_kw"].to_numpy(dtype=float)
         prices = g["price_yuan_per_kwh"].to_numpy(dtype=float)
         amb = g["ambient_temp_c"].to_numpy(dtype=float)
+        hvac_arr = g["hvac_kw"].to_numpy(dtype=float) if "hvac_kw" in g.columns else None
         opt = StorageOptimizationAgent(c)
         anc_prices = None
         if enable_ancillary:
@@ -183,7 +186,8 @@ def reconcile_month_bill(
         res = opt.optimize(
             price_profile=prices,
             ambient_temp_profile=amb,
-            load_profile_kw=loads if optimize_demand else None,
+            load_profile_kw=loads if (optimize_demand or hvac_arr is not None) else None,
+            hvac_kw=hvac_arr,
             optimize_demand=optimize_demand,
             enable_ancillary=enable_ancillary,
             ancillary_prices=anc_prices,
@@ -207,11 +211,17 @@ def reconcile_month_bill(
     deg_total = 0.0
     no_stor_peak = 0.0
     with_stor_peak = 0.0
+    any_hvac_in_grid = bool(hvac_included_in_grid)
     rows: List[DailyBillRow] = []
 
     for d, loads, prices, res in outs:
-        g_imp = loads - res.net_power_kw
-        g_exp = np.zeros_like(g_imp)
+        if getattr(res, "hvac_included_in_grid", False) and res.grid_import_kw is not None:
+            g_imp = res.grid_import_kw
+            g_exp = res.grid_export_kw if res.grid_export_kw is not None else np.zeros_like(g_imp)
+            any_hvac_in_grid = True
+        else:
+            g_imp = loads - res.net_power_kw
+            g_exp = np.zeros_like(g_imp)
         day_base = float(np.sum(loads * prices * dt))
         day_imp = float(np.sum(g_imp * prices * dt))
         day_exp = float(np.sum(g_exp * 0.0 * dt))
@@ -253,7 +263,8 @@ def reconcile_month_bill(
     bc_with = bc_with_obj.charge_yuan
     dr_net = float(dr_subsidy_yuan) - float(dr_penalty_yuan)
     anc_net = float(ancillary_net_yuan) + anc_auto
-    hvac_cost = float(hvac_cost_yuan)
+    # 若 HVAC 已并入 grid_import，现金账单不得重复叠加 hvac_cost_yuan
+    hvac_cost = 0.0 if any_hvac_in_grid else float(hvac_cost_yuan)
 
     total_no = no_stor_energy + bc_no
     cash_total_with = with_stor_imp - exp_rev + bc_with - dr_net - anc_net + hvac_cost
@@ -326,6 +337,7 @@ def reconcile_month_bill(
         no_storage_526_discount_applied=bool(bc_no_obj.discount_applied),
         with_storage_526_discount_applied=bool(bc_with_obj.discount_applied),
         market_rule_pack=rule_pack.pack_id,
+        hvac_included_in_grid=any_hvac_in_grid,
     )
 
 

@@ -19,7 +19,7 @@ from src.agents.demand_response_agent import DRSignal
 from src.services import model_config_service
 from src.utils import trace
 from src.utils.logger import get_logger
-from src.utils.text_guard import guard_ai_output, sanitize_error_reply, strip_html_tags
+from src.utils.text_guard import StreamingHtmlSanitizer, guard_ai_output, sanitize_error_reply
 from src.utils.url_guard import SSRFBlockedError, assert_safe_llm_url, normalize_llm_base_url, safe_urlopen
 
 _log = get_logger("server")
@@ -349,6 +349,7 @@ def build_router(srv: Any) -> APIRouter:
 
         async def gen():
             acc = []
+            html_guard = StreamingHtmlSanitizer()
             notice = getattr(agent, "fallback_reason", "") or ""
             with trace.run("chat_stream",
                            mode=getattr(agent, "mode", "unknown"),
@@ -389,13 +390,14 @@ def build_router(srv: Any) -> APIRouter:
                             # 也不该被 Markdown 渲染成正文的一部分。
                             yield _sse({"reasoning": piece})
                         else:
-                            _pl = piece.lower()
-                            if "<html" in _pl or "<script" in _pl or "<!doctype" in _pl:
-                                piece_out = strip_html_tags(piece, max_len=2000)
-                            else:
-                                piece_out = piece
-                            acc.append(piece_out)
-                            yield _sse({"delta": piece_out})
+                            piece_out = html_guard.feed(piece)
+                            if piece_out:
+                                acc.append(piece_out)
+                                yield _sse({"delta": piece_out})
+                    tail_out = html_guard.flush()
+                    if tail_out:
+                        acc.append(tail_out)
+                        yield _sse({"delta": tail_out})
                 except Exception as e:
                     _log.exception("流式对话Agent异常: %s", e)
                     msg = sanitize_error_reply(e)

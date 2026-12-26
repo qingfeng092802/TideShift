@@ -215,6 +215,8 @@ class SunSpecModbusAdapter:
         self.last_verify_error_kw: float = 0.0
         self.last_verify_status: str = "idle"
         self.alarms: List[str] = []
+        self._last_state: Optional[Dict[str, float]] = None
+        self._last_rte_sf: Optional[int] = None
 
     def heartbeat(self) -> float:
         return max(0.0, time.monotonic() - self.last_good_hb)
@@ -262,6 +264,39 @@ class SunSpecModbusAdapter:
             self._record_comm(False, (time.perf_counter() - t0) * 1000.0)
             raise
 
+    def _rd_block(self, start_addr: int, count: int) -> List[int]:
+        t0 = time.perf_counter()
+        try:
+            resp = call_modbus(
+                self._client.read_holding_registers, int(start_addr), count=int(count), unit_id=self.unit_id
+            )
+            ok = not resp.isError() and len(resp.registers) >= int(count)
+            self._record_comm(ok, (time.perf_counter() - t0) * 1000.0)
+            if not ok:
+                raise RuntimeError(f"SunSpec 块读寄存器失败 @ {start_addr} count={count}")
+            return [int(v) & 0xFFFF for v in resp.registers[: int(count)]]
+        except _protocol_comm_exceptions():
+            self._record_comm(False, (time.perf_counter() - t0) * 1000.0)
+            raise
+
+    def _wr_block(self, start_addr: int, values: Sequence[int]) -> None:
+        raws = [int(v) & 0xFFFF for v in values]
+        wr_multi = getattr(self._client, "write_registers", None)
+        if not callable(wr_multi):
+            for i, val in enumerate(raws):
+                self._wr1(int(start_addr) + i, val)
+            return
+        t0 = time.perf_counter()
+        try:
+            resp = call_modbus(wr_multi, int(start_addr), raws, unit_id=self.unit_id)
+            ok = not resp.isError()
+            self._record_comm(ok, (time.perf_counter() - t0) * 1000.0)
+            if not ok:
+                raise RuntimeError(f"SunSpec FC16 块写寄存器失败 @ {start_addr} count={len(raws)}")
+        except _protocol_comm_exceptions():
+            self._record_comm(False, (time.perf_counter() - t0) * 1000.0)
+            raise
+
     def _m124_addr(self, point_name: str) -> int:
         base = self.ensure_discovered()[124]
         return base + self.m124.points[point_name].offset
@@ -271,20 +306,25 @@ class SunSpecModbusAdapter:
         return base + self.m123.points[point_name].offset
 
     def read_storage_state(self) -> Dict[str, float]:
-        """读取 Model 124 核心状态并在全部读取解码成功后刷新心跳。"""
-        w_max_sf = decode_sunssf(self._rd1(self._m124_addr("WChaMax_SF")))
-        soc_sf = decode_sunssf(self._rd1(self._m124_addr("ChaState_SF")))
-        rte_sf = decode_sunssf(self._rd1(self._m124_addr("InOutWRte_SF")))
+        """单次 FC3 连续块读 Model 124 并解码核心状态；全部成功后刷新心跳。"""
+        base = self.ensure_discovered()[124]
+        block = self._rd_block(base + 2, self.m124.length)
 
-        w_max_w = decode_point(self._rd1(self._m124_addr("WChaMax")), "uint16") * (10.0 ** w_max_sf)
-        soc_pct = decode_point(self._rd1(self._m124_addr("ChaState")), "uint16") * (10.0 ** soc_sf)
-        ctl_mod = decode_point(self._rd1(self._m124_addr("StorCtl_Mod")), "bitfield16")
-        out_pct = decode_point(self._rd1(self._m124_addr("OutWRte")), "int16") * (10.0 ** rte_sf)
-        in_pct = decode_point(self._rd1(self._m124_addr("InWRte")), "int16") * (10.0 ** rte_sf)
-        rvrt_s = decode_point(self._rd1(self._m124_addr("InOutWRte_RvrtTms")), "uint16")
+        def _val(name: str) -> int:
+            return block[self.m124.points[name].offset - 2]
 
-        self.last_good_hb = time.monotonic()
-        return {
+        w_max_sf = decode_sunssf(_val("WChaMax_SF"))
+        soc_sf = decode_sunssf(_val("ChaState_SF"))
+        rte_sf = decode_sunssf(_val("InOutWRte_SF"))
+
+        w_max_w = decode_point(_val("WChaMax"), "uint16") * (10.0 ** w_max_sf)
+        soc_pct = decode_point(_val("ChaState"), "uint16") * (10.0 ** soc_sf)
+        ctl_mod = decode_point(_val("StorCtl_Mod"), "bitfield16")
+        out_pct = decode_point(_val("OutWRte"), "int16") * (10.0 ** rte_sf)
+        in_pct = decode_point(_val("InWRte"), "int16") * (10.0 ** rte_sf)
+        rvrt_s = decode_point(_val("InOutWRte_RvrtTms"), "uint16")
+
+        state = {
             "w_cha_max_kw": w_max_w / 1000.0,
             "soc": soc_pct / 100.0,
             "stor_ctl_mod": float(ctl_mod),
@@ -292,6 +332,10 @@ class SunSpecModbusAdapter:
             "in_wrte_pct": in_pct,
             "rvrt_tms_s": float(rvrt_s),
         }
+        self._last_state = state
+        self._last_rte_sf = rte_sf
+        self.last_good_hb = time.monotonic()
+        return state
 
     def release_control(self) -> None:
         """立即释放控制权：StorCtl_Mod = 0（若存在 Model 123 则同时写 WMaxLim_Ena = 0）。"""
@@ -364,6 +408,7 @@ class SunSpecModbusAdapter:
     ) -> SunSpecTickResult:
         """执行非阻塞一拍：先核验上一拍写入，再按安全顺序下发本拍目标（正=放电，负=充电）。"""
         new_alarms_start = len(self.alarms)
+        had_pending = self.pending_verify_kw is not None
         verify_status, verify_err = self.poll_readback_verify()
         if self.degraded_to_manual or dry_run or not self.write_enabled:
             return SunSpecTickResult(
@@ -377,9 +422,14 @@ class SunSpecModbusAdapter:
                 alarms=self.alarms[new_alarms_start:],
             )
 
-        state = self.read_storage_state()
+        # 若本拍 poll_readback_verify() 已完成一次 FC3 块读则直接复用状态与 SF，避免重复往返
+        if had_pending and self._last_state is not None and self._last_rte_sf is not None:
+            state = self._last_state
+            rte_sf = self._last_rte_sf
+        else:
+            state = self.read_storage_state()
+            rte_sf = int(self._last_rte_sf) if self._last_rte_sf is not None else 0
         w_max_kw = max(state["w_cha_max_kw"], 1e-6)
-        rte_sf = decode_sunssf(self._rd1(self._m124_addr("InOutWRte_SF")))
         rvrt = self.revert_timeout_s if revert_timeout_s is None else int(revert_timeout_s)
 
         if abs(float(target_kw)) < 1e-6:
@@ -406,11 +456,27 @@ class SunSpecModbusAdapter:
             ctl_mod = 1
             eff_kw = -(in_pct / 100.0) * w_max_kw
 
-        # 强制写序：先写功率/超时/斜坡，最后写 StorCtl_Mod 使能位
-        self._wr1(self._m124_addr("OutWRte"), encode_int16_clamped(out_pct, rte_sf))
-        self._wr1(self._m124_addr("InWRte"), encode_int16_clamped(in_pct, rte_sf))
-        self._wr1(self._m124_addr("InOutWRte_RvrtTms"), encode_uint16_clamped(rvrt))
-        self._wr1(self._m124_addr("InOutWRte_RmpTms"), encode_uint16_clamped(ramp_s))
+        # 强制写序：FC16 一次写完连续设定点（OutWRte..InOutWRte_RmpTms），最后单独写 StorCtl_Mod 使能位
+        out_off = self.m124.points["OutWRte"].offset
+        in_off = self.m124.points["InWRte"].offset
+        win_off = self.m124.points["InOutWRte_WinTms"].offset
+        rvrt_off = self.m124.points["InOutWRte_RvrtTms"].offset
+        rmp_off = self.m124.points["InOutWRte_RmpTms"].offset
+        vals = [
+            encode_int16_clamped(out_pct, rte_sf),
+            encode_int16_clamped(in_pct, rte_sf),
+            0,
+            encode_uint16_clamped(rvrt),
+            encode_uint16_clamped(ramp_s),
+        ]
+        if [out_off, in_off, win_off, rvrt_off, rmp_off] == list(range(out_off, out_off + 5)):
+            self._wr_block(self.ensure_discovered()[124] + out_off, vals)
+        else:
+            self._wr1(self._m124_addr("OutWRte"), vals[0])
+            self._wr1(self._m124_addr("InWRte"), vals[1])
+            self._wr1(self._m124_addr("InOutWRte_WinTms"), vals[2])
+            self._wr1(self._m124_addr("InOutWRte_RvrtTms"), vals[3])
+            self._wr1(self._m124_addr("InOutWRte_RmpTms"), vals[4])
         self._wr1(self._m124_addr("StorCtl_Mod"), ctl_mod)
 
         self.pending_verify_kw = round(eff_kw, 4)

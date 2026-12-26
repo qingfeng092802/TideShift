@@ -102,3 +102,55 @@ def test_v31_sizing_and_billing_api(tmp_path, monkeypatch):
     assert re_x.status_code == 200
     assert "spreadsheetml.sheet" in re_x.headers["content-type"]
     assert len(re_x.content) > 2000
+
+
+def test_b4_05_hvac_in_milp_and_no_double_billing():
+    """B4-05：MILP 显式传入 hvac_kw 时电网平衡与账单准确包含 HVAC 且不重复计费。"""
+    import numpy as np
+
+    from src.agents.storage_optimization_agent import StorageOptimizationAgent
+    from src.utils.config import CONFIG
+
+    df = load_load_data()
+    ts = pd.to_datetime(df["timestamp"])
+    month = str(ts.dt.strftime("%Y-%m").iloc[0])
+    first_days = sorted(ts.dt.date.unique())[:2]
+    sub = df[ts.dt.date.isin(first_days)].copy()
+    day = sub[pd.to_datetime(sub["timestamp"]).dt.date == first_days[0]].sort_values("timestamp")
+    prices = day["price_yuan_per_kwh"].to_numpy(dtype=float)
+    amb = day["ambient_temp_c"].to_numpy(dtype=float)
+    loads = day["load_kw"].to_numpy(dtype=float)
+    hvac = np.full(len(loads), 50.0)
+    dt = float(CONFIG.battery.time_step_hours)
+
+    opt = StorageOptimizationAgent(CONFIG)
+    res_hv = opt.optimize(
+        price_profile=prices,
+        ambient_temp_profile=amb,
+        load_profile_kw=loads,
+        hvac_kw=hvac,
+        optimize_demand=True,
+    )
+    assert res_hv.hvac_included_in_grid is True
+    assert res_hv.grid_import_kw is not None and res_hv.grid_export_kw is not None
+    expected_net_grid = loads + hvac + res_hv.charge_power_kw - res_hv.discharge_power_kw
+    assert np.allclose(res_hv.grid_import_kw - res_hv.grid_export_kw, expected_net_grid, atol=1e-2)
+    assert res_hv.microgrid_bill_yuan == pytest.approx(float(np.sum(res_hv.grid_import_kw * prices * dt)), abs=0.05)
+
+    # 双账本防重复计费：含 hvac_kw 列时 hvac_cost_yuan 自动归零，残差 < 0.01
+    sub_hv = sub.copy()
+    sub_hv["hvac_kw"] = 50.0
+    rep_auto = reconcile_month_bill(sub_hv, month=month, hvac_cost_yuan=999.0)
+    assert rep_auto.hvac_included_in_grid is True
+    assert rep_auto.cash_bill is not None
+    assert rep_auto.cash_bill.hvac_cost_yuan == 0.0
+    assert rep_auto.cash_bill.cash_balanced is True
+    assert rep_auto.cash_bill.cash_reconciliation_error_yuan < 0.01
+
+    # 显式传入 hvac_included_in_grid=True 时同样不得二次叠加 hvac_cost_yuan
+    rep_flag = reconcile_month_bill(sub, month=month, hvac_cost_yuan=88.0, hvac_included_in_grid=True)
+    assert rep_flag.hvac_included_in_grid is True
+    assert rep_flag.cash_bill is not None
+    assert rep_flag.cash_bill.hvac_cost_yuan == 0.0
+    assert rep_flag.cash_bill.cash_balanced is True
+    assert rep_flag.cash_bill.cash_reconciliation_error_yuan < 0.01

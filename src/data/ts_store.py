@@ -19,7 +19,43 @@ from typing import Any, Dict, List, Optional, Sequence
 
 import pandas as pd
 
+_SCHEMA_VERSION = "2"
+_MIGRATION_COLUMNS: Dict[str, tuple[tuple[str, str], ...]] = {
+    "meter_series": (
+        ("p_pcc_kw", "REAL"),
+        ("p_pcs_kw", "REAL"),
+        ("p_hvac_kw", "REAL"),
+        ("soc", "REAL"),
+        ("max_cell_temp_c", "REAL"),
+        ("quality_flag", "TEXT DEFAULT 'GOOD'"),
+        ("source_mode", "TEXT DEFAULT 'SIMULATED'"),
+    ),
+    "dispatch_runs": (
+        ("horizon_hours", "REAL"),
+        ("solver_status", "TEXT"),
+        ("solve_ms", "REAL"),
+        ("input_hash", "TEXT"),
+        ("actor", "TEXT"),
+    ),
+    "mpc_shadow_log": (
+        ("site_id", "TEXT DEFAULT 'default'"),
+        ("mode", "TEXT DEFAULT 'shadow'"),
+        ("clamped_kw", "REAL"),
+        ("clamp_reason", "TEXT"),
+        ("idempotency_key", "TEXT"),
+        ("cmd_status", "TEXT DEFAULT 'SHADOW_ONLY'"),
+        ("source_type", "TEXT DEFAULT 'simulated'"),
+    ),
+    "beliefs": (
+        ("meta_json", "TEXT DEFAULT '{}'"),
+    ),
+}
+
 _SCHEMA = """
+CREATE TABLE IF NOT EXISTS schema_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS meter_series (
     site_id TEXT NOT NULL,
     ts TEXT NOT NULL,
@@ -102,7 +138,29 @@ class TSStore:
         self._conn.execute("PRAGMA journal_mode=WAL;")
         self._conn.execute("PRAGMA synchronous=NORMAL;")
         self._conn.executescript(_SCHEMA)
+        self._run_migrations()
         self._conn.commit()
+
+    def _run_migrations(self) -> None:
+        """幂等补齐 v2 扩展列并更新 schema_meta.schema_version（老库无损升迁）。"""
+        for table, cols in _MIGRATION_COLUMNS.items():
+            existing = {
+                str(r[1]) for r in self._conn.execute(f"PRAGMA table_info({table})").fetchall()
+            }
+            for col_name, col_ddl in cols:
+                if col_name not in existing:
+                    self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_ddl}")
+        self._conn.execute(
+            "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?)",
+            (_SCHEMA_VERSION,),
+        )
+
+    def schema_version(self) -> str:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value FROM schema_meta WHERE key = 'schema_version'"
+            ).fetchone()
+        return str(row[0]) if row else "1"
 
     def close(self) -> None:
         with self._lock:

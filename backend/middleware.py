@@ -51,6 +51,15 @@ def is_same_origin_request(request) -> bool:
             parsed.scheme.lower(), host
         )
     return False
+
+
+def is_csrf_allowed_request(request) -> bool:
+    """Cookie 写请求 CSRF 边界：有 Origin/Referer 必严校同源；无二者仅放行 TideShift 显式头。"""
+    origin = (request.headers.get("origin") or "").strip()
+    referer = (request.headers.get("referer") or "").strip()
+    if origin or referer:
+        return is_same_origin_request(request)
+    return (request.headers.get("x-requested-with") or "").strip() == "TideShift"
 # must_change=true 期间仅放行改密接口（此前只回传标志不做拦截，默认口令可直调全部 /api/*）
 _MUST_CHANGE_ALLOW = {"/api/auth/change-password", "/api/auth/logout"}
 # 自动文档路径——它们不在 /api/* 前缀下，必须显式纳入鉴权判定，否则未认证

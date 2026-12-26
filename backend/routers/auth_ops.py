@@ -66,11 +66,17 @@ def build_router(srv: Any) -> APIRouter:
             "tv": srv.AUTH.token_version_of(req.username) or 1,
             "ua_fp": srv.auth_mod.ua_fingerprint(request.headers.get("user-agent", "")),
         })
-        resp = JSONResponse({
-            "ok": True, "token": token, "expires_in": 12 * 3600,
+        auth_mode = (request.headers.get("x-auth-mode") or "").strip().lower()
+        body = {
+            "ok": True,
+            "expires_in": 12 * 3600,
             "must_change": srv._user_must_change(req.username),
-            "username": req.username, "role": role,
-        })
+            "username": req.username,
+            "role": role,
+        }
+        if auth_mode != "cookie":
+            body["token"] = token
+        resp = JSONResponse(body)
         resp.set_cookie(
             key=srv.auth_mod.SESSION_COOKIE_NAME,
             value=token,

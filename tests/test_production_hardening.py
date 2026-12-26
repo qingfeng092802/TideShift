@@ -417,3 +417,136 @@ def test_e2e_solve_and_mpc_persist_all_seven_tables(tmp_path, monkeypatch):
         "default:load_kw", as_of="2024-07-16T00:00:00", source=f"mpc_forecast:{run_id}"
     )
     assert len(beliefs) > 0
+
+
+def test_b4_02_mpc_api_48h_horizon_records_and_strategies():
+    """B4-02：horizon_steps=144/192 返回 200，支持 include_records / include_strategies / dr_events。"""
+    import sys
+    from pathlib import Path
+
+    from fastapi.testclient import TestClient
+
+    backend_dir = str(Path(__file__).resolve().parents[1] / "backend")
+    if backend_dir not in sys.path:
+        sys.path.insert(0, backend_dir)
+    import server  # type: ignore[import-not-found]
+
+    server.AUTH.set_password("b402-pass-123")
+    client = TestClient(server.app)
+    r_login = client.post(
+        "/api/auth/login",
+        json={"username": server.AUTH.username, "password": "b402-pass-123"},
+    )
+    hdr = {"Authorization": f"Bearer {r_login.json()['token']}"}
+
+    r_144 = client.post(
+        "/api/mpc/backtest",
+        headers=hdr,
+        json={"date": "2024-07-15", "horizon_steps": 144, "dr_events": []},
+    )
+    assert r_144.status_code == 200, r_144.text
+    assert "records" not in r_144.json()
+    assert "strategies" not in r_144.json()
+
+    r_192 = client.post(
+        "/api/mpc/backtest",
+        headers=hdr,
+        json={
+            "date": "2024-07-15",
+            "horizon_steps": 192,
+            "include_records": True,
+            "include_strategies": True,
+            "dr_events": [],
+        },
+    )
+    assert r_192.status_code == 200, r_192.text
+    body = r_192.json()
+    assert isinstance(body["records"], list) and len(body["records"]) == body["steps"]
+    assert set(body["strategies"].keys()) == {
+        "No-BESS",
+        "Rule-TOU",
+        "Rule-PeakShave",
+        "MPC-Forecast",
+        "MPC-Oracle",
+    }
+
+
+def test_b4_04_streaming_html_sanitizer_arbitrary_chunks():
+    """B4-04：流式 HTML 过滤器跨任意 chunk 拦截 <script> 标签并保留数学小于号。"""
+    from src.utils.text_guard import StreamingHtmlSanitizer
+
+    payload = "正常文本 <script>alert(1)</script> 结束"
+    split_cases = [
+        ["正常文本 <sc", "ript>alert(1)</scr", "ipt> 结束"],
+        [payload[i : i + 1] for i in range(len(payload))],
+        [payload[i : i + 2] for i in range(0, len(payload), 2)],
+        [payload[i : i + 3] for i in range(0, len(payload), 3)],
+        [payload[i : i + 5] for i in range(0, len(payload), 5)],
+        [payload[i : i + 7] for i in range(0, len(payload), 7)],
+    ]
+    for chunks in split_cases:
+        guard = StreamingHtmlSanitizer()
+        out = "".join(guard.feed(c) for c in chunks) + guard.flush()
+        assert "<script" not in out.lower(), f"leaked tag for {chunks!r}: {out!r}"
+        assert "alert(1)" not in out.lower(), f"leaked script body for {chunks!r}: {out!r}"
+        assert "正常文本" in out and "结束" in out
+
+    math_guard = StreamingHtmlSanitizer()
+    math_out = math_guard.feed("温度 < 45℃ 且 SOC < 90%") + math_guard.flush()
+    assert math_out == "温度 < 45℃ 且 SOC < 90%"
+
+
+def test_b4_04_cookie_login_hides_token_and_csrf_boundary(monkeypatch):
+    """B4-04：X-Auth-Mode: cookie 隐藏明文 token；CSRF 拦跨站/null Origin，仅无来源头放行 X-Requested-With。"""
+    import sys
+    from pathlib import Path
+
+    from fastapi.testclient import TestClient
+
+    backend_dir = str(Path(__file__).resolve().parents[1] / "backend")
+    if backend_dir not in sys.path:
+        sys.path.insert(0, backend_dir)
+    import server  # type: ignore[import-not-found]
+
+    server.AUTH.set_password("b404-pass-123")
+    monkeypatch.delenv("ENERGY_COOKIE_SECURE", raising=False)
+    client = TestClient(server.app)
+
+    # 浏览器 Cookie 模式登录响应不返回明文 token
+    r_cookie_login = client.post(
+        "/api/auth/login",
+        headers={"X-Auth-Mode": "cookie"},
+        json={"username": server.AUTH.username, "password": "b404-pass-123"},
+    )
+    assert r_cookie_login.status_code == 200
+    assert "token" not in r_cookie_login.json()
+    assert "ts_session=" in r_cookie_login.headers.get("set-cookie", "").lower()
+
+    # 恶意跨站 Origin 与 Origin: null 即使携带 X-Requested-With 也必须 403
+    assert (
+        client.post(
+            "/api/params",
+            json={"soc_min": 20},
+            headers={"Origin": "https://evil.example", "X-Requested-With": "TideShift"},
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            "/api/params",
+            json={"soc_min": 20},
+            headers={"Origin": "null", "X-Requested-With": "TideShift"},
+        ).status_code
+        == 403
+    )
+    # 无 Origin/Referer 且无 X-Requested-With 仍 403
+    assert client.post("/api/params", json={"soc_min": 20}).status_code == 403
+    # 无 Origin/Referer 但带 X-Requested-With: TideShift 允许非浏览器工具放行
+    assert (
+        client.post(
+            "/api/params",
+            json={"soc_min": 20},
+            headers={"X-Requested-With": "TideShift"},
+        ).status_code
+        == 200
+    )

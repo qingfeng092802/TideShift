@@ -3,7 +3,7 @@ import os
 import time
 import uuid
 from dataclasses import asdict, replace
-from typing import Any, Callable, Literal, Optional
+from typing import Any, Callable, Dict, List, Literal, Optional
 
 import numpy as np
 import pandas as pd
@@ -20,10 +20,13 @@ _log = get_logger("server")
 class MPCBacktestReq(BaseModel):
     date: Optional[str] = None
     days: int = Field(default=1, ge=1, le=7)
-    horizon_steps: int = Field(default=24, ge=4, le=96)
+    horizon_steps: int = Field(default=24, ge=4, le=192)
     compute_attribution: bool = False
     optimize_demand: bool = False
     oracle_mode: bool = False
+    include_records: bool = False
+    include_strategies: bool = False
+    dr_events: Optional[List[Dict[str, Any]]] = None
 
 
 class QuantileForecastReq(BaseModel):
@@ -82,7 +85,7 @@ def build_router(srv: Any) -> APIRouter:
 
     @router.post("/api/mpc/backtest", dependencies=[Depends(srv.require_permission("trigger_solve"))])
     def mpc_backtest(req: MPCBacktestReq, request: Request):
-        from src.engine.mpc_runner import MPCConfig, MPCRunner
+        from src.engine.mpc_runner import MPCConfig, MPCRunner, compare_five_strategies
 
         s = srv._sess()
         with s.lock:
@@ -122,14 +125,15 @@ def build_router(srv: Any) -> APIRouter:
             oracle_mode=bool(req.oracle_mode),
             initial_soc=float(cfg.battery.soc_initial),
             initial_mtd_peak_kw=float(p.get("month_to_date_peak_kw", 0.0)),
+            dr_events=req.dr_events,
             compute_attribution=bool(req.compute_attribution),
         )
         actor = str(getattr(request.state, "user", "session"))
         run_id = f"mpc-{date}-{uuid.uuid4().hex[:8]}"
+        shadow_rows = [asdict(r) for r in summary.records]
         persisted = True
         persist_error: Optional[str] = None
         try:
-            shadow_rows = [asdict(r) for r in summary.records]
             # 每拍按真实决策时刻 belief_time = ts[t] 写入前瞻预测（event_time = ts[t+j]），source 带 run_id 防覆写
             belief_entries = []
             recs = summary.records
@@ -200,6 +204,28 @@ def build_router(srv: Any) -> APIRouter:
             "delta_forecast_yuan": summary.delta_forecast_yuan,
             "delta_bms_clamp_yuan": summary.delta_bms_clamp_yuan,
             "delta_residual_yuan": summary.delta_residual_yuan,
+            **(
+                {"records": shadow_rows}
+                if req.include_records
+                else {}
+            ),
+            **(
+                {
+                    "strategies": compare_five_strategies(
+                        cfg=cfg,
+                        timestamps=pd.DatetimeIndex(day["timestamp"]).to_pydatetime().tolist(),
+                        prices=day["price_yuan_per_kwh"].to_numpy(dtype=float),
+                        ambients=day["ambient_temp_c"].to_numpy(dtype=float),
+                        actual_loads=day["load_kw"].to_numpy(dtype=float),
+                        horizon_steps=int(req.horizon_steps),
+                        initial_soc=float(cfg.battery.soc_initial),
+                        initial_mtd_peak_kw=float(p.get("month_to_date_peak_kw", 0.0)),
+                        optimize_demand=bool(req.optimize_demand),
+                    )
+                }
+                if req.include_strategies
+                else {}
+            ),
         }
 
 

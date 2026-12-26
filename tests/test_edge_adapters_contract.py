@@ -25,15 +25,18 @@ class _FakeResp:
 
 
 class _FakeModbusClient:
-    def __init__(self, regs):
+    def __init__(self, regs, *, silent_drop_write=False):
         self.regs = dict(regs)
         self.writes = []
+        self.silent_drop_write = silent_drop_write
 
     def read_holding_registers(self, address, count=1, slave=1):
         return _FakeResp([self.regs[address]])
 
     def write_register(self, address, value, slave=1):
         self.writes.append((address, value))
+        if not self.silent_drop_write:
+            self.regs[address] = value
         return _FakeResp([value])
 
 
@@ -167,3 +170,28 @@ def test_modbus_watchdog_disconnect_expiry_and_ttl_guard():
         assert res_bad.applied_kw == 0.0
         assert any("TTL" in r and "ops-2" in r for r in res_bad.interlock_reasons)
     assert len(ok_cli.writes) == 0
+
+
+def test_modbus_write_readback_silent_drop_rejected():
+    """B4-07：旧 ModbusTCPAdapter 写后回读发现静默丢写时必须返回 written=False。"""
+    drop_cli = _FakeModbusClient(
+        {100: 600, 101: 300, 102: 280, 103: 900, 104: 0, 200: 0},
+        silent_drop_write=True,
+    )
+    mb = ModbusTCPAdapter(CONFIG.battery, client=drop_cli, write_enabled=True)
+    res = mb.write_power_setpoint("s1", 300.0, actor="ops-rb", ttl_s=120, dry_run=False)
+    assert len(drop_cli.writes) == 1
+    assert res.written is False
+    assert any("回读偏差" in r for r in res.interlock_reasons)
+
+    # 正常回读在容差内（如目标 300.0、回读 298.0 <= 6.0）判定成功
+    class _JitterClient(_FakeModbusClient):
+        def write_register(self, address, value, slave=1):
+            self.writes.append((address, value))
+            self.regs[address] = 298
+            return _FakeResp([value])
+
+    jit_cli = _JitterClient({100: 600, 101: 300, 102: 280, 103: 900, 104: 0, 200: 0})
+    mb_ok = ModbusTCPAdapter(CONFIG.battery, client=jit_cli, write_enabled=True)
+    res_ok = mb_ok.write_power_setpoint("s1", 300.0, actor="ops-rb", ttl_s=120, dry_run=False)
+    assert res_ok.written is True

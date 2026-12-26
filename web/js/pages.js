@@ -748,7 +748,7 @@ function renderScheduling(root, d) {
         + `<div><span style="color:var(--text-3);">自发自用率</span><br><b class="num">${(Number(r.self_consumption_rate) * 100).toFixed(1)}%</b></div>`
         + `<div><span style="color:var(--text-3);">电网最大取电</span><br><b class="num">${Number(r.grid_peak_kw).toFixed(0)} kW</b></div>`
         + `<div><span style="color:var(--text-3);">未满足 EV 电量</span><br><b class="num">${Number(r.deferrable_unserved_kwh).toFixed(1)} kWh</b></div>`
-        + `<div><span style="color:var(--text-3);">净电费 / 较基线省</span><br><b class="num">¥${Number(r.microgrid_bill_yuan).toLocaleString("zh-CN", { maximumFractionDigits: 0 })} / ¥${Number(r.bill_saving_yuan).toLocaleString("zh-CN", { maximumFractionDigits: 0 })}</b></div>`
+        + `<div><span style="color:var(--text-3);">净电费 / 现金节省（不含折旧）</span><br><b class="num">¥${Number(r.microgrid_bill_yuan).toLocaleString("zh-CN", { maximumFractionDigits: 0 })} / ¥${Number(r.cash_bill?.cash_saving_yuan ?? r.bill_saving_yuan).toLocaleString("zh-CN", { maximumFractionDigits: 0 })}</b></div>`
         + `<div><span style="color:var(--text-3);">电池最高温</span><br><b class="num">${Number(r.max_battery_temp_c).toFixed(1)} ℃</b></div>`
         + `</div>`;
       chartEl.style.display = "block";
@@ -2295,6 +2295,18 @@ async function renderTraces(root) {
         <div id="v22-qf-chart" style="width:100%;height:210px;margin-top:8px;"></div>
       </div>
 
+      <div class="panel-card" id="v4-override-card" style="grid-column:1 / -1;">
+        <div style="font-weight:600;margin-bottom:8px;">${ico("clock")} 运维排班/检修覆盖（确认后写入负荷信念）</div>
+        <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;font-size:12.5px;">
+          <input id="v4-ovr-text" class="input" type="text" style="flex:1;min-width:260px;"
+            placeholder="例：2026-12-28 14:30-16:30 检修限负荷 30%">
+          <button class="btn btn-sm" id="v4-ovr-parse">${ico("search")} 解析草案</button>
+        </div>
+        <div id="v4-ovr-preview" style="margin-top:8px;font-size:12.5px;color:var(--text-2);">
+          仅生成待确认草案，绝不直接修改 PCS 控制指令。
+        </div>
+      </div>
+
       <div class="panel-card" id="v30-search-card" style="grid-column:1 / -1;">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
           <span style="font-weight:600;">${ico("search")} AI 参数寻优试算（需管理员采纳）</span>
@@ -2409,6 +2421,53 @@ async function renderTraces(root) {
     } catch (e) {
       badge.textContent = "失败";
       out.textContent = "预测失败：" + (e.message || "未知错误");
+    }
+  });
+
+  const ovrParseBtn = $("#v4-ovr-parse", root);
+  if (ovrParseBtn) ovrParseBtn.addEventListener("click", async () => {
+    const input = $("#v4-ovr-text", root);
+    const box = $("#v4-ovr-preview", root);
+    const text = (input && input.value ? input.value : "").trim();
+    if (!text) { box.textContent = "请输入排班或检修说明。"; return; }
+    ovrParseBtn.disabled = true;
+    box.textContent = "正在解析覆盖草案…";
+    try {
+      const res = await API.post("/api/schedule-override/parse", { text });
+      const d = res.draft || {};
+      box.innerHTML = `<div style="display:flex;flex-wrap:wrap;gap:12px;align-items:center;padding:8px 10px;`
+        + `border:1px solid var(--border);border-radius:8px;background:var(--bg-input);">`
+        + `<span>日期：<b>${esc(String(d.date || ""))}</b></span>`
+        + `<span>时段：<b class="num">${esc(String(d.start_hour))} - ${esc(String(d.end_hour))} h</b></span>`
+        + `<span>负荷系数：<b class="num">${Number(d.load_scale).toFixed(2)}</b></span>`
+        + `<span>原因：<b>${esc(String(d.reason || ""))}</b></span>`
+        + `<button class="btn btn-sm btn-primary" id="v4-ovr-confirm">${ico("check")} 确认写入</button>`
+        + `</div>`;
+      const confirmBtn = $("#v4-ovr-confirm", root);
+      if (confirmBtn) confirmBtn.addEventListener("click", async () => {
+        confirmBtn.disabled = true;
+        try {
+          const cr = await API.post("/api/schedule-override/confirm", {
+            date: d.date,
+            start_hour: d.start_hour,
+            end_hour: d.end_hour,
+            load_scale: d.load_scale,
+            reason: d.reason,
+            raw_text: d.raw_text || text,
+          });
+          box.innerHTML = `<span class="status-tag st-ok">已写入</span> `
+            + `共 <b class="num">${Number(cr.slots_written) || 0}</b> 个 15 min 槽位 · `
+            + `操作人 <b>${esc(String(cr.actor || ""))}</b>`;
+          toast("排班/检修覆盖已写入信念库", "ok");
+        } catch (ce) {
+          confirmBtn.disabled = false;
+          toast("确认写入失败：" + (ce.message || "未知错误"), "err");
+        }
+      });
+    } catch (e) {
+      box.textContent = "解析失败：" + (e.message || "未知错误");
+    } finally {
+      ovrParseBtn.disabled = false;
     }
   });
 
@@ -2679,18 +2738,35 @@ function renderSizingAndBilling(root) {
         demand_mode: $("#v31-mode", root).value,
         optimize_demand: $("#v31-bill-md", root).checked,
       });
+      const cb = r.cash_bill || null;
+      const pe = r.project_economics || null;
+      const cashBalanced = cb ? cb.cash_balanced : r.balanced;
+      const cashErr = cb ? cb.cash_reconciliation_error_yuan : r.reconciliation_error_yuan;
+      const cashSaving = cb?.cash_saving_yuan ?? r.bill_saving_yuan;
+      const netEcon = pe?.net_economic_saving_yuan;
+      const calAgingText = pe ? (pe.calendar_aging_included ? "是" : "否") : "否";
+      const warnings = Array.isArray(r.incomplete_day_warnings) ? r.incomplete_day_warnings : [];
+      const warnHtml = warnings.length
+        ? `<div style="margin-bottom:10px;padding:8px 10px;border:1px solid #d97706;border-radius:8px;`
+          + `background:rgba(217,119,6,0.12);color:var(--text-1);font-size:12px;">`
+          + `<b>数据不完整告警：</b>${warnings.map((w) => esc(String(w))).join("；")}</div>`
+        : "";
       badge.style.display = "inline-flex";
-      badge.className = "status-tag " + (r.balanced ? "st-ok" : "st-danger");
-      badge.textContent = r.balanced ? `守恒校验通过 · 残差 ¥${r.reconciliation_error_yuan}` : `校验异常 · 残差 ¥${r.reconciliation_error_yuan}`;
-      out.innerHTML = `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(135px,1fr));gap:8px;margin-bottom:10px;">`
+      badge.className = "status-tag " + (cashBalanced ? "st-ok" : "st-danger");
+      badge.textContent = cashBalanced
+        ? `现金账单守恒通过 · 残差 ¥${cashErr}`
+        : `校验异常 · 残差 ¥${cashErr}`;
+      out.innerHTML = warnHtml
+        + `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px;margin-bottom:10px;">`
         + `<div><span style="color:var(--text-3);">无储能总账单</span><br><b class="num">${fmtY(r.no_storage_total_yuan)}</b></div>`
         + `<div><span style="color:var(--text-3);">含储能总成本</span><br><b class="num">${fmtY(r.with_storage_total_yuan)}</b></div>`
-        + `<div><span style="color:var(--text-3);">本月净节省</span><br><b class="num" style="color:var(--accent);">${fmtY(r.bill_saving_yuan)}</b></div>`
+        + `<div><span style="color:var(--text-3);">现金账单节省（不含电池折旧）</span><br><b class="num" style="color:var(--accent);">${fmtY(cashSaving)}</b></div>`
+        + `<div><span style="color:var(--text-3);">项目经济净收益（含电池折旧）</span><br><b class="num">${netEcon !== undefined ? fmtY(netEcon) : "—"}</b></div>`
         + `<div><span style="color:var(--text-3);">度电节省</span><br><b class="num">${fmtY(r.energy_saving_yuan)}</b></div>`
         + `<div><span style="color:var(--text-3);">基本电费节省</span><br><b class="num">${fmtY(r.basic_charge_saving_yuan)}</b></div>`
         + `<div><span style="color:var(--text-3);">月峰(前 → 后)</span><br><b class="num">${r.no_storage_peak_kw} → ${r.with_storage_peak_kw} kW</b></div>`
         + `</div>`
-        + `<div style="font-size:12px;color:var(--text-3);">分时购电(kWh)：尖 ${r.period_energy_kwh["尖"]} / 峰 ${r.period_energy_kwh["峰"]} / 平 ${r.period_energy_kwh["平"]} / 谷 ${r.period_energy_kwh["谷"]} · 衰减计提 ${fmtY(r.degradation_cost_yuan)} · 核算天数 ${r.days_count}</div>`;
+        + `<div style="font-size:12px;color:var(--text-3);">分时购电(kWh)：尖 ${r.period_energy_kwh["尖"]} / 峰 ${r.period_energy_kwh["峰"]} / 平 ${r.period_energy_kwh["平"]} / 谷 ${r.period_energy_kwh["谷"]} · 电池折旧计提 ${fmtY(r.degradation_cost_yuan)} · 含日历老化：${calAgingText} · 核算天数 ${r.days_count}</div>`;
       toast("月度对账单核算完成", "ok");
     } catch (e) {
       out.textContent = "对账失败：" + (e.message || "未知错误");

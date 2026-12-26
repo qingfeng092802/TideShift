@@ -344,3 +344,62 @@ def test_priority_stack_dual_gate_zero_web_deps_and_p99_latency():
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_sunspec_fc3_fc16_block_io_and_roundtrip_budget():
+    """B4-07：SunSpec FC3 块读 + FC16 块写稳态单拍总往返 <= 4 次，且末条写为 StorCtl_Mod。"""
+    sim = HILBessModbusSimulator(rated_power_kw=1000.0, capacity_kwh=2000.0, initial_soc=0.60)
+    ctl_addr = sim._p124("StorCtl_Mod")
+
+    class _CountingClient:
+        def __init__(self, inner, *, support_fc16=True):
+            self._inner = inner
+            self._support_fc16 = support_fc16
+            self.ops = []
+            if support_fc16:
+                self.write_registers = self._write_registers
+
+        def read_holding_registers(self, address, count=1, slave=1, device_id=None):
+            self.ops.append(("fc3", address, count))
+            return self._inner.read_holding_registers(address, count=count, slave=slave, device_id=device_id)
+
+        def write_register(self, address, value, slave=1, device_id=None):
+            self.ops.append(("fc6", address, value))
+            return self._inner.write_register(address, value, slave=slave, device_id=device_id)
+
+        def _write_registers(self, address, values, slave=1, device_id=None):
+            self.ops.append(("fc16", address, list(values)))
+            return self._inner.write_registers(address, values, slave=slave, device_id=device_id)
+
+    cli = _CountingClient(sim, support_fc16=True)
+    adapter = SunSpecModbusAdapter(cli, write_enabled=True)
+    adapter.ensure_discovered()
+
+    # 第 1 拍（idle）：1 次 FC3 + 1 次 FC16 + 1 次 FC6 = 3 次往返 <= 4
+    cli.ops.clear()
+    r1 = adapter.apply_setpoint_nonblocking(400.0, dry_run=False, ramp_s=2, revert_timeout_s=30)
+    assert r1.written is True
+    assert len(cli.ops) <= 4, f"tick 1 ops too many: {cli.ops}"
+    assert any(op[0] == "fc16" for op in cli.ops)
+    writes_1 = [op for op in cli.ops if op[0] in ("fc6", "fc16")]
+    assert writes_1[-1] == ("fc6", ctl_addr, 2)
+
+    # 第 2 拍（带上一拍回读核验）：复用状态与 SF，仍仅 3 次往返 <= 4
+    sim.step(1.0)
+    cli.ops.clear()
+    r2 = adapter.apply_setpoint_nonblocking(350.0, dry_run=False, ramp_s=2, revert_timeout_s=30)
+    assert r2.written is True and r2.verify_status == "ok"
+    assert len(cli.ops) <= 4, f"tick 2 ops too many: {cli.ops}"
+    writes_2 = [op for op in cli.ops if op[0] in ("fc6", "fc16")]
+    assert writes_2[-1] == ("fc6", ctl_addr, 2)
+
+    # 不支持 write_registers 时优雅回退逐寄存器写，且末条写仍为 StorCtl_Mod
+    cli_fb = _CountingClient(sim, support_fc16=False)
+    adapter_fb = SunSpecModbusAdapter(cli_fb, write_enabled=True)
+    adapter_fb.ensure_discovered()
+    cli_fb.ops.clear()
+    r_fb = adapter_fb.apply_setpoint_nonblocking(200.0, dry_run=False, ramp_s=1, revert_timeout_s=30)
+    assert r_fb.written is True
+    writes_fb = [op for op in cli_fb.ops if op[0] == "fc6"]
+    assert len(writes_fb) == 6
+    assert writes_fb[-1] == ("fc6", ctl_addr, 2)

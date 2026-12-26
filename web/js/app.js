@@ -720,7 +720,7 @@ window.__showLogin = function () {
       const r = await fetch("/api/auth/login", {
         method: "POST",
         credentials: "same-origin",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "X-Auth-Mode": "cookie" },
         body: JSON.stringify({ username: u, password: p }),
       });
       const d = await r.json();

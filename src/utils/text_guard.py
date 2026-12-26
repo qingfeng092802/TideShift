@@ -69,3 +69,71 @@ def guard_ai_output(text: str, *, max_html_stripped_len: int = 2000) -> str:
     if _HTML_DOC_RE.search(out):
         out = strip_html_tags(out, max_len=max_html_stripped_len)
     return fix_sign_contradictions(out)
+
+
+_POTENTIAL_TAG_START_RE = re.compile(r"^<(?:!|/?[a-zA-Z])")
+_DROP_OPEN_TAG_RE = re.compile(r"^<\s*(script|style)\b", re.IGNORECASE)
+_SELF_CLOSE_RE = re.compile(r"/\s*>$")
+
+
+class StreamingHtmlSanitizer:
+    """流式 SSE 增量 HTML/脚本过滤器（防跨 chunk 截断标签穿透）。"""
+
+    def __init__(self) -> None:
+        self._buf: str = ""
+        self._drop_tag: str = ""
+
+    def feed(self, chunk: str) -> str:
+        if not chunk:
+            return ""
+        self._buf += str(chunk)
+        out: list[str] = []
+        while self._buf:
+            if self._drop_tag:
+                close_pat = re.compile(rf"</\s*{self._drop_tag}\s*>", re.IGNORECASE)
+                m = close_pat.search(self._buf)
+                if m is None:
+                    keep = len(f"</{self._drop_tag}>") + 4
+                    self._buf = self._buf[-keep:] if len(self._buf) > keep else self._buf
+                    break
+                self._buf = self._buf[m.end():]
+                self._drop_tag = ""
+                continue
+
+            lt = self._buf.find("<")
+            if lt < 0:
+                out.append(self._buf)
+                self._buf = ""
+                break
+            if lt > 0:
+                out.append(self._buf[:lt])
+                self._buf = self._buf[lt:]
+
+            # 区分普通数学小于号（如 "< 45"）与潜在 HTML/脚本标签前缀
+            if len(self._buf) >= 2 and not _POTENTIAL_TAG_START_RE.match(self._buf):
+                out.append("<")
+                self._buf = self._buf[1:]
+                continue
+
+            gt = self._buf.find(">")
+            if gt < 0:
+                # 标签尚未闭合，暂存缓冲等待后续 chunk
+                break
+
+            tag = self._buf[: gt + 1]
+            self._buf = self._buf[gt + 1 :]
+            m_open = _DROP_OPEN_TAG_RE.match(tag)
+            if m_open and not _SELF_CLOSE_RE.search(tag):
+                self._drop_tag = m_open.group(1).lower()
+        return "".join(out)
+
+    def flush(self) -> str:
+        if self._drop_tag:
+            self._buf = ""
+            self._drop_tag = ""
+            return ""
+        rem = self._buf
+        self._buf = ""
+        if rem and (rem == "<" or _POTENTIAL_TAG_START_RE.match(rem)):
+            return ""
+        return rem
