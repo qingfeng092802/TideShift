@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from typing import Optional
+from urllib.parse import urlparse
 
 from src.utils.config import active_config
 from src.utils.logger import get_logger
@@ -13,6 +15,42 @@ _log = get_logger("server")
 
 # /api/* 统一 JWT 认证（静态资源与登录、系统信息、存活/就绪探针豁免）
 _AUTH_EXEMPT = {"/api/auth/login", "/api/system-info", "/api/healthz", "/api/readyz"}
+_CSRF_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+
+
+def _normalize_netloc(scheme: str, netloc: str) -> str:
+    n = (netloc or "").strip().lower()
+    if scheme == "http" and n.endswith(":80"):
+        return n[:-3]
+    if scheme == "https" and n.endswith(":443"):
+        return n[:-4]
+    return n
+
+
+def is_same_origin_request(request) -> bool:
+    """校验 Cookie 写请求的 Origin / Referer 是否与当前 Host 同源（防 CSRF）。"""
+    host = (request.headers.get("host") or "").strip().lower()
+    if not host:
+        return False
+    origin = (request.headers.get("origin") or "").strip()
+    if origin:
+        if origin.lower() == "null":
+            return False
+        parsed = urlparse(origin)
+        if not parsed.scheme or not parsed.netloc:
+            return False
+        return _normalize_netloc(parsed.scheme.lower(), parsed.netloc) == _normalize_netloc(
+            parsed.scheme.lower(), host
+        )
+    referer = (request.headers.get("referer") or "").strip()
+    if referer:
+        parsed = urlparse(referer)
+        if not parsed.scheme or not parsed.netloc:
+            return False
+        return _normalize_netloc(parsed.scheme.lower(), parsed.netloc) == _normalize_netloc(
+            parsed.scheme.lower(), host
+        )
+    return False
 # must_change=true 期间仅放行改密接口（此前只回传标志不做拦截，默认口令可直调全部 /api/*）
 _MUST_CHANGE_ALLOW = {"/api/auth/change-password", "/api/auth/logout"}
 # 自动文档路径——它们不在 /api/* 前缀下，必须显式纳入鉴权判定，否则未认证
@@ -59,6 +97,25 @@ _LOGIN_BASE_LOCK_S = 30
 _LOGIN_MAX_LOCK_S = 900
 _LOGIN_MAX_ENTRIES = 10000       # 常规上限：超出时淘汰已过期条目
 _LOGIN_HARD_MAX_ENTRIES = 20000  # 硬上限：全是未过期锁定时拒绝新 key，绝不淘汰锁定
+_STATE_STORE_CACHE = None
+_STATE_STORE_INIT_DONE = False
+
+
+def _get_external_login_store():
+    """仅当配置 REDIS_URL 时启用共享 StateStore，否则返回 None 走本机加固内存表。"""
+    global _STATE_STORE_CACHE, _STATE_STORE_INIT_DONE
+    if _STATE_STORE_INIT_DONE:
+        return _STATE_STORE_CACHE
+    _STATE_STORE_INIT_DONE = True
+    if not os.getenv("REDIS_URL", "").strip():
+        return None
+    try:
+        from src.services.state_store import build_state_store
+        _STATE_STORE_CACHE = build_state_store()
+    except Exception as exc:
+        _log.warning("REDIS_URL 初始化失败，登录限流降级为进程内加固表：%s", exc)
+        _STATE_STORE_CACHE = None
+    return _STATE_STORE_CACHE
 
 
 def _login_gate_key(ip: str, username: str) -> str:
@@ -67,6 +124,17 @@ def _login_gate_key(ip: str, username: str) -> str:
 
 def _login_rate_limited(key: str) -> Optional[int]:
     """返回剩余锁定秒数；未锁定返回 None。"""
+    ext = _get_external_login_store()
+    if ext is not None:
+        try:
+            raw_until = ext.get(f"login:lock:{key}")
+            if raw_until is not None:
+                until_f = float(raw_until)
+                if time.time() < until_f:
+                    return int(until_f - time.time()) + 1
+            return None
+        except Exception as exc:
+            _log.warning("外部 StateStore 读取登录锁失败，回退进程内表：%s", exc)
     with _LOGIN_LOCK:
         until = _LOGIN_LOCKED_UNTIL.get(key)
         if until and time.time() < until:
@@ -81,19 +149,7 @@ def _login_entry_evictable(key: str, now: float) -> bool:
 
 
 def _login_prune_over_cap(now: float) -> None:
-    """把两个字典压回常规上限内——**只淘汰已过期的条目，绝不淘汰生效中的锁定**。
-
-    此前的淘汰是纯插入序 FIFO（`pop(next(iter(d)))`），存在一条真实的锁定绕过链：
-    攻击者用 1 个 IP 轮换海量不同 username 打 /api/auth/login，每个 key 失败 5 次
-    即写入锁定记录；灌满 10000 条后 FIFO 会把**最旧的**条目挤出去——而 admin 的
-    锁定记录恰好最旧，于是"已锁定"被洗成"未锁定"，限流形同虚设（配合 PBKDF2
-    的百毫秒级成本，等于把爆破重新打开）。
-
-    锁定是安全状态，不能因为表满而被丢弃。规则改为：
-      1) 先淘汰锁定窗口已结束的条目（它们本来就会被 sweeper 清掉）；
-      2) 仍超限则不淘汰，由 `_login_record_fail` 拒绝为新 key 记账；
-      3) `_LOGIN_HARD_MAX_ENTRIES` 是内存硬兜底，同样表现为"拒新 key"而非"丢锁定"。
-    """
+    """把两个字典压回常规上限内——**只淘汰已过期的条目，绝不淘汰生效中的锁定**。"""
     for d in (_LOGIN_FAILS, _LOGIN_LOCKED_UNTIL):
         while len(d) > _LOGIN_MAX_ENTRIES:
             victim = next((k for k in d if _login_entry_evictable(k, now)), None)
@@ -103,12 +159,21 @@ def _login_prune_over_cap(now: float) -> None:
 
 
 def _login_record_fail(key: str):
+    ext = _get_external_login_store()
+    if ext is not None:
+        try:
+            fails = ext.incr_with_window(f"login:fail:{key}", window_s=_LOGIN_MAX_LOCK_S)
+            if fails >= _LOGIN_MAX_FAILS:
+                lock_s = min(_LOGIN_BASE_LOCK_S * (2 ** (fails - _LOGIN_MAX_FAILS)), _LOGIN_MAX_LOCK_S)
+                ext.set(f"login:lock:{key}", str(time.time() + lock_s), ttl_s=lock_s)
+                _log.warning("登录失败过多，已锁定 %ss（共享存储）：ip/账号=%s（第 %d 次失败）", lock_s, key, fails)
+            return
+        except Exception as exc:
+            _log.warning("外部 StateStore 写入登录失败记录异常，回退进程内表：%s", exc)
     with _LOGIN_LOCK:
         now = time.time()
         _login_prune_over_cap(now)  # 先腾出已过期的位置
         if key not in _LOGIN_FAILS and len(_LOGIN_FAILS) >= _LOGIN_HARD_MAX_ENTRIES:
-            # 表里全是生效中的锁定且已达硬上限：宁可不为新 key 记账，也不淘汰锁定。
-            # 达到这个状态需要攻击者先制造 2 万条真实锁定（≈10 万次 PBKDF2 校验）。
             _log.warning("登录失败表已达硬上限 %d 且无可淘汰的过期条目，"
                          "本轮不为新 key 记账（锁定记录优先保留）：%s",
                          _LOGIN_HARD_MAX_ENTRIES, key)
@@ -144,6 +209,13 @@ def _login_sweeper_loop():
 
 
 def _login_record_success(key: str):
+    ext = _get_external_login_store()
+    if ext is not None:
+        try:
+            ext.delete(f"login:fail:{key}")
+            ext.delete(f"login:lock:{key}")
+        except Exception as exc:
+            _log.warning("外部 StateStore 清理登录锁异常：%s", exc)
     with _LOGIN_LOCK:
         _LOGIN_FAILS.pop(key, None)
         _LOGIN_FAIL_STAMPS.pop(key, None)

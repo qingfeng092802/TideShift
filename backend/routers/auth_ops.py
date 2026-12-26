@@ -66,17 +66,37 @@ def build_router(srv: Any) -> APIRouter:
             "tv": srv.AUTH.token_version_of(req.username) or 1,
             "ua_fp": srv.auth_mod.ua_fingerprint(request.headers.get("user-agent", "")),
         })
-        return {"ok": True, "token": token, "expires_in": 12 * 3600,
-                "must_change": srv._user_must_change(req.username),
-                "username": req.username, "role": role}
+        resp = JSONResponse({
+            "ok": True, "token": token, "expires_in": 12 * 3600,
+            "must_change": srv._user_must_change(req.username),
+            "username": req.username, "role": role,
+        })
+        resp.set_cookie(
+            key=srv.auth_mod.SESSION_COOKIE_NAME,
+            value=token,
+            max_age=12 * 3600,
+            httponly=True,
+            samesite="lax",
+            secure=srv.auth_mod.cookie_secure_from_env(),
+            path="/",
+        )
+        return resp
 
 
     @router.post("/api/auth/logout")
     def auth_logout(request: Request):
-        """主动登出：递增当前用户 token_version，立即吊销此前签发的 JWT。"""
+        """主动登出：递增当前用户 token_version 并清理会话 Cookie。"""
         target_user = str(getattr(request.state, "user", "") or srv.AUTH.username)
         srv.AUTH.bump_token_version(target_user)
-        return {"ok": True, "msg": "已退出登录"}
+        resp = JSONResponse({"ok": True, "msg": "已退出登录"})
+        resp.delete_cookie(
+            key=srv.auth_mod.SESSION_COOKIE_NAME,
+            path="/",
+            samesite="lax",
+            httponly=True,
+            secure=srv.auth_mod.cookie_secure_from_env(),
+        )
+        return resp
 
 
     @router.post("/api/auth/change-password")

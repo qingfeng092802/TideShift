@@ -120,3 +120,50 @@ def test_iec104_ocpp_and_openadr_security():
 
     with pytest.raises(ValueError, match="XXE"):
         parse_openadr_event('<!DOCTYPE foo [<!ENTITY x "bar">]><r>&x;</r>')
+
+
+class _ErrorResp:
+    def isError(self):
+        return True
+
+
+class _FailingModbusClient(_FakeModbusClient):
+    def __init__(self, regs, fail_at_addr=None):
+        super().__init__(regs)
+        self.fail_at_addr = fail_at_addr
+
+    def read_holding_registers(self, address, count=1, slave=1):
+        if self.fail_at_addr is None or address == self.fail_at_addr:
+            return _ErrorResp()
+        return super().read_holding_registers(address, count=count, slave=slave)
+
+
+def test_modbus_watchdog_disconnect_expiry_and_ttl_guard():
+    # 1) 读寄存器失败时不得刷新看门狗心跳
+    fail_cli = _FailingModbusClient({100: 600, 101: 300, 102: 280, 103: 900, 104: 0}, fail_at_addr=103)
+    mb_fail = ModbusTCPAdapter(CONFIG.battery, client=fail_cli, write_enabled=True)
+    mb_fail._last_hb -= 120.0
+    age_before = mb_fail.heartbeat()
+    with pytest.raises(RuntimeError, match="Modbus 读取失败"):
+        mb_fail.read_telemetry("s1")
+    assert mb_fail.heartbeat() >= age_before
+
+    # 2) 心跳超期（兼容默认 watchdog_timeout_s=60.0）时必须 100% 拒绝下发写寄存器
+    ok_cli = _FakeModbusClient({100: 600, 101: 300, 102: 280, 103: 900, 104: 0})
+    mb_exp = ModbusTCPAdapter(CONFIG.battery, client=ok_cli, write_enabled=True)
+    assert mb_exp.interlock_cfg.watchdog_timeout_s == pytest.approx(60.0)
+    mb_exp._last_hb -= 75.0
+    res_exp = mb_exp.write_power_setpoint("s1", 300.0, actor="ops-1", ttl_s=120, dry_run=False)
+    assert res_exp.written is False
+    assert res_exp.applied_kw == 0.0
+    assert len(ok_cli.writes) == 0
+    assert any("看门狗" in r and "ops-1" in r for r in res_exp.interlock_reasons)
+
+    # 3) ttl_s <= 0 或布尔值必须拒绝写入
+    mb_ttl = ModbusTCPAdapter(CONFIG.battery, client=ok_cli, write_enabled=True)
+    for bad_ttl in (0, -10, False):
+        res_bad = mb_ttl.write_power_setpoint("s1", 300.0, actor="ops-2", ttl_s=bad_ttl, dry_run=False)  # type: ignore[arg-type]
+        assert res_bad.written is False
+        assert res_bad.applied_kw == 0.0
+        assert any("TTL" in r and "ops-2" in r for r in res_bad.interlock_reasons)
+    assert len(ok_cli.writes) == 0

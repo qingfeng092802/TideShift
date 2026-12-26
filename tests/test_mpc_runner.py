@@ -93,6 +93,95 @@ def test_mpc_bms_thermal_derating_clamp():
     # 50℃ 位于 [45, 55] 正中 → 限流 50% (500 kW)
     clamped = runner._clamp_by_safety(900.0, soc=0.6, temp_c=50.0)
     assert clamped == pytest.approx(500.0, abs=1e-6)
-    # 56℃ ≥ 55℃ → 强制停机 0 kW
+    # 56℃ >= 55℃ -> 强制停机 0 kW
     stopped = runner._clamp_by_safety(900.0, soc=0.6, temp_c=56.0)
     assert stopped == pytest.approx(0.0, abs=1e-6)
+
+
+def test_mpc_zero_future_leakage_multiday_soc_and_five_strategies():
+    """零泄漏硬断言 + 跨午夜 SOC 连续传递 + 5 策略对照 + ComStock 因果需量峰值。"""
+    from src.engine.mpc_runner import compare_five_strategies
+
+    df = load_load_data()
+    all_dates = sorted(df["timestamp"].dt.date.unique())[:2]
+    two_days = df[df["timestamp"].dt.date.isin(all_dates)].sort_values("timestamp")
+    ts = pd.DatetimeIndex(two_days["timestamp"]).to_pydatetime().tolist()
+    prices = two_days["price_yuan_per_kwh"].to_numpy(dtype=float)
+    amb = two_days["ambient_temp_c"].to_numpy(dtype=float)
+    loads = two_days["load_kw"].to_numpy(dtype=float)
+
+    t0_idx = 104  # 跨午夜进入第 2 天
+    perturbed = loads.copy()
+    perturbed[t0_idx + 1 :] = loads[t0_idx + 1 :] * 10.0 + 5000.0
+
+    # 只截取 116 步加速并验证未来扰动不影响 <= t0_idx 的任何决策
+    sl = slice(0, 116)
+    mpc_cfg = MPCConfig(horizon_steps=16, terminal_soc_mode="target", optimize_demand=True, mode="shadow")
+    base_res = MPCRunner(CONFIG, mpc_cfg).run_backtest(
+        timestamps=ts[sl], prices=prices[sl], ambients=amb[sl], actual_loads=loads[sl],
+        oracle_mode=False, compute_attribution=False,
+    )
+    pert_res = MPCRunner(CONFIG, mpc_cfg).run_backtest(
+        timestamps=ts[sl], prices=prices[sl], ambients=amb[sl], actual_loads=perturbed[sl],
+        oracle_mode=False, compute_attribution=False,
+    )
+    for t in range(t0_idx + 1):
+        assert base_res.records[t].planned_p_kw == pert_res.records[t].planned_p_kw
+        assert base_res.records[t].executed_p_kw == pert_res.records[t].executed_p_kw
+
+    # 跨午夜 SOC 连续传递，无每日重置
+    assert base_res.records[96].soc_before == pytest.approx(base_res.records[95].soc_after, abs=1e-6)
+
+    # 5 策略对照表齐备
+    day_ts, day_p, day_a, day_l = _day_series()
+    five = compare_five_strategies(
+        cfg=CONFIG, timestamps=day_ts[:24], prices=day_p[:24], ambients=day_a[:24],
+        actual_loads=day_l[:24], horizon_steps=8,
+    )
+    assert set(five.keys()) == {"No-BESS", "Rule-TOU", "Rule-PeakShave", "MPC-Forecast", "MPC-Oracle"}
+
+    # ComStock 基准显式标注 source_mode 且无全天峰值前瞻
+    from evals.benchmarks.comstock_benchmark import run_benchmark
+
+    rep = run_benchmark(max_days=1)
+    assert rep["source_mode"] == "SIMULATED_DEMO"
+    if rep["days"]:
+        d0 = rep["days"][0]
+        assert "causal_demand_cap_kw" in d0
+        assert d0["causal_demand_cap_kw"] == pytest.approx(CONFIG.demand.contract_demand_kw)
+
+
+def test_mpc_infeasible_and_timeout_fallback_to_rule_peak_shave():
+    """INFEASIBLE 或超时且无历史计划时，平滑降级至 Rule-PeakShave 并标记 fallback_used=True。"""
+
+    class InfeasibleOpt:
+        def __init__(self, _cfg):
+            pass
+
+        def optimize(self, **_kw):
+            raise ValueError("MILP 求解结果不可行（Infeasible）")
+
+    class TimeoutOpt:
+        def __init__(self, _cfg):
+            pass
+
+        def optimize(self, **_kw):
+            raise TimeoutError("HiGHS kTimeLimit reached")
+
+    snap = TelemetrySnapshot(
+        timestamp=pd.Timestamp("2024-07-30 14:00"),
+        soc=0.60,
+        battery_temp_c=30.0,
+        ambient_temp_c=32.0,
+        measured_load_kw=1500.0,
+        month_to_date_peak_kw=1200.0,
+    )
+    for cls in (InfeasibleOpt, TimeoutOpt):
+        runner = MPCRunner(CONFIG, MPCConfig(horizon_steps=8), optimizer_factory=cls)
+        p_plan, p_exec, _ms, fb = runner.step(
+            snap, np.full(8, 1.2), np.full(8, 32.0), np.full(8, 1500.0)
+        )
+        assert fb is True
+        assert runner.last_fallback_strategy == "Rule-PeakShave"
+        assert p_plan == pytest.approx(300.0, abs=1e-6)
+        assert p_exec == pytest.approx(300.0, abs=1e-6)

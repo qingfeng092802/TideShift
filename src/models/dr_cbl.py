@@ -164,9 +164,15 @@ def settle_dr_cbl(
     dt_hours: float,
     dr_type: str = "peak_shaving",
     min_delivery_ratio: float = 0.80,
+    max_settlement_ratio: float = 1.20,
     penalty_per_kwh: float = 0.0,
 ) -> CBLSettlement:
-    """按 CBL 净负荷差核算响应量、补贴、履约达标率与欠发罚金。"""
+    """按 CBL 净负荷差核算响应量、补贴、履约达标率与欠发罚金。
+
+    说明：
+    - 响应窗口内允许各时段正负响应互相抵消后再汇总，避免逐槽 `max(0, ...)` 截断高估有效响应量；
+    - 实得补贴电量按 `max_settlement_ratio`（默认 120%）封顶，超额部分不额外计发补贴。
+    """
     idx = np.asarray(dr_indices, dtype=int)
     cbl_w = np.asarray(cbl_kw, dtype=float)[idx]
     load_w = np.asarray(load_kw, dtype=float)[idx]
@@ -175,17 +181,22 @@ def settle_dr_cbl(
     # 电网侧净负荷 = 实际用户负荷 - 储能放电（充电为负，自动增加净负荷）
     net_load_w = load_w - pwr_w
     if dr_type == "valley_filling":
-        resp_kw = np.maximum(0.0, net_load_w - cbl_w)
+        raw_resp_kw = net_load_w - cbl_w
     else:
-        resp_kw = np.maximum(0.0, cbl_w - net_load_w)
+        raw_resp_kw = cbl_w - net_load_w
 
-    resp_p_avg = float(np.mean(resp_kw)) if len(resp_kw) else 0.0
-    resp_e = float(np.sum(resp_kw) * dt_hours)
+    resp_p_avg = max(0.0, float(np.mean(raw_resp_kw))) if len(raw_resp_kw) else 0.0
+    resp_e = max(0.0, float(np.sum(raw_resp_kw) * dt_hours))
     target_e = max(0.0, float(target_reduction_kw) * len(idx) * dt_hours)
     ratio = (resp_e / target_e) if target_e > 1e-9 else 0.0
     passed = bool(ratio >= min_delivery_ratio - 1e-9)
 
-    subsidy = (resp_e * float(subsidy_per_kwh)) if passed else 0.0
+    billable_e = (
+        min(resp_e, float(max_settlement_ratio) * target_e)
+        if max_settlement_ratio > 0.0 and target_e > 1e-9
+        else resp_e
+    )
+    subsidy = (billable_e * float(subsidy_per_kwh)) if passed else 0.0
     shortfall = max(0.0, min_delivery_ratio * target_e - resp_e)
     penalty = shortfall * max(0.0, float(penalty_per_kwh))
 

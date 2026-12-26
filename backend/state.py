@@ -5,6 +5,7 @@ import contextvars
 import hashlib
 import json
 import os
+import tempfile
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -82,13 +83,40 @@ _USER_CONFIG_KEYS = [
 ]
 
 
-def _user_config_path() -> str:
-    return os.path.join(ROOT, "config", "user_config.json")
+def _user_config_path(sub: str = "") -> str:
+    """按 ENERGY_CONFIG_DIR 与用户 sub 隔离参数持久化路径（admin/空 sub 沿用 user_config.json）。"""
+    override = (os.environ.get("ENERGY_CONFIG_DIR") or "").strip()
+    cfg_dir = override if override else os.path.join(ROOT, "config")
+    if not sub or sub == "admin":
+        return os.path.join(cfg_dir, "user_config.json")
+    h = hashlib.sha256(sub.encode("utf-8")).hexdigest()[:12]
+    return os.path.join(cfg_dir, f"user_config_{h}.json")
 
 
-def _load_persisted_user_config() -> dict:
-    """加载并校验 config/user_config.json（若存在），使重启恢复名副其实。"""
-    path = _user_config_path()
+def _save_persisted_user_config(cfg: dict, sub: str = "") -> str:
+    """使用同目录临时文件 + os.replace() 原子写入用户参数配置。"""
+    path = _user_config_path(sub)
+    cfg_dir = os.path.dirname(os.path.abspath(path))
+    os.makedirs(cfg_dir, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".user_config.", suffix=".tmp", dir=cfg_dir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+    return path
+
+
+def _load_persisted_user_config(sub: str = "") -> dict:
+    """加载并校验持久化用户配置（按 ENERGY_CONFIG_DIR 与 sub 隔离）。"""
+    path = _user_config_path(sub)
     if not os.path.exists(path):
         return {}
     try:
@@ -346,7 +374,7 @@ MODEL_CALIBER_VERSION = 2
 
 
 def _apply_persisted_user_config(s: AppState) -> None:
-    saved = _load_persisted_user_config()
+    saved = _load_persisted_user_config(s.user_sub)
     if saved:
         with s.lock:
             s.params.update(saved)

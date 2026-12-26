@@ -29,6 +29,20 @@ jobs:
       - run: pip install -r requirements.lock
       - run: pytest            # pytest.ini 默认 -m "not slow"
 
+  production-gates:
+    # 生产化核心门禁：安全联锁、双账本、去泄漏回测、SunSpec/HIL、Phase 3 规则与快速 Soak
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: pip install -r requirements.lock
+      - run: pytest tests/test_production_hardening.py tests/test_sunspec_hil_edge.py tests/test_phase3_production_readiness.py tests/test_billing_reconciler.py tests/test_mpc_runner.py
+      - run: python tests/soak/run_72h_soak.py --fast-ci
+
   repro-tests:
     # PR 通道里的"物理常数 / 求解器版本回归"（P1.8，审查报告 3.6）。
     # 为什么不能只靠 fast-tests：`pytest.ini` 的 `addopts = -m "not slow"`

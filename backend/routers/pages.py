@@ -93,7 +93,7 @@ def build_router(srv: Any) -> APIRouter:
 
 
     @router.post("/api/solve", dependencies=[Depends(srv.require_permission("trigger_solve"))])
-    def solve(req: SolveReq):
+    def solve(req: SolveReq, request: Request):
         s = srv._sess()
         with s.lock:
             if req.date:
@@ -104,7 +104,8 @@ def build_router(srv: Any) -> APIRouter:
                         f"当前数据集不含日期 {req.date}（可用范围 {dates[0]} ~ {dates[-1]}）",
                     )
                 s.selected_date = req.date
-        return srv.start_solve(force_recompute=req.force)
+        actor = str(getattr(request.state, "user", "session"))
+        return srv.start_solve(force_recompute=req.force, actor=actor)
 
 
     @router.get("/api/progress", dependencies=[Depends(srv.require_permission("read_dashboard"))])

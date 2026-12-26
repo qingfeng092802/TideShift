@@ -48,6 +48,7 @@ class BasicCharge:
     band_kw: float            # 触发加价的阈值 = 105%×核定值；非合同制为 nan
     over_band_kw: float       # 超过阈值的千瓦数
     charge_yuan: float
+    discount_applied: bool = False  # 是否触发 526 号文月每 kVA >= 260 kWh 需量电价 9 折
 
 
 def effective_contract_kw(cfg: DemandTariffConfig) -> float:
@@ -60,30 +61,42 @@ def basic_charge(peak_kw: float, *, cfg: DemandTariffConfig,
                  monthly_energy_kwh: Optional[float] = None) -> BasicCharge:
     """按计费方式算一个月的基本电费。
 
-    `monthly_energy_kwh` 只用于 `mode="none"` 时保持字段一致，不参与任何计费。
+    若传入 `monthly_energy_kwh` 且开启 `cfg.enable_526_discount`，按发改价格〔2023〕526 号文：
+    当月每千伏安用电量达到 `cfg.high_load_factor_kwh_per_kva`（默认 260 kWh）及以上时，
+    按需量计费（`contract` / `actual`）的需量电价执行 9 折优惠。
     落不到任何一种计费方式一律抛错，不静默按 0 元——那是本仓库对"改漏了"的固定态度。
     """
     p_kw = cfg.demand_price_yuan_per_kw_month
     p_kva = cfg.capacity_price_yuan_per_kva_month
+    discount_applied = False
+    if (
+        cfg.mode in ("contract", "actual")
+        and cfg.enable_526_discount
+        and monthly_energy_kwh is not None
+        and cfg.transformer_kva > 0.0
+        and (float(monthly_energy_kwh) / cfg.transformer_kva) >= cfg.high_load_factor_kwh_per_kva - 1e-9
+    ):
+        p_kw = p_kw * cfg.high_load_factor_discount
+        discount_applied = True
 
     if cfg.mode == "none":
-        return BasicCharge(cfg.mode, peak_kw, math.nan, math.nan, 0.0, 0.0)
+        return BasicCharge(cfg.mode, peak_kw, math.nan, math.nan, 0.0, 0.0, False)
 
     if cfg.mode == "capacity":
         # 按变压器容量：与月峰无关，削峰一分省不下来（这就是"由用户选择"要比较的东西）
         return BasicCharge(cfg.mode, peak_kw, math.nan, math.nan, 0.0,
-                           cfg.transformer_kva * p_kva)
+                           cfg.transformer_kva * p_kva, False)
 
     if cfg.mode == "actual":
         # 按实际最大需量：线性，每一 kW 月峰都值钱。这是 2016 年之前的老口径。
-        return BasicCharge(cfg.mode, peak_kw, math.nan, math.nan, 0.0, peak_kw * p_kw)
+        return BasicCharge(cfg.mode, peak_kw, math.nan, math.nan, 0.0, peak_kw * p_kw, discount_applied)
 
     if cfg.mode == "contract":
         c = effective_contract_kw(cfg)
         band = cfg.over_contract_band * c
         over = max(0.0, peak_kw - band)
         charge = c * p_kw + cfg.over_band_price_multiplier * p_kw * over
-        return BasicCharge(cfg.mode, peak_kw, c, band, over, charge)
+        return BasicCharge(cfg.mode, peak_kw, c, band, over, charge, discount_applied)
 
     raise ValueError(f"未知的基本电价计费方式 mode={cfg.mode!r}，可选：{MODES}")
 
@@ -106,8 +119,9 @@ def grid_import_kw(
     *,
     pv_used_kw: Optional[Sequence[float] | np.ndarray] = None,
     deferrable_kw: Optional[Sequence[float] | np.ndarray] = None,
+    hvac_kw: Optional[Sequence[float] | np.ndarray] = None,
 ) -> np.ndarray:
-    """电网侧净取电功率 = 负荷 + 可平移负荷 + 充电 − 放电 − 光伏自用。
+    """电网侧净取电功率 = 负荷 + 可平移负荷 + HVAC 辅电 + 充电 − 放电 − 光伏自用。
 
     显式写上 `| np.ndarray`：调用方（`compare_modes`）传进来的是调度结果里的
     ndarray，而 mypy 不认为 ndarray 满足 `Sequence` 协议（缺 __getitem__ 重载），
@@ -117,6 +131,8 @@ def grid_import_kw(
            - np.asarray(discharge_kw, dtype=float))
     if deferrable_kw is not None:
         net = net + np.asarray(deferrable_kw, dtype=float)
+    if hvac_kw is not None:
+        net = net + np.asarray(hvac_kw, dtype=float)
     if pv_used_kw is not None:
         net = net - np.asarray(pv_used_kw, dtype=float)
     return net
@@ -181,9 +197,10 @@ def daily_provision_yuan(monthly_charge_yuan: float, days_in_billing_month: int)
 def aggregate(rows: Sequence[Dict]) -> Dict:
     """把逐日记录合成月度结论：月峰 = 各日峰值的最大值，"日峰值平均" = 各日峰值均值。
 
-    单独拆出来是因为整月复盘要在**分片进程**里跑：本机 HiGHS 连续求解到第 13 个模型时
-    抛过 `MemoryError: bad allocation`，一个进程吃下 30 天不可靠，所以逐日结果落盘、
-    最后由这里合并（`--emit` 负责落盘与续跑）。
+    单独拆出来是因为整月复盘要在**分片进程**里跑：本机 HiGHS 历史版本连续求解到第 13 个模型时
+    抛过 `MemoryError: bad allocation`（2026-12-26 复测 `highspy 1.15.1` 连续 200 次求解：
+    `mem_errors=0`, `total_s=31.14`, `p95=167.92ms`, `rss=106.18->111.82MB`，暂无需强制
+    Windows spawn 子进程池，仍保留分片落盘能力以便续跑）。
     """
     if not rows:
         raise ValueError("没有逐日记录可汇总")

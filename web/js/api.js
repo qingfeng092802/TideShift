@@ -129,12 +129,9 @@ function applyTextIcons(escaped) {
 }
 function iconize(s) { return applyTextIcons(esc(s)); }
 
-/* JWT 会话——token 存 localStorage，401 统一弹登录层 */
+/* 会话默认走 HttpOnly Cookie（same-origin）；此处仅保留历史遗留 localStorage 清理 */
 const AUTH_TOKEN_KEY = "jwt_token";
-function authHeaders() {
-  const t = localStorage.getItem(AUTH_TOKEN_KEY);
-  return t ? { "Authorization": "Bearer " + t } : {};
-}
+function authHeaders() { return {}; }
 function authLogout() { localStorage.removeItem(AUTH_TOKEN_KEY); }
 
 const _HTTP_STATUS_CN = {
@@ -202,7 +199,7 @@ function _format422Detail(detailList) {
 }
 async function _safeFetch(url, opts) {
   try {
-    return await fetch(url, opts);
+    return await fetch(url, { credentials: "same-origin", ...(opts || {}) });
   } catch (err) {
     console.debug("[API network error]", url, err);
     const e = new Error("网络连接失败，请检查网络或服务状态后重试");

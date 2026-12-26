@@ -1,6 +1,7 @@
 """路由模块：engine_core（通过 build_router(srv) 延迟绑定服务上下文，保持零循环依赖）。"""
 import time
-from dataclasses import replace
+import uuid
+from dataclasses import asdict, replace
 from typing import Any, Callable, Literal, Optional
 
 import numpy as np
@@ -17,9 +18,11 @@ _log = get_logger("server")
 
 class MPCBacktestReq(BaseModel):
     date: Optional[str] = None
+    days: int = Field(default=1, ge=1, le=7)
     horizon_steps: int = Field(default=24, ge=4, le=96)
     compute_attribution: bool = False
     optimize_demand: bool = False
+    oracle_mode: bool = False
 
 
 class QuantileForecastReq(BaseModel):
@@ -77,7 +80,7 @@ def build_router(srv: Any) -> APIRouter:
     router = APIRouter()
 
     @router.post("/api/mpc/backtest", dependencies=[Depends(srv.require_permission("trigger_solve"))])
-    def mpc_backtest(req: MPCBacktestReq):
+    def mpc_backtest(req: MPCBacktestReq, request: Request):
         from src.engine.mpc_runner import MPCConfig, MPCRunner
 
         s = srv._sess()
@@ -86,7 +89,9 @@ def build_router(srv: Any) -> APIRouter:
             df = s.df.copy()
             p = dict(s.params)
         target_date = pd.to_datetime(date).date()
-        day = df[df["timestamp"].dt.date == target_date].sort_values("timestamp")
+        all_dates = sorted(d for d in df["timestamp"].dt.date.unique() if d >= target_date)
+        selected_dates = all_dates[: int(req.days)]
+        day = df[df["timestamp"].dt.date.isin(selected_dates)].sort_values("timestamp")
         if len(day) < 4:
             raise HTTPException(400, f"日期 {date} 数据不足（{len(day)} 点）")
 
@@ -113,17 +118,47 @@ def build_router(srv: Any) -> APIRouter:
             prices=day["price_yuan_per_kwh"].to_numpy(dtype=float),
             ambients=day["ambient_temp_c"].to_numpy(dtype=float),
             actual_loads=day["load_kw"].to_numpy(dtype=float),
+            oracle_mode=bool(req.oracle_mode),
             initial_soc=float(cfg.battery.soc_initial),
             initial_mtd_peak_kw=float(p.get("month_to_date_peak_kw", 0.0)),
             compute_attribution=bool(req.compute_attribution),
         )
+        actor = str(getattr(request.state, "user", "session"))
+        run_id = f"mpc-{date}-{uuid.uuid4().hex[:8]}"
+        try:
+            shadow_rows = [asdict(r) for r in summary.records]
+            fc_vals = [float(r.forecast_load_kw) for r in summary.records]
+            srv._persist_site_day(
+                site_id="default",
+                day_df=day,
+                run_id=run_id,
+                date=date,
+                params=p,
+                report_summary={
+                    "actor": actor,
+                    "mode": "shadow",
+                    "steps": summary.steps,
+                    "actual_net_yuan": summary.actual_net_yuan,
+                    "actual_arb_yuan": summary.actual_arb_yuan,
+                    "actual_deg_yuan": summary.actual_deg_yuan,
+                    "fallback_steps": summary.fallback_steps,
+                },
+                source="mpc_backtest",
+                belief_forecast=("mpc_forecast", fc_vals) if fc_vals else None,
+                shadow_records=shadow_rows,
+            )
+        except Exception as exc:
+            _log.warning("MPC 回测结果落库失败（不阻断主流程）: %s", exc)
         srv._audit_safe(
-            "session", "mpc_backtest",
-            {"date": date, "steps": summary.steps, "net": summary.actual_net_yuan},
+            actor, "mpc_backtest",
+            {"date": date, "steps": summary.steps, "net": summary.actual_net_yuan, "run_id": run_id},
         )
         return {
             "ok": True,
+            "run_id": run_id,
             "date": date,
+            "days": len(selected_dates),
+            "oracle_mode": bool(req.oracle_mode),
             "mode": "shadow",
             "steps": summary.steps,
             "actual_net_yuan": summary.actual_net_yuan,

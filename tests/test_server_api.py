@@ -461,3 +461,21 @@ def test_solve_accepts_a_real_iso_date(client, monkeypatch):
             f"合法日期没写进会话：{server._sess().selected_date!r}")
     finally:
         server._sess().selected_date = server._sess().default_date()
+
+
+def test_providers_returns_valid_presets(client):
+    """GET /api/providers 必须下发主流 OpenAI 兼容预设列表，且每条格式合法、无明文 Key。"""
+    hdr = _auth_headers(client)
+    r = client.get("/api/providers", headers=hdr)
+    assert r.status_code == 200, r.text
+    presets = r.json().get("presets")
+    assert isinstance(presets, list) and len(presets) >= 8
+    seen = set()
+    for p in presets:
+        assert p["id"] and p["id"] not in seen
+        seen.add(p["id"])
+        assert p["name"]
+        assert p["base_url"].startswith("https://")
+        assert isinstance(p["models"], list) and p["models"]
+        assert "api_key" not in p
+        assert "OpenAI" in p["api_format"]

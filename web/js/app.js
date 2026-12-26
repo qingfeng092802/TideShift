@@ -718,19 +718,23 @@ window.__showLogin = function () {
     let navigated = false;
     try {
       const r = await fetch("/api/auth/login", {
-        method: "POST", headers: { "Content-Type": "application/json" },
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ username: u, password: p }),
       });
       const d = await r.json();
       if (!r.ok) { $("#login-msg").textContent = d.detail || "登录失败"; return; }
-      localStorage.setItem(AUTH_TOKEN_KEY, d.token);
+      localStorage.removeItem(AUTH_TOKEN_KEY);
       if (d.must_change) {
         // P1 修复：原生 prompt() -> uiPrompt 弹窗（与全局 UI 风格一致，支持 Enter 确认）
         const np = await uiPrompt("首次登录请设置新口令（至少 8 位）：", { minLength: 8 });
         let changed = false;
         if (np && np.length >= 8) {
           const cr = await fetch("/api/auth/change-password", {
-            method: "POST", headers: { "Content-Type": "application/json", "Authorization": "Bearer " + d.token },
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ old_password: p, new_password: np }),
           });
           changed = cr.ok;
@@ -797,6 +801,7 @@ window.__requireChangePassword = function (prefillOld) {
     try {
       const r = await fetch("/api/auth/change-password", {
         method: "POST",
+        credentials: "same-origin",
         headers: { "Content-Type": "application/json", ...authHeaders() },
         body: JSON.stringify({ old_password: o, new_password: n }),
       });
@@ -813,15 +818,16 @@ window.__requireChangePassword = function (prefillOld) {
   };
   dlg.querySelector("#pw-btn").addEventListener("click", submit);
   dlg.querySelector("#pw-out").addEventListener("click", () => {
+    fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" }).catch(() => {});
     authLogout(); dlg.remove(); window.__showLogin();
   });
   dlg.addEventListener("keydown", (ev) => { if (ev.key === "Enter") submit(); });
   setTimeout(() => dlg.querySelector(prefillOld ? "#pw-new" : "#pw-old").focus(), 50);
 };
 
-/* 启动即检查会话：无 token 先登录再拉 bootstrap */
+/* 清理历史遗留 localStorage JWT；实际会话状态由 HttpOnly Cookie 与 /api/bootstrap 401 判定 */
 (function () {
-  if (!localStorage.getItem(AUTH_TOKEN_KEY)) window.__showLogin();
+  localStorage.removeItem(AUTH_TOKEN_KEY);
 })();
 
 Object.assign(App, {
@@ -981,6 +987,7 @@ Object.assign(App, {
       // SSE：POST + ReadableStream（EventSource 仅支持 GET，无法携带 JWT 头）
       const r = await fetch("/api/chat/stream", {
         method: "POST",
+        credentials: "same-origin",
         headers: { "Content-Type": "application/json", ...authHeaders() },
         body: JSON.stringify({ message: q }),
       });

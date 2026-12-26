@@ -1,0 +1,40 @@
+pack_id: gd_2026_v1
+effective_date: "2026-07-21"
+policy_refs:
+  - "发改办价格〔2016〕1583号"
+  - "发改价格〔2023〕526号"
+  - "发改价格〔2025〕136号"
+  - "广东交易〔2026〕233号（UNVERIFIED_REQUIRES_OFFICIAL_PDF_CHECK）"
+  - "广东虚拟电厂参与电力市场交易实施方案"
+
+# 默认单一广东区域模板（KISS：暂不预拆完全重复的两套配置；如需区域差异请通过 region_overrides 覆写）
+default_region:
+  region_code: "GD_DEFAULT"
+  demand_contract_min_ratio: 0.40        # 1583号：合同需量不低于变压器容量 40%（已核实）
+  demand_over_penalty_threshold: 1.05    # 1583号：超核定需量 105% 部分加倍计费（已核实）
+  demand_change_period: "quarterly"      # 1583号：按季提前 15 个工作日变更（已核实）
+  high_load_factor_kwh_per_kva: 260.0    # 526号：月每千伏安用电量 >= 260 kWh（已核实）
+  high_load_factor_discount: 0.90        # 526号：当月需量电价 9 折（已核实）
+
+region_overrides: {}
+
+participation_thresholds_mw:
+  independent_user_annual_dr_min: 0.02   # 独立用户年度 DR 申报下限 20 kW（已核实）
+  vpp_spot_energy_min: 1.0               # 负荷类 VPP 电能量/现货市场 >= 1 MW（已核实）
+  vpp_dr_city_min: 5.0                   # 负荷类 VPP 需求响应 >= 5 MW（已核实）
+
+dr_rules_233:
+  max_effective_ratio_R3: 1.20           # 120% 超额封顶，已与 src/models/dr_cbl.py 默认一致
+  # 以下广东交易〔2026〕233号参数尚未取得官方原件 PDF 复核，严禁填入未核实默认值：
+  effective_lower_bound_R1: null         # UNVERIFIED_REQUIRES_OFFICIAL_PDF_CHECK
+  assessment_param_R2: null              # UNVERIFIED_REQUIRES_OFFICIAL_PDF_CHECK
+  interruptible_capacity_fee_P6: null    # UNVERIFIED_REQUIRES_OFFICIAL_PDF_CHECK
+  coeff_M1: null                         # UNVERIFIED_REQUIRES_OFFICIAL_PDF_CHECK
+  exemption_ratio_N1: null               # UNVERIFIED_REQUIRES_OFFICIAL_PDF_CHECK
+  user_surcharge_cap_Q1: null            # UNVERIFIED_REQUIRES_OFFICIAL_PDF_CHECK
+  holiday_discount_K: null               # UNVERIFIED_REQUIRES_OFFICIAL_PDF_CHECK
+  baseline_workdays_D1: null             # UNVERIFIED_REQUIRES_OFFICIAL_PDF_CHECK
+  baseline_non_workdays_D2: null         # UNVERIFIED_REQUIRES_OFFICIAL_PDF_CHECK
+  peak_shaving_multipliers: null         # UNVERIFIED_REQUIRES_OFFICIAL_PDF_CHECK
+  valley_filling_multipliers: null       # UNVERIFIED_REQUIRES_OFFICIAL_PDF_CHECK
+  dispute_window_natural_days: null      # UNVERIFIED_REQUIRES_OFFICIAL_PDF_CHECK

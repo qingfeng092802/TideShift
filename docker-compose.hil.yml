@@ -1,0 +1,31 @@
+# HIL 仿真与边缘控制隔离编排（仅本地实验室/CI 使用）
+services:
+  hil-bess:
+    build: .
+    command: ["python", "simulators/hil_bess_modbus.py"]
+    networks:
+      - control_net
+    expose:
+      - "5020"
+
+  tideshift-edge:
+    build: .
+    command: ["python", "edge/main.py"]
+    environment:
+      EDGE_CONTROL_ENABLED: "false"
+      EDGE_CONTROL_MODE: "shadow"
+      EDGE_MODBUS_HOST: "hil-bess"
+      EDGE_MODBUS_PORT: "5020"
+      EDGE_WATCHDOG_TIMEOUT_S: "5.0"
+      EDGE_METRICS_PORT: "9108"
+    depends_on:
+      - hil-bess
+    networks:
+      - control_net
+    ports:
+      - "127.0.0.1:9108:9108"
+
+networks:
+  control_net:
+    driver: bridge
+    internal: true

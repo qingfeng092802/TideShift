@@ -23,7 +23,7 @@ services:
     image: redis:7-alpine
     profiles: ["redis"]
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
 
   timescaledb:
     image: timescale/timescaledb:latest-pg16
@@ -31,9 +31,9 @@ services:
     environment:
       POSTGRES_DB: tideshift
       POSTGRES_USER: tideshift
-      POSTGRES_PASSWORD: change-me-in-prod
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请通过环境变量 POSTGRES_PASSWORD 设置强口令}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
 
 volumes:
   tideshift_config:

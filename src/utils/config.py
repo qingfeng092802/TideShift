@@ -138,6 +138,10 @@ class DemandTariffConfig:
     min_contract_capacity_ratio: float = 0.40
     over_contract_band: float = 1.05        # 超过核定值 105% 起加价
     over_band_price_multiplier: float = 2.0  # 超出部分"加一倍收取"
+    # 发改价格〔2023〕526号：每月每千伏安用电量达到 260 kWh 及以上时，当月需量电价按 9 折执行
+    high_load_factor_kwh_per_kva: float = 260.0
+    high_load_factor_discount: float = 0.90
+    enable_526_discount: bool = True
     # Phase 2.0：是否默认把月度最大需量增量成本写进 MILP 目标（默认关闭，兼容 v1.3.0 基线）
     optimize_demand_charge: bool = False
     demand_penalty_weight: float = 1.0

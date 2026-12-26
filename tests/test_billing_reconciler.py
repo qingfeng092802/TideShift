@@ -33,11 +33,36 @@ def test_reconcile_month_bill_identity_and_excel():
     assert rep.reconciliation_error_yuan < 0.01
     assert rep.dr_net_yuan == pytest.approx(100.0)
     assert rep.hvac_cost_yuan == pytest.approx(45.0)
+    assert rep.cash_bill is not None
+    assert not hasattr(rep.cash_bill, "degradation_cost_yuan")
+    assert rep.cash_bill.cash_balanced is True
+    assert rep.cash_bill.cash_reconciliation_error_yuan < 0.01
+    assert rep.project_economics is not None
+    assert rep.project_economics.net_economic_saving_yuan == round(
+        rep.cash_bill.cash_saving_yuan - rep.degradation_cost_yuan, 2
+    )
+    assert rep.skipped_incomplete_days == []
+    assert rep.incomplete_day_warnings == []
 
-    xlsx = export_bill_excel(rep)
+    # 构造不完整日（第 5 天仅保留 40 个时槽）必须显式记录警告，不再静默丢弃
+    fifth_day = sorted(ts.dt.date.unique())[4]
+    incomplete_part = df[ts.dt.date == fifth_day].sort_values("timestamp").iloc[:40].copy()
+    rep_inc = reconcile_month_bill(pd.concat([sub, incomplete_part], ignore_index=True), month=month)
+    assert rep_inc.days_count == 4
+    assert rep_inc.skipped_incomplete_days == [str(fifth_day)]
+    assert len(rep_inc.incomplete_day_warnings) == 1
+    assert str(fifth_day) in rep_inc.incomplete_day_warnings[0]
+    assert "40/96" in rep_inc.incomplete_day_warnings[0]
+
+    xlsx = export_bill_excel(rep_inc)
     assert len(xlsx) > 2000
     with zipfile.ZipFile(io.BytesIO(xlsx)) as zf:
         assert "xl/workbook.xml" in zf.namelist()
+    summary_df = pd.read_excel(io.BytesIO(xlsx), sheet_name="月度汇总")
+    items = set(summary_df["项目"].astype(str).tolist())
+    assert "【现金账单汇总】" in items
+    assert "【项目经济性汇总】" in items
+    assert "跳过的不完整日" in items
 
 
 def test_v31_sizing_and_billing_api(tmp_path, monkeypatch):

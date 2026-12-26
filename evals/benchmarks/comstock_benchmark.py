@@ -24,9 +24,11 @@ def run_benchmark(csv_path: str | None = None, max_days: int = 5) -> dict:
         raw = pd.read_csv(csv_path)
         df = adapt_uploaded_data(raw)
         source = csv_path
+        source_mode = "EXTERNAL_CSV"
     else:
         df = load_load_data()
         source = "builtin-demo"
+        source_mode = "SIMULATED_DEMO"
 
     quality = validate_load_dataset(df)
     ts = pd.to_datetime(df["timestamp"])
@@ -41,17 +43,33 @@ def run_benchmark(csv_path: str | None = None, max_days: int = 5) -> dict:
         prices = day["price_yuan_per_kwh"].to_numpy(dtype=float)
         amb = day["ambient_temp_c"].to_numpy(dtype=float)
         loads = day["load_kw"].to_numpy(dtype=float)
-        day_peak_kw = float(loads.max())
+        # 严格因果滚动需量峰值估计：仅使用目标日之前的历史数据；首日无历史时回退事前合同需量
+        hist_before = df[ts.dt.date < d]["load_kw"]
+        causal_demand_cap_kw = (
+            float(hist_before.max()) if not hist_before.empty else float(CONFIG.demand.contract_demand_kw)
+        )
+        demand_cap_relaxed = False
         t0 = time.perf_counter()
-        r_opt = opt.optimize(
-            price_profile=prices, ambient_temp_profile=amb,
-            load_profile_kw=loads, demand_cap_kw=day_peak_kw, include_thermal_constraint=True,
-        )
+        try:
+            r_opt = opt.optimize(
+                price_profile=prices, ambient_temp_profile=amb,
+                load_profile_kw=loads, demand_cap_kw=causal_demand_cap_kw, include_thermal_constraint=True,
+            )
+        except ValueError:
+            demand_cap_relaxed = True
+            r_opt = opt.optimize(
+                price_profile=prices, ambient_temp_profile=amb, include_thermal_constraint=True,
+            )
         ms = (time.perf_counter() - t0) * 1000.0
-        r_not = opt.optimize(
-            price_profile=prices, ambient_temp_profile=amb,
-            load_profile_kw=loads, demand_cap_kw=day_peak_kw, include_thermal_constraint=False,
-        )
+        try:
+            r_not = opt.optimize(
+                price_profile=prices, ambient_temp_profile=amb,
+                load_profile_kw=loads, demand_cap_kw=causal_demand_cap_kw, include_thermal_constraint=False,
+            )
+        except ValueError:
+            r_not = opt.optimize(
+                price_profile=prices, ambient_temp_profile=amb, include_thermal_constraint=False,
+            )
         r_base = opt.baseline_strategy(price_profile=prices, ambient_temp_profile=amb)
         fc_agent = LoadForecastAgent(CONFIG)
         fc_res = fc_agent.predict(df, str(d))
@@ -62,6 +80,8 @@ def run_benchmark(csv_path: str | None = None, max_days: int = 5) -> dict:
             "load_min_kw": round(float(loads.min()), 1),
             "load_mean_kw": round(float(loads.mean()), 1),
             "load_max_kw": round(float(loads.max()), 1),
+            "causal_demand_cap_kw": round(causal_demand_cap_kw, 1),
+            "demand_cap_relaxed": demand_cap_relaxed,
             "solve_ms": round(ms, 1),
             "opt_net_yuan": r_opt.net_revenue_yuan,
             "no_thermal_net_yuan": r_not.net_revenue_yuan,
@@ -71,7 +91,7 @@ def run_benchmark(csv_path: str | None = None, max_days: int = 5) -> dict:
             "naive_mape_pct": round(naive_mape, 2),
             "forecast_fallback": bool(fc_res.fallback_reason),
         })
-    return {"source": source, "quality": quality, "days": rows}
+    return {"source": source, "source_mode": source_mode, "quality": quality, "days": rows}
 
 
 def main() -> None:

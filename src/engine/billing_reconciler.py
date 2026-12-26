@@ -20,6 +20,38 @@ import pandas as pd
 from src.agents.storage_optimization_agent import StorageOptimizationAgent
 from src.utils.config import CONFIG, SystemConfig
 from src.utils.demand_charge import basic_charge
+from src.utils.logger import get_logger
+
+_log = get_logger("billing_reconciler")
+
+
+@dataclass
+class CashBillStatement:
+    """供电局现金账单（严禁包含电池内部循环/日历折旧）。"""
+    no_storage_energy_bill_yuan: float
+    no_storage_basic_charge_yuan: float
+    no_storage_cash_total_yuan: float
+    with_storage_import_bill_yuan: float
+    export_revenue_yuan: float
+    with_storage_basic_charge_yuan: float
+    dr_net_yuan: float
+    ancillary_net_yuan: float
+    hvac_cost_yuan: float
+    with_storage_cash_total_yuan: float
+    energy_saving_yuan: float
+    basic_charge_saving_yuan: float
+    cash_saving_yuan: float
+    cash_reconciliation_error_yuan: float
+    cash_balanced: bool
+
+
+@dataclass
+class ProjectEconomicsReport:
+    """项目全生命周期经济性报表（在现金账单净节省基础上单列电池折旧）。"""
+    cash_saving_yuan: float
+    degradation_cost_yuan: float
+    calendar_aging_included: bool
+    net_economic_saving_yuan: float
 
 
 @dataclass
@@ -61,6 +93,10 @@ class MonthlyBillReport:
     reconciliation_error_yuan: float
     balanced: bool
     daily_rows: List[DailyBillRow] = field(default_factory=list)
+    cash_bill: Optional[CashBillStatement] = None
+    project_economics: Optional[ProjectEconomicsReport] = None
+    skipped_incomplete_days: List[str] = field(default_factory=list)
+    incomplete_day_warnings: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, object]:
         d = asdict(self)
@@ -98,13 +134,22 @@ def reconcile_month_bill(
     work["timestamp"] = pd.to_datetime(work["timestamp"])
     work["_date"] = work["timestamp"].dt.strftime("%Y-%m-%d")
 
-    groups = [
-        (d, g.sort_values("timestamp"))
-        for d, g in sorted(work.groupby("_date"))
-        if len(g) == n_steps
-    ]
+    groups = []
+    skipped_incomplete_days: List[str] = []
+    incomplete_day_warnings: List[str] = []
+    for d, g in sorted(work.groupby("_date")):
+        if len(g) == n_steps:
+            groups.append((str(d), g.sort_values("timestamp")))
+        else:
+            d_str = str(d)
+            missing = max(0, n_steps - len(g))
+            msg = f"{d_str}: 仅 {len(g)}/{n_steps} 个时间步（缺 {missing} 点），已跳过"
+            skipped_incomplete_days.append(d_str)
+            incomplete_day_warnings.append(msg)
+            _log.warning("账单对账跳过不完整日期：%s", msg)
     if not groups:
-        raise ValueError(f"月份 {month} 没有包含完整 {n_steps} 步的日期数据")
+        hint = f"；跳过不完整日期：{', '.join(skipped_incomplete_days)}" if skipped_incomplete_days else ""
+        raise ValueError(f"月份 {month} 没有包含完整 {n_steps} 步的日期数据{hint}")
 
     def _solve_day(item):
         d, g = item
@@ -187,11 +232,42 @@ def reconcile_month_bill(
     hvac_cost = float(hvac_cost_yuan)
 
     total_no = no_stor_energy + bc_no
-    total_with = with_stor_imp - exp_rev + bc_with - dr_net - anc_net + hvac_cost + deg_total
-    saving_direct = total_no - total_with
+    cash_total_with = with_stor_imp - exp_rev + bc_with - dr_net - anc_net + hvac_cost
     energy_saving = no_stor_energy - with_stor_imp
     bc_saving = bc_no - bc_with
-    saving_sum = energy_saving + exp_rev + bc_saving + dr_net + anc_net - hvac_cost - deg_total
+    cash_saving_direct = total_no - cash_total_with
+    cash_saving_sum = energy_saving + exp_rev + bc_saving + dr_net + anc_net - hvac_cost
+    cash_err = abs(cash_saving_direct - cash_saving_sum)
+    cash_saving_rounded = round(cash_saving_direct, 2)
+    deg_rounded = round(deg_total, 2)
+
+    cash_bill = CashBillStatement(
+        no_storage_energy_bill_yuan=round(no_stor_energy, 2),
+        no_storage_basic_charge_yuan=round(bc_no, 2),
+        no_storage_cash_total_yuan=round(total_no, 2),
+        with_storage_import_bill_yuan=round(with_stor_imp, 2),
+        export_revenue_yuan=round(exp_rev, 2),
+        with_storage_basic_charge_yuan=round(bc_with, 2),
+        dr_net_yuan=round(dr_net, 2),
+        ancillary_net_yuan=round(anc_net, 2),
+        hvac_cost_yuan=round(hvac_cost, 2),
+        with_storage_cash_total_yuan=round(cash_total_with, 2),
+        energy_saving_yuan=round(energy_saving, 2),
+        basic_charge_saving_yuan=round(bc_saving, 2),
+        cash_saving_yuan=cash_saving_rounded,
+        cash_reconciliation_error_yuan=round(cash_err, 6),
+        cash_balanced=bool(cash_err < 0.01),
+    )
+    project_economics = ProjectEconomicsReport(
+        cash_saving_yuan=cash_saving_rounded,
+        degradation_cost_yuan=deg_rounded,
+        calendar_aging_included=False,
+        net_economic_saving_yuan=round(cash_saving_rounded - deg_rounded, 2),
+    )
+
+    total_with = cash_total_with + deg_total
+    saving_direct = total_no - total_with
+    saving_sum = cash_saving_sum - deg_total
     err = abs(saving_direct - saving_sum)
 
     return MonthlyBillReport(
@@ -209,7 +285,7 @@ def reconcile_month_bill(
         dr_net_yuan=round(dr_net, 2),
         ancillary_net_yuan=round(anc_net, 2),
         hvac_cost_yuan=round(hvac_cost, 2),
-        degradation_cost_yuan=round(deg_total, 2),
+        degradation_cost_yuan=deg_rounded,
         with_storage_total_yuan=round(total_with, 2),
         bill_saving_yuan=round(saving_direct, 2),
         energy_saving_yuan=round(energy_saving, 2),
@@ -219,30 +295,55 @@ def reconcile_month_bill(
         reconciliation_error_yuan=round(err, 6),
         balanced=bool(err < 0.01),
         daily_rows=rows,
+        cash_bill=cash_bill,
+        project_economics=project_economics,
+        skipped_incomplete_days=skipped_incomplete_days,
+        incomplete_day_warnings=incomplete_day_warnings,
     )
 
 
 def export_bill_excel(report: MonthlyBillReport) -> bytes:
     """将月度 Bid-to-Bill 对账单导出为两表 Excel 字节流（复用 openpyxl）。"""
+    cash = report.cash_bill
+    econ = report.project_economics
     summary_rows = [
         ("计费月份", report.month),
         ("核算天数", report.days_count),
+        ("跳过的不完整日", ", ".join(report.skipped_incomplete_days) or "无"),
         ("基本电费口径", report.demand_mode),
+        ("【现金账单汇总】", ""),
         ("无储能度电费(元)", report.no_storage_energy_bill_yuan),
         ("无储能基本电费(元)", report.no_storage_basic_charge_yuan),
-        ("无储能总账单(元)", report.no_storage_total_yuan),
+        ("无储能现金总账单(元)", cash.no_storage_cash_total_yuan if cash else report.no_storage_total_yuan),
         ("含储能购电费(元)", report.with_storage_import_bill_yuan),
+        ("含储能售电收入(元)", report.export_revenue_yuan),
         ("含储能基本电费(元)", report.with_storage_basic_charge_yuan),
         ("度电节省(元)", report.energy_saving_yuan),
         ("基本电费节省(元)", report.basic_charge_saving_yuan),
         ("DR净收益(元)", report.dr_net_yuan),
         ("辅助服务净收益(元)", report.ancillary_net_yuan),
         ("HVAC辅机成本(元)", report.hvac_cost_yuan),
+        (
+            "含储能现金总账单(元)",
+            cash.with_storage_cash_total_yuan
+            if cash
+            else (report.with_storage_total_yuan - report.degradation_cost_yuan),
+        ),
+        (
+            "现金账单净节省(元)",
+            cash.cash_saving_yuan if cash else (report.bill_saving_yuan + report.degradation_cost_yuan),
+        ),
+        ("现金守恒残差(元)", cash.cash_reconciliation_error_yuan if cash else report.reconciliation_error_yuan),
+        (
+            "现金守恒校验",
+            ("PASS" if cash.cash_balanced else "FAIL") if cash else ("PASS" if report.balanced else "FAIL"),
+        ),
+        ("【项目经济性汇总】", ""),
         ("电池衰减计提(元)", report.degradation_cost_yuan),
-        ("含储能总成本(元)", report.with_storage_total_yuan),
-        ("本月净节省(元)", report.bill_saving_yuan),
-        ("守恒残差(元)", report.reconciliation_error_yuan),
-        ("守恒校验", "PASS" if report.balanced else "FAIL"),
+        ("含日历老化", "是" if (econ and econ.calendar_aging_included) else "否"),
+        ("项目净经济节省(元)", econ.net_economic_saving_yuan if econ else report.bill_saving_yuan),
+        ("综合守恒残差(元)", report.reconciliation_error_yuan),
+        ("综合守恒校验", "PASS" if report.balanced else "FAIL"),
     ]
     df_sum = pd.DataFrame(summary_rows, columns=["项目", "数值"])
     df_days = pd.DataFrame([asdict(r) for r in report.daily_rows])

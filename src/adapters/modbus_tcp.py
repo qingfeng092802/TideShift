@@ -18,6 +18,9 @@ from src.adapters.ems_protocol import (
     write_enabled_from_env,
 )
 from src.utils.config import BatteryConfig
+from src.utils.logger import get_logger
+
+_log = get_logger("modbus_tcp")
 
 
 @dataclass(frozen=True)
@@ -104,8 +107,7 @@ class ModbusTCPAdapter(EMSAdapter):
                 raise RuntimeError(f"Modbus 读取失败：{key} @ {spec.address}")
             return decode_register(resp.registers[0], spec)
 
-        self._last_hb = time.monotonic()
-        return EMSTelemetry(
+        tel = EMSTelemetry(
             site_id=site_id,
             timestamp=pd.Timestamp.now(tz="UTC").tz_localize(None),
             soc=_rd("soc"),
@@ -114,6 +116,9 @@ class ModbusTCPAdapter(EMSAdapter):
             load_kw=_rd("load_kw"),
             bms_fault=bool(_rd("bms_fault") >= 1.0),
         )
+        # 仅在全部寄存器成功读取且解码后刷新看门狗心跳
+        self._last_hb = time.monotonic()
+        return tel
 
     def write_power_setpoint(
         self,
@@ -124,16 +129,46 @@ class ModbusTCPAdapter(EMSAdapter):
         actor: str = "system",
         dry_run: Optional[bool] = None,
     ) -> EMSCommandResult:
-        del ttl_s, actor
+        is_dry = (not self.write_enabled) if dry_run is None else bool(dry_run or not self.write_enabled)
+        if isinstance(ttl_s, bool) or int(ttl_s) <= 0:
+            reason = f"非法指令 TTL（ttl_s={ttl_s} <= 0），拒绝下发 Modbus 写寄存器 (actor={actor})"
+            _log.warning("site=%s actor=%s %s", site_id, actor, reason)
+            return EMSCommandResult(
+                cmd_id=uuid.uuid4().hex[:12],
+                site_id=site_id,
+                requested_kw=float(requested_kw),
+                applied_kw=0.0,
+                written=False,
+                interlock_reasons=[reason],
+                dry_run=is_dry,
+            )
+
+        # 在 read_telemetry() 刷新心跳之前采样，确保看门狗超期不会被写入自身掩盖
+        pre_hb_age = self.heartbeat()
+        if pre_hb_age > self.interlock_cfg.watchdog_timeout_s:
+            reason = (
+                f"通信看门狗超时（{pre_hb_age:.1f}s > {self.interlock_cfg.watchdog_timeout_s:.1f}s），"
+                f"拒绝下发 Modbus 写寄存器 (actor={actor}, ttl_s={int(ttl_s)})"
+            )
+            _log.warning("site=%s actor=%s %s", site_id, actor, reason)
+            return EMSCommandResult(
+                cmd_id=uuid.uuid4().hex[:12],
+                site_id=site_id,
+                requested_kw=float(requested_kw),
+                applied_kw=0.0,
+                written=False,
+                interlock_reasons=[reason],
+                dry_run=is_dry,
+            )
+
         tel = self.read_telemetry(site_id)
         applied, reasons = apply_safety_interlocks(
             requested_kw,
             tel,
             battery_cfg=self.battery_cfg,
             interlock_cfg=self.interlock_cfg,
-            last_heartbeat_age_s=self.heartbeat(),
+            last_heartbeat_age_s=pre_hb_age,
         )
-        is_dry = (not self.write_enabled) if dry_run is None else bool(dry_run or not self.write_enabled)
         written = False
         if is_dry:
             reasons.append("EMS_WRITE_ENABLED=false 或 dry_run=true，拒绝下发 Modbus 写寄存器")
@@ -145,6 +180,16 @@ class ModbusTCPAdapter(EMSAdapter):
             if resp.isError():
                 raise RuntimeError(f"Modbus 写寄存器失败 @ {spec.address}")
             written = True
+        _log.info(
+            "site=%s actor=%s ttl_s=%d req=%.2f applied=%.2f written=%s dry_run=%s",
+            site_id,
+            actor,
+            int(ttl_s),
+            float(requested_kw),
+            float(applied),
+            written,
+            is_dry,
+        )
         return EMSCommandResult(
             cmd_id=uuid.uuid4().hex[:12],
             site_id=site_id,

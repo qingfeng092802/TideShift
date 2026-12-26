@@ -16,8 +16,10 @@ from pydantic import BaseModel, Field
 
 from src.agents.chat_agent import AgentContext, SchedulingTools
 from src.agents.demand_response_agent import DRSignal
+from src.services import model_config_service
 from src.utils import trace
 from src.utils.logger import get_logger
+from src.utils.text_guard import guard_ai_output, sanitize_error_reply, strip_html_tags
 from src.utils.url_guard import SSRFBlockedError, assert_safe_llm_url, normalize_llm_base_url, safe_urlopen
 
 _log = get_logger("server")
@@ -126,6 +128,7 @@ def build_router(srv: Any) -> APIRouter:
             _p["has_key"] = bool(_k)
             _p["api_key_masked"] = srv.auth_mod.mask_key(_k)
             _p.pop("api_key", None)
+        safe["presets"] = model_config_service.get_preset_providers()
         return safe
 
 
@@ -271,9 +274,10 @@ def build_router(srv: Any) -> APIRouter:
                              date=srv._sess().selected_date,
                              question_len=len(req.message or ""))
         try:
-            response = agent.respond(req.message)
+            response = guard_ai_output(agent.respond(req.message))
         except Exception as e:
-            response = f"⚠️ 对话Agent异常：{type(e).__name__}: {e}"
+            _log.exception("对话Agent异常: %s", e)
+            response = sanitize_error_reply(e)
         # chat_history 只 append 不裁剪 → 环形上限 200 条（返回窗口仍是最近 16 条）
         # 读写都要在锁内：/api/chat 是 sync 端点，FastAPI 放线程池跑，
         # 与事件循环里的 /api/chat/stream 真的会并发改同一个 list。
@@ -385,10 +389,16 @@ def build_router(srv: Any) -> APIRouter:
                             # 也不该被 Markdown 渲染成正文的一部分。
                             yield _sse({"reasoning": piece})
                         else:
-                            acc.append(piece)
-                            yield _sse({"delta": piece})
+                            _pl = piece.lower()
+                            if "<html" in _pl or "<script" in _pl or "<!doctype" in _pl:
+                                piece_out = strip_html_tags(piece, max_len=2000)
+                            else:
+                                piece_out = piece
+                            acc.append(piece_out)
+                            yield _sse({"delta": piece_out})
                 except Exception as e:
-                    msg = f"⚠️ 对话Agent异常：{type(e).__name__}: {e}"
+                    _log.exception("流式对话Agent异常: %s", e)
+                    msg = sanitize_error_reply(e)
                     acc.append(msg)
                     yield _sse({"delta": msg})
                 finally:
@@ -397,20 +407,23 @@ def build_router(srv: Any) -> APIRouter:
                     # 回合必须闭合：客户端中途断开时，旧实现只 append 了 user 那条，
                     # history 里就永久留下一句没有回复的提问，下一轮再叠上去，
                     # 上下文顺序整个错位。
-                    response = "".join(acc) or "（空回复）"
+                    response = guard_ai_output("".join(acc)) or "（空回复）"
                     with s.lock:
                         s.chat_history.append({"role": "assistant", "content": response})
                         if len(s.chat_history) > 200:
                             del s.chat_history[:-200]
                         tail = s.chat_history[-16:]
                 # 与 /api/chat 一致：工具可能重跑调度 → 校验世代号后同步最新结果
+                schedule_updated = False
                 if ctx.report is not None and ctx.report is not s.report:
                     with s.lock:
                         if s.solve_epoch == epoch:
                             s.coordinator, s.report, s.baseline, s.viz = (
                                 ctx.coordinator, ctx.report, ctx.baseline, ctx.viz_data)
+                            schedule_updated = True
                 yield _sse({"done": True, "history": tail,
-                            "mode": getattr(agent, "mode", "unknown")})
+                            "mode": getattr(agent, "mode", "unknown"),
+                            "schedule_updated": schedule_updated})
 
         return StreamingResponse(
             gen(), media_type="text/event-stream",
@@ -431,7 +444,6 @@ def build_router(srv: Any) -> APIRouter:
         s = srv._sess()
         with s.lock:
             return {"history": s.chat_history[-16:]}
-
 
 
     return router

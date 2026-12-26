@@ -1,10 +1,8 @@
 """路由模块：data（通过 build_router(srv) 延迟绑定服务上下文，保持零循环依赖）。"""
 import gc
 import io
-import json
 import os
 import tempfile
-import threading
 from typing import Any
 
 import numpy as np
@@ -212,32 +210,25 @@ def build_router(srv: Any) -> APIRouter:
 
     @router.post("/api/settings/save", dependencies=[Depends(srv.require_permission("update_params"))])
     def settings_save():
-        path = srv._user_config_path()
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        cfg = {k: srv._sess().params.get(k) for k in srv._USER_CONFIG_KEYS}
-        tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
-        try:
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(cfg, f, ensure_ascii=False, indent=2)
-            os.replace(tmp, path)
-        finally:
-            if os.path.exists(tmp):
-                try:
-                    os.remove(tmp)
-                except OSError:
-                    pass
-        return {"ok": True, "msg": f"配置已保存至 config{os.sep}user_config.json（{len(cfg)}项），重启后自动恢复"}
+        s = srv._sess()
+        cfg = {k: s.params.get(k) for k in srv._USER_CONFIG_KEYS}
+        path = srv._save_persisted_user_config(cfg, s.user_sub)
+        return {"ok": True, "msg": f"配置已保存至 {os.path.basename(path)}（{len(cfg)}项），重启后自动恢复"}
 
 
     @router.post("/api/settings/reset", dependencies=[Depends(srv.require_permission("update_params"))])
     def settings_reset():
-        if os.path.exists(srv._user_config_path()):
-            os.remove(srv._user_config_path())
+        s = srv._sess()
+        path = srv._user_config_path(s.user_sub)
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
         defaults = srv._default_params()
-        with srv._sess().lock:
-            srv._sess().params.update(defaults)
-            srv._sess().clear_solve_state()
-        return {"ok": True, "params": srv._sess().params}
+        with s.lock:
+            s.params.update(defaults)
+            s.clear_solve_state()
+        return {"ok": True, "params": s.params}
 
 
 

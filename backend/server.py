@@ -24,6 +24,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from middleware import (
     _AUTH_EXEMPT,
+    _CSRF_METHODS,
     _DOCS_CSP,
     _DOCS_PATHS,
     _LOGIN_BASE_LOCK_S,
@@ -44,8 +45,9 @@ from middleware import (
     _login_record_fail,
     _login_record_success,
     _login_sweeper_loop,
+    is_same_origin_request,
 )
-from routers import auth_ops, data, dr_chat, engine_core, engine_market, pages
+from routers import auth_ops, data, dr_chat, engine_core, engine_market, pages, schedule_override
 from routers.engine_market import _resolve_month_df
 from schemas import ParamsReq
 from solve_service import (
@@ -65,6 +67,7 @@ from solve_service import (
     ensure_solved,
     hours_of,
     report_dict,
+    set_persist_hooks,
     start_solve,
     viz_series,
 )
@@ -93,6 +96,7 @@ from state import (
     _get_or_create_session,
     _load_persisted_user_config,
     _provider_config_path_for,
+    _save_persisted_user_config,
     _sess,
     _shared_base_data,
     _user_config_path,
@@ -163,9 +167,11 @@ __all__ = [
     "_login_record_success",
     "_login_sweeper_loop",
     "_on_stage",
+    "_persist_site_day",
     "_provider_config_path_for",
     "_resolve_month_df",
     "_save_disk",
+    "_save_persisted_user_config",
     "_sess",
     "_shared_base_data",
     "_user_config_path",
@@ -217,11 +223,69 @@ def _get_ts_store():
         return _TS_STORE_INSTANCE
 
 
+def _persist_site_day(
+    *,
+    site_id: str = "default",
+    day_df,
+    run_id: str,
+    date: str,
+    params: dict,
+    report_summary: dict,
+    source: str = "solve",
+    belief_forecast=None,
+    shadow_records=None,
+) -> None:
+    """单写主复用 TSStore（SQLite WAL）幂等落库站点、传感器、遥测、双时间轴与运行记录。"""
+    import pandas as pd
+
+    store = _get_ts_store()
+    store.register_site(
+        site_id,
+        "默认储能站点" if site_id == "default" else site_id,
+        config={
+            "rated_power_kw": params.get("rated_power"),
+            "soc_min": params.get("soc_min"),
+            "soc_max": params.get("soc_max"),
+        },
+    )
+    for kind, unit in (
+        ("load_kw", "kW"),
+        ("price_yuan_per_kwh", "yuan/kWh"),
+        ("ambient_temp_c", "C"),
+    ):
+        store.register_sensor(f"{site_id}:{kind}", site_id, kind, unit, resolution_min=15)
+    if day_df is not None and not day_df.empty:
+        sorted_day = day_df.sort_values("timestamp")
+        store.upsert_meter_df(site_id, sorted_day, source=source)
+        ts_list = [pd.Timestamp(t).isoformat() for t in sorted_day["timestamp"]]
+        loads = sorted_day["load_kw"].to_numpy(dtype=float)
+        for ts_iso, val in zip(ts_list, loads, strict=False):
+            store.write_belief(f"{site_id}:load_kw", ts_iso, ts_iso, float(val), source="meter")
+        if belief_forecast is not None and ts_list:
+            fc_source, fc_vals = belief_forecast
+            belief_ts = (pd.Timestamp(ts_list[0]) - pd.Timedelta(minutes=15)).isoformat()
+            for ts_iso, val in zip(ts_list, fc_vals, strict=False):
+                store.write_belief(f"{site_id}:load_kw", ts_iso, belief_ts, float(val), source=fc_source)
+    store.record_dispatch_run(
+        run_id=run_id,
+        site_id=site_id,
+        date=date,
+        caliber_version=MODEL_CALIBER_VERSION,
+        params=dict(params),
+        report=dict(report_summary),
+    )
+    if shadow_records:
+        store.append_shadow_rows(run_id, shadow_records)
+
+
 def _audit_safe(actor: str, action: str, detail: dict) -> None:
     try:
         _get_ts_store().append_audit(actor, action, detail)
     except Exception as exc:
         _log.warning("审计写入失败（不阻断主流程）: %s", exc)
+
+
+set_persist_hooks(persist_site_day=_persist_site_day, audit_safe=_audit_safe)
 
 
 try:
@@ -308,10 +372,22 @@ async def _jwt_auth_middleware(request: Request, call_next):
                    or (_ENABLE_DOCS and path in _DOCS_PATHS))
     if _needs_auth:
         raw = request.headers.get("Authorization") or ""
-        token = raw[7:].strip() if raw.startswith("Bearer ") else ""
+        if raw.startswith("Bearer "):
+            token = raw[7:].strip()
+            auth_source = "bearer"
+        else:
+            token = (request.cookies.get(auth_mod.SESSION_COOKIE_NAME) or "").strip()
+            auth_source = "cookie" if token else ""
         payload = auth_mod.jwt_verify(token)
         if payload is None:
             return JSONResponse({"detail": "未登录或会话已过期，请重新登录"}, status_code=401)
+        if (
+            auth_source == "cookie"
+            and request.method.upper() in _CSRF_METHODS
+            and path != "/api/auth/login"
+            and not is_same_origin_request(request)
+        ):
+            return JSONResponse({"detail": "跨站请求被拦截（CSRF 校验失败）"}, status_code=403)
         fp = payload.get("ua_fp")
         if fp and fp != auth_mod.ua_fingerprint(request.headers.get("user-agent", "")):
             return JSONResponse({"detail": "登录环境已变化，请重新登录"}, status_code=401)
@@ -348,7 +424,7 @@ async def _jwt_auth_middleware(request: Request, call_next):
 app.add_middleware(BodySizeLimitMiddleware)
 
 _self = sys.modules[__name__]
-for _rmod in (pages, data, dr_chat, auth_ops, engine_core, engine_market):
+for _rmod in (pages, data, dr_chat, auth_ops, engine_core, engine_market, schedule_override):
     app.include_router(_rmod.build_router(_self))
 
 _STATIC_ALLOWED_EXT = {

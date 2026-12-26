@@ -32,6 +32,12 @@ log = get_logger(__name__)
 
 _JWT_TTL_S = 12 * 3600
 _PBKDF2_ITERS = 200_000
+SESSION_COOKIE_NAME = "ts_session"
+
+
+def cookie_secure_from_env() -> bool:
+    """Cookie Secure 属性由 ENERGY_COOKIE_SECURE 控制（默认 false 兼容本地/内网 HTTP）。"""
+    return (os.environ.get("ENERGY_COOKIE_SECURE") or "").strip().lower() in ("1", "true", "yes", "on")
 
 # 首启随机口令的**一次性落盘**文件名（位于配置目录）。首登改密成功后自动删除。
 # 存在的意义：原实现只在控制台打印一次随机口令，容器里日志被刷掉或用户漏看就再也拿不到，

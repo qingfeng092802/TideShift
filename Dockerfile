@@ -3,18 +3,23 @@ FROM python:3.13-slim
 WORKDIR /app
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app \
     ENERGY_HOST=0.0.0.0 \
     ENERGY_PORT=8800
 
-COPY requirements.txt pyproject.toml ./
-RUN pip install --no-cache-dir -r requirements.txt
+COPY requirements.lock pyproject.toml README.md LICENSE ./
+RUN pip install --no-cache-dir -r requirements.lock
 
 COPY src ./src
 COPY backend ./backend
 COPY web ./web
 COPY data ./data
 COPY evals ./evals
-RUN pip install --no-cache-dir --no-deps -e .
+RUN pip install --no-cache-dir --no-deps . \
+    && useradd --uid 10001 --create-home --shell /usr/sbin/nologin appuser \
+    && mkdir -p /app/config /app/logs /app/data /app/.solve_cache \
+    && chown -R appuser:appuser /app/config /app/logs /app/data /app/.solve_cache
 
+USER appuser
 EXPOSE 8800
 CMD ["python", "backend/server.py"]

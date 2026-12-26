@@ -33,6 +33,61 @@ _log = get_logger("server")
 log = get_logger(__name__)
 _LRU_WRITE_COUNTER = 0
 _LRU_COUNTER_LOCK = threading.Lock()
+_PERSIST_SITE_DAY = None
+_AUDIT_SAFE = None
+
+
+def set_persist_hooks(*, persist_site_day=None, audit_safe=None) -> None:
+    """由 server.py 注入唯一 TSStore 持久化与审计钩子，避免循环依赖。"""
+    global _PERSIST_SITE_DAY, _AUDIT_SAFE
+    _PERSIST_SITE_DAY = persist_site_day
+    _AUDIT_SAFE = audit_safe
+
+
+def _persist_solve_result(
+    s: "AppState",
+    report: Any,
+    viz: Any,
+    cache_key: str,
+    *,
+    actor: str = "session",
+    cache_hit: bool = False,
+) -> None:
+    date = str(s.selected_date or "")
+    if not date:
+        return
+    run_id = f"solve-{date}-{cache_key[:12]}"
+    if _PERSIST_SITE_DAY is not None:
+        try:
+            df = s.df
+            target_d = pd.to_datetime(date).date()
+            day_df = df[df["timestamp"].dt.date == target_d] if not df.empty else df
+            fc = None
+            if isinstance(viz, dict) and viz.get("load_forecast") is not None:
+                fc = ("forecast", [float(x) for x in viz["load_forecast"]])
+            summary = {
+                "actor": actor,
+                "cache_hit": bool(cache_hit),
+                "net_revenue_yuan": float(getattr(report, "net_revenue_yuan", 0.0)),
+                "arbitrage_revenue_yuan": float(getattr(report, "arbitrage_revenue_yuan", 0.0)),
+                "degradation_cost_yuan": float(getattr(report, "degradation_cost_yuan", 0.0)),
+                "max_battery_temp_c": float(getattr(report, "max_battery_temp_c", 0.0)),
+                "equivalent_cycles": float(getattr(report, "equivalent_cycles", 0.0)),
+            }
+            _PERSIST_SITE_DAY(
+                site_id="default",
+                day_df=day_df,
+                run_id=run_id,
+                date=date,
+                params=dict(s.params),
+                report_summary=summary,
+                source="solve",
+                belief_forecast=fc,
+            )
+        except Exception as exc:
+            _log.warning("求解结果落库失败（不阻断主流程）: %s", exc)
+    if _AUDIT_SAFE is not None:
+        _AUDIT_SAFE(actor, "solve", {"date": date, "cache_hit": bool(cache_hit), "run_id": run_id})
 
 def _active_manual_dr_for_date(s: "AppState", date: str) -> list:
     """仅返回匹配指定调度日的手动 DR 信号，防止切换日期后旧信号残留。"""
@@ -251,7 +306,7 @@ def _on_stage(node):
         _sess().update_progress(percent=frac, label=label)
 
 
-def start_solve(force_recompute: bool = False):
+def start_solve(force_recompute: bool = False, *, actor: str = "session"):
     """提交求解任务至物理核有界池；命中缓存则同步装载（含世代号防竞态覆盖）。"""
     s = _sess()
     with s.lock:
@@ -269,6 +324,7 @@ def start_solve(force_recompute: bool = False):
             s.report, s.baseline, s.dr_signals, s.viz = report, baseline, dr, viz
             s.engine = p["orchestrator"]
             s._SOLVED_KEYS.add(ck)
+            _persist_solve_result(s, report, viz, ck, actor=actor, cache_hit=True)
             return {"action": "cache_hit"}
         if force_recompute:
             s._SOLVED_KEYS.discard(ck)
@@ -295,6 +351,7 @@ def start_solve(force_recompute: bool = False):
                 s.dr_overlap_warning = warn
                 s._SOLVED_KEYS.add(ck)
                 _cap_solved_keys(s)
+                _persist_solve_result(s, report, viz, ck, actor=actor, cache_hit=False)
                 s.update_progress(running=False, percent=100,
                                   label="全部智能体执行完毕", done=True, warning=warn)
             _log.info("求解完成 key=%s 用时=%.2fs", ck[:8], time.time() - t0)

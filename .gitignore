@@ -39,7 +39,9 @@ report.xml
 # ---------- 密钥与运行时状态（P0：绝不入库、绝不随交付物分发）----------
 # config/ 内含 auth.json（口令哈希）、.auth_secret（JWT 签名密钥）、
 # .api_secret（Fernet 加密密钥）、llm_providers.json（加密后的 API Key）
-config/
+config/*
+!config/market_rules/
+!config/market_rules/*.yaml
 # 求解磁盘缓存（含缓存体与 HMAC 签名密钥文件）
 .solve_cache/
 *.pkl
