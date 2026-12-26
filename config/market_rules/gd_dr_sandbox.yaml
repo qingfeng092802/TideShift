@@ -1,0 +1,38 @@
+# 仅用于离线仿真与引擎单测，非广东交易〔2026〕233号官方正式参数
+# 严禁用于真实场站结算、投标定价或财务对账
+pack_id: gd_dr_sandbox_proxy_v1
+rule_status: "SIMULATED_PROXY_NOT_FOR_BILLING"
+effective_date: "2026-07-21"
+policy_refs:
+  - "SIMULATED_PROXY_NOT_FOR_BILLING: 历史区间代理参数，非广东交易〔2026〕233号官方原件"
+
+default_region:
+  region_code: "GD_SANDBOX"
+  demand_contract_min_ratio: 0.40
+  demand_over_penalty_threshold: 1.05
+  demand_change_period: "quarterly"
+  high_load_factor_kwh_per_kva: 260.0
+  high_load_factor_discount: 0.90
+
+region_overrides: {}
+
+participation_thresholds_mw:
+  independent_user_annual_dr_min: 0.02
+  vpp_spot_energy_min: 1.0
+  vpp_dr_city_min: 5.0
+
+dr_rules_233:
+  # 仅用于离线仿真与引擎单测，非广东交易〔2026〕233号官方正式参数
+  effective_lower_bound_R1: 0.50       # 代理值：有效响应率下限 50%
+  assessment_param_R2: 0.80            # 代理值：免考满额结算线 80%
+  max_effective_ratio_R3: 1.20         # 代理值：超额响应封顶 120%
+  coeff_M1: 1.0                        # 代理值：欠发偏差考核系数
+  exemption_ratio_N1: 0.20             # 代理值：免考偏差比例 20%
+  holiday_discount_K: 0.50             # 代理值：节假日折扣系数 50%
+  user_surcharge_cap_Q1: 0.50          # 代理值：偏差考核封顶系数（占申报货值）
+  interruptible_capacity_fee_P6: 0.0   # 代理值：可中断容量费单价（元/kW）
+  baseline_workdays_D1: 5              # 代理值：工作日基线天数
+  baseline_non_workdays_D2: 3          # 代理值：非工作日基线天数
+  peak_shaving_multipliers: 1.0        # 代理值：削峰响应结算乘子
+  valley_filling_multipliers: 1.0      # 代理值：填谷响应结算乘子
+  dispute_window_natural_days: 5       # 代理值：异议申诉窗口（自然日）
