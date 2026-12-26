@@ -3,6 +3,9 @@ services:
   hil-bess:
     build: .
     command: ["python", "simulators/hil_bess_modbus.py"]
+    environment:
+      HIL_MODBUS_HOST: "0.0.0.0"
+      HIL_MODBUS_PORT: "5020"
     networks:
       - control_net
     expose:
@@ -17,7 +20,9 @@ services:
       EDGE_MODBUS_HOST: "hil-bess"
       EDGE_MODBUS_PORT: "5020"
       EDGE_WATCHDOG_TIMEOUT_S: "5.0"
+      EDGE_METRICS_HOST: "0.0.0.0"
       EDGE_METRICS_PORT: "9108"
+      EDGE_BUFFER_DB_PATH: "/app/data/edge_buffer.sqlite"
     depends_on:
       - hil-bess
     networks:

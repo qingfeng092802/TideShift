@@ -5,7 +5,11 @@
 .pytest_cache
 .ruff_cache
 .solve_cache
-config
+config/*
+!config/market_rules
+!config/market_rules/*.yaml
+!config/sunspec
+!config/sunspec/*.json
 logs
 tests
 docs/screenshots

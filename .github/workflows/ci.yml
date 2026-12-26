@@ -43,6 +43,41 @@ jobs:
       - run: pytest tests/test_production_hardening.py tests/test_sunspec_hil_edge.py tests/test_phase3_production_readiness.py tests/test_billing_reconciler.py tests/test_mpc_runner.py
       - run: python tests/soak/run_72h_soak.py --fast-ci
 
+  hil-smoke:
+    # 真实 pymodbus TCP Socket 闭环测试 + 双容器 docker-compose.hil.yml 冒烟（零 skipped）
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: pip install -r requirements.lock -r requirements-hil.txt pytest
+      - name: Run SunSpec HIL real TCP tests (require 0 skipped)
+        run: |
+          pytest tests/test_sunspec_hil_edge.py tests/test_sunspec_tcp_hil_integration.py -rs --junitxml=/tmp/hil-junit.xml
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+          root = ET.parse("/tmp/hil-junit.xml").getroot()
+          suites = [root] if root.tag == "testsuite" else list(root.findall("testsuite"))
+          skipped = sum(int(s.attrib.get("skipped", 0)) for s in suites)
+          failures = sum(int(s.attrib.get("failures", 0)) for s in suites)
+          errors = sum(int(s.attrib.get("errors", 0)) for s in suites)
+          names = [tc.attrib.get("name", "") for tc in root.iter("testcase")]
+          print(f"HIL_TESTS={len(names)} FAILURES={failures} ERRORS={errors} SKIPPED={skipped}")
+          assert "test_real_tcp_socket_sunspec_hil_closed_loop" in names
+          assert failures == 0 and errors == 0 and skipped == 0
+          PY
+      - name: Start dual-container HIL stack and verify /healthz
+        run: |
+          docker compose -f docker-compose.hil.yml up --build -d
+          sleep 5
+          docker compose -f docker-compose.hil.yml exec -T tideshift-edge python -c "import json, urllib.request; r=urllib.request.urlopen('http://127.0.0.1:9108/healthz', timeout=5); d=json.loads(r.read().decode()); print(r.status, d); assert r.status == 200 and d['ok'] is True and d['comm_consecutive_failures'] == 0"
+      - name: Tear down HIL stack
+        if: always()
+        run: docker compose -f docker-compose.hil.yml down -v
+
   repro-tests:
     # PR 通道里的"物理常数 / 求解器版本回归"（P1.8，审查报告 3.6）。
     # 为什么不能只靠 fast-tests：`pytest.ini` 的 `addopts = -m "not slow"`

@@ -110,6 +110,8 @@ def test_real_tcp_socket_sunspec_hil_closed_loop():
             rt.run_cycle(p_load_kw=1200.0, l2_plan_kw=400.0)
             times_ms.append((time.perf_counter() - t0) * 1000.0)
         assert float(np.percentile(times_ms, 99)) < 250.0
+        # 10 拍真 TCP 耗时通常低于物理线程步长 (0.2s)，等待至少 1 拍物理演化后再核验实际功率
+        time.sleep(0.35)
         assert abs(sim.actual_power_kw - 400.0) <= 4.0
 
         # 停止写入等待 RvrtTms 倒计时自动归零

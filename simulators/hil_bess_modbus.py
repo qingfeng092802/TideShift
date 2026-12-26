@@ -364,8 +364,70 @@ def start_fault_http_server(
 
 
 def build_pymodbus_context(sim: HILBessModbusSimulator):
-    """兼容 pymodbus 3.10+/3.17 (ModbusDeviceContext/devices=) 与 3.7-3.9 (ModbusSlaveContext/slaves=)。"""
+    """兼容 pymodbus 3.17 (async old_simulator 动态桥接) 与旧 3.7-3.9 (ModbusSlaveContext/slaves=)。"""
     from pymodbus.datastore import ModbusSequentialDataBlock, ModbusServerContext  # type: ignore[import-not-found]
+
+    bridge = SimBridgeDataBlock(sim)
+
+    if hasattr(ModbusServerContext, "async_getValues"):
+        from pymodbus.datastore.context import ModbusControlBlock  # type: ignore[import-not-found]
+        from pymodbus.pdu.pdu import ExcCodes  # type: ignore[import-not-found]
+
+        class _DynamicBridgeContext(ModbusServerContext):  # type: ignore[misc]
+            """直接将 async_getValues / async_setValues 动态转发至 SimBridgeDataBlock。"""
+
+            def __init__(self, inner: SimBridgeDataBlock) -> None:
+                self._inner = inner
+                self.old_simulator = True
+                self.simdevices = []
+                self._devices = {0: self, 1: self}
+                self._mcb = ModbusControlBlock()
+
+            def getMCB(self, device_id: int):  # noqa: N802
+                del device_id
+                return self._mcb
+
+            def device_ids(self) -> List[int]:
+                return [0, 1]
+
+            async def async_getValues(
+                self, device_id: int, func_code: int, address: int, count: int = 1
+            ):
+                del device_id
+                # pymodbus 3.17 处理 FC6 写单寄存器后也会调用 async_getValues(fc=6) 回显确认
+                if func_code not in (3, 4, 6):
+                    return ExcCodes.ILLEGAL_FUNCTION
+                if self._inner.sim.fault_disconnect:
+                    return ExcCodes.DEVICE_FAILURE
+                if not self._inner.validate(int(address), int(count)):
+                    return ExcCodes.ILLEGAL_ADDRESS
+                try:
+                    return self._inner.getValues(int(address), int(count))
+                except (TimeoutError, OSError):
+                    return ExcCodes.DEVICE_FAILURE
+
+            async def async_setValues(
+                self,
+                device_id: int,
+                func_code: int,
+                address: int,
+                values: Sequence[int] | Sequence[bool],
+            ):
+                del device_id
+                if func_code not in (6, 16):
+                    return ExcCodes.ILLEGAL_FUNCTION
+                if self._inner.sim.fault_disconnect:
+                    return ExcCodes.DEVICE_FAILURE
+                int_vals = [int(v) & 0xFFFF for v in values]
+                if not self._inner.validate(int(address), len(int_vals)):
+                    return ExcCodes.ILLEGAL_ADDRESS
+                try:
+                    self._inner.setValues(int(address), int_vals)
+                    return None
+                except (TimeoutError, OSError):
+                    return ExcCodes.DEVICE_FAILURE
+
+        return _DynamicBridgeContext(bridge)
 
     class _PyModbusBridge(ModbusSequentialDataBlock):  # type: ignore[misc]
         def __init__(self, inner: SimBridgeDataBlock) -> None:
@@ -381,17 +443,11 @@ def build_pymodbus_context(sim: HILBessModbusSimulator):
         def setValues(self, address: int, values: Sequence[int]) -> None:  # noqa: N802
             self._inner.setValues(address, values)
 
-    block = _PyModbusBridge(SimBridgeDataBlock(sim))
-    try:
-        from pymodbus.datastore import ModbusDeviceContext  # type: ignore[import-not-found]
+    block = _PyModbusBridge(bridge)
+    from pymodbus.datastore import ModbusSlaveContext  # type: ignore[import-not-found]
 
-        dev = ModbusDeviceContext(hr=block)
-        return ModbusServerContext(devices=dev, single=True)
-    except (ImportError, TypeError):
-        from pymodbus.datastore import ModbusSlaveContext  # type: ignore[import-not-found]
-
-        slv = ModbusSlaveContext(hr=block)
-        return ModbusServerContext(slaves=slv, single=True)
+    slv = ModbusSlaveContext(hr=block)
+    return ModbusServerContext(slaves=slv, single=True)
 
 
 def run_tcp_server(
@@ -436,4 +492,10 @@ def run_tcp_server(
 
 
 if __name__ == "__main__":  # pragma: no cover
-    run_tcp_server(fault_http_port=9109)
+    import os
+
+    run_tcp_server(
+        host=os.getenv("HIL_MODBUS_HOST", "127.0.0.1"),
+        port=int(os.getenv("HIL_MODBUS_PORT", "5020")),
+        fault_http_port=int(os.getenv("HIL_FAULT_PORT", "9109")),
+    )
