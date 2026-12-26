@@ -2,6 +2,7 @@
 
 - 文档版本：v2.1（可行性核验修订版）
 - 仓库基线：`origin/main @ 2c7d717` + 本地生产化加固改动（含 `middleware.py` `import os` 止血与 Phase 0-A 落地）
+- 当前状态（2026-12-26 补充）：软件层 P0–P3、v3.0 Batch 1–4 整改与 Docker 双容器 `pymodbus 3.17.0` 真 TCP HIL 闭环已合入 `main @ b7a1cf8` 并通过 CI `hil-smoke` 门禁；现场 30 天影子模式待真实场站执行。
 - 编写日期：2026-12-26
 - 适用范围：TideShift 核心架构演进、代码重构、协议联调、结算对账、长稳验证与现场试运行交付
 
