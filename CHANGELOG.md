@@ -3,6 +3,27 @@
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本（SemVer）。
 唯一版本号来源：`src/__init__.py` 的 `__version__`。
 
+## [4.3.2] - 2026-12-27
+
+全栈只读体检后的 P0/P1 安全、一致性、数值精度、边缘协议与无障碍集中修复（保持 8 页零构建架构）。
+
+### 修复（Fixed）
+
+- **运营覆写缓存与对账闭环（BE-P0-01）**：`_cache_key_payload()` 纳入 `operator_override` SHA-256 摘要；`schedule_override_confirm` 写入后主动清理求解缓存；`billing/reconcile` 与 `export/bill` 接入 `apply_operator_overrides_month()`。
+- **CSRF 与 RBAC 安全加固（GLOBAL-P1-01 / BE-P1-03 / BE-P1-04 / BE-P1-05 / BE-P1-06）**：前端 `api.js` 与 `app.js` 全部写请求统一附带 `X-Requested-With: TideShift`；`search/approve` 拒绝负/越界功率（422），`export/bill` 拒绝负成本（422）；`providers/test` 改用 Pydantic `ProviderTestPayload` 且禁止不同源复用存储密钥；`billing/reconcile`、`export/bill` 提权至 `trigger_solve`，`/api/edge/plans/latest` 增加 `read_edge_plan` 权限（`viewer` 403、`edge` 令牌放行）；`/api/readyz` 在审计链断裂时返回 HTTP `503`。
+- **异常与算法一致性（BE-P1-01 / BE-P1-02 / P3-P1-01 / P3-P1-04 / P3-P1-05）**：注册自定义 `RequestValidationError` 安全序列化 `NaN`/`Infinity` 并返回 `422`；统一 5 个计算端点的 `YYYY-MM-DD` 校验；`StorageOptimizationAgent.optimize()` 默认 `mip_gap` 收紧至 `0.0001`，消除微电网/HVAC 场景下 HiGHS 与 CBC 约 `8.1%` 次优偏差；`solve_service._worker()` 显式回写持久化失败状态（不再伪报 `done=True`）；修复 `NaiveBaselineForecaster` 空历史分支未来均值泄漏。
+- **边缘协议与计划同步（P3-P1-02 / P3-P1-03）**：`ModbusTCPAdapter` 改走 `call_modbus()` 兼容 `pymodbus 3.17` `device_id=`；`dispatch_runs.report_json` 持久化 96 点 `targets_kw`，`TSStore.record_dispatch_run()` 入库时原子递增 `revision` 并由只读 `TSStore.current_edge_plan_revision()` 读取（移除裸 `sqlite3.connect`）；`edge/main.py` 新增 `pull_latest_edge_plan()` 拉取与后台轮询支持。
+- **前端体验与无障碍（FE-P1-02~08 & P2）**：`#login-veil`/`#pwd-veil` 设 `closedby="none"` 防 Chromium Esc 强关；`#v4-override-card` 补结构化 `0.25h` / `load_scale` 编辑与行内校验；深色 `.pill-btn.emerald` 改为 `#047857`（`5.48:1`），`pages.js` 文字 `var(--accent)` 统一改为 `var(--accent-text)`；修复 1440px 抽屉 KPI2、settings 模型名与 390px 顶栏/图表拥挤；补齐 `.ledger-value` `tabular-nums`、10 处 `role="switch"`、移除 `app.js:567` 内联 `onclick`、修复 `#fc-hist` 选择器与 `xgb-reset-def` 默认值、汉化 422 字段并将 `/api/traces` 上界对齐 `64`。
+- **测试、CI 与容器运维**：新增 `tests/test_audit_fixes_20261227.py`；`test_web_assets.py` 补测 `markdown.js`；扩展 `tools/check_contrast.py`；`ci.yml` 增加写请求头检查且 `llm-eval` 锁定 `requirements.lock`；`Dockerfile` 新增 `HEALTHCHECK`；`docker-compose.yml` 锁定 `timescaledb:2.17.2-pg16`。
+
+## [4.1.0 - 4.3.1] - 2026-12-23 至 2026-12-26
+
+衔接记录（基于仓库代码与 README_SYNC 历史整理，供版本追溯）：
+
+- 完成 SunSpec Model 124/123 官方 JSON 动态寻址驱动、FC3/FC16 块读写与末写 `StorCtl_Mod`、非阻塞写后回读降级及独立零 FastAPI 边缘进程 `edge/main.py`。
+- 完成 Docker 双容器 `pymodbus 3.17.0` 真 TCP HIL 闭环、`ci.yml` `hil-smoke` 门禁与 `TSStore` SQLite WAL v2 幂等迁移（`beliefs` 表与 `operator_override`）。
+- 完成 `CashBillStatement` / `ProjectEconomicsReport` 双账本分离、526 号文高负荷率 9 折与广东 233 号文 12 项未核实字段 fail-closed 保护。
+
 ## [4.0.0] - 2026-12-23
 
 Apple HIG 前端视觉、布局与交互体验全量升级（保持零构建、8 页与 522+ 项测试零回归）。

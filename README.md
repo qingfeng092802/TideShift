@@ -178,7 +178,7 @@ flowchart TD
 
 | 验证项 | 实测结果 |
 |---|---|
-| 宿主机全量裸 `pytest` | **535 passed, 1 skipped, 43 deselected**（`154.86 s`；`1 skipped` 因宿主机未装 `pymodbus`） |
+| 宿主机全量裸 `pytest` | 基线（2026-12-26）**535 passed, 1 skipped, 43 deselected**（`154.86 s`；`1 skipped` 因宿主机未装 `pymodbus`）；当前 `tests/` 共 **53** 个 `test_*.py`（2026-12-27 新增 `test_audit_fixes_20261227.py`） |
 | 物理常数回归 `pytest -m repro` | **5 passed**（`5.06 s`） |
 | 静态检查 `ruff check .` | `All checks passed!`（退出码 `0`） |
 | HiGHS `1.15.1` 连续 200 次求解 | `mem_errors=0`，P50 `153.66 ms`，P95 `167.92 ms`，RSS `106.18 -> 111.82 MB` |

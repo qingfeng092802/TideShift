@@ -131,6 +131,16 @@ jobs:
       - run: ruff check --output-format=github .
       - run: mypy
       - run: python tools/check_contrast.py
+      - name: Check frontend write requests carry X-Requested-With
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          api_js = Path("web/js/api.js").read_text(encoding="utf-8")
+          app_js = Path("web/js/app.js").read_text(encoding="utf-8")
+          assert '"X-Requested-With": "TideShift"' in api_js, "api.js missing X-Requested-With"
+          assert app_js.count('"X-Requested-With": "TideShift"') >= 5, "app.js missing X-Requested-With on raw fetch"
+          print("FRONTEND_CSRF_HEADER_OK")
+          PY
 
   full-tests:
     # 定时（nightly）与手动触发时跑全量（含 slow），作为发版前的标准回归入口
@@ -174,7 +184,7 @@ jobs:
         with:
           python-version: "3.13"
           cache: pip
-      - run: pip install -r requirements-dev.txt
+      - run: pip install -r requirements.lock -r requirements-dev.txt
       - name: 未配置 DEEPSEEK_API_KEY —— 跳过，不假装跑过
         if: env.DEEPSEEK_API_KEY == ''
         run: |

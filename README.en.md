@@ -178,7 +178,7 @@ See [`evals/README.md`](evals/README.md), [`evals/reports/rule-latest.md`](evals
 
 | Check | Measured result |
 |---|---|
-| Host bare `pytest` | **535 passed, 1 skipped, 43 deselected** (`154.86 s`; 1 skipped because `pymodbus` is absent on host) |
+| Host bare `pytest` | Baseline (2026-12-26): **535 passed, 1 skipped, 43 deselected** (`154.86 s`; 1 skipped because `pymodbus` is absent on host); `tests/` now has **53** `test_*.py` files (added `test_audit_fixes_20261227.py` on 2026-12-27) |
 | Physical constants `pytest -m repro` | **5 passed** (`5.06 s`) |
 | `ruff check .` | `All checks passed!` (exit `0`) |
 | HiGHS `1.15.1` (200 consecutive solves) | `mem_errors=0`, P50 `153.66 ms`, P95 `167.92 ms`, RSS `106.18 -> 111.82 MB` |
