@@ -324,7 +324,8 @@ function renderDashboard(root, d) {
   let activeWf = d.waterfall || { x: ["峰谷套利", "DR补贴", "衰减成本", "净收益"], y: [0, 0, 0], total: 0 };
   let deltaTagText = `${k.net.delta >= 0 ? "+" : ""}${k.net.delta.toFixed(1)}% 较基准策略`;
   let deltaPillCls = k.net.delta >= 0 ? "safe" : "danger";
-  let scenarioNote = "MILP 热安全约束优化";
+  const thermalOn = !State.boot || !State.boot.params || State.boot.params.include_thermal !== false;
+  let scenarioNote = thermalOn ? "MILP 热安全约束优化" : "无热约束模式（高危）";
 
   if (scenario === "baseline") {
     if (baseNetVal !== null) activeNet = baseNetVal;
@@ -364,14 +365,25 @@ function renderDashboard(root, d) {
   const wfMax = Math.max(1, Math.abs(activeWf.y[0]), Math.abs(activeWf.y[1]), Math.abs(activeWf.y[2]), Math.abs(activeWf.total));
   const wfPct = (v) => (Math.abs(Number(v || 0)) < 0.01 ? 0 : Math.max(3, Math.abs(v) / wfMax * 100));
   const hours = activeSeries.hours || [];
+  const prices = activeSeries.price || [];
   const ins = pickHighlightInsights(activeSeries);
+  const segAvgPrice = (sIdx, eIdx) => {
+    let sum = 0, cnt = 0;
+    for (let i = sIdx; i <= eIdx; i++) {
+      if (prices[i] !== undefined) { sum += Number(prices[i]); cnt++; }
+    }
+    return cnt > 0 ? sum / cnt : null;
+  };
+  const minPrice = prices.length ? Math.min(...prices.map(Number)) : 0;
+  const chgAvgP = segAvgPrice(ins.chg.start, ins.chg.end);
+  const chgTitleTag = chgAvgP !== null && chgAvgP <= minPrice + 0.08 ? "谷段蓄能" : (Number(hours[ins.chg.start]) >= 11 && Number(hours[ins.chg.start]) <= 15 ? "午间补电" : "平段蓄能");
   const insList = [
     {
       key: "chg",
-      title: `${fmtHour(hours[ins.chg.start])} – ${fmtHour(hours[ins.chg.end])} · 谷段蓄能`,
-      sub: `峰值充电 ${ins.chg.peakKw} kW${Number.isFinite(ins.chg.socVal) ? ` · 末端 SOC ${Number(ins.chg.socVal).toFixed(0)}%` : ""}`,
-      badge: "充电", badgeCls: "info", meta: "MILP 谷时窗口",
-      detail: `在低电价时段以最高 ${ins.chg.peakKw} kW 蓄能，为日间尖峰放电储备可用 SOC。`,
+      title: `${fmtHour(hours[ins.chg.start])} – ${fmtHour(hours[ins.chg.end])} · ${chgTitleTag}`,
+      sub: `峰值充电 ${ins.chg.peakKw} kW${chgAvgP !== null ? ` · 均价 ¥${chgAvgP.toFixed(2)}` : ""}${Number.isFinite(ins.chg.socVal) ? ` · 末端 SOC ${Number(ins.chg.socVal).toFixed(0)}%` : ""}`,
+      badge: "充电", badgeCls: "info", meta: chgAvgP !== null && chgAvgP <= minPrice + 0.08 ? "MILP 谷时窗口" : "MILP 补电窗口",
+      detail: `在当前时段以最高 ${ins.chg.peakKw} kW 蓄能${chgAvgP !== null ? `（均价 ¥${chgAvgP.toFixed(3)}/kWh）` : ""}，为后续峰段放电储备可用 SOC。`,
       order: ins.chg.start, range: [ins.chg.start, ins.chg.end],
       question: `请解释 ${fmtHour(hours[ins.chg.start])}–${fmtHour(hours[ins.chg.end])} 时段为何安排最大 ${ins.chg.peakKw} kW 充电？`,
     },
@@ -379,8 +391,8 @@ function renderDashboard(root, d) {
       key: "dis",
       title: `${fmtHour(hours[ins.dis.start])} – ${fmtHour(hours[ins.dis.end])} · 峰段放电`,
       sub: `峰值放电 ${ins.dis.peakKw} kW · 最高电芯温 ${activeTemp.toFixed(1)}°C`,
-      badge: activeTemp >= 45 ? "越线告警" : "热安全达标", badgeCls: activeTemp >= 45 ? "danger" : "safe",
-      meta: "Epigraph 热安全",
+      badge: activeTemp >= 55 ? "停机告警" : (activeTemp >= 45 ? "越线告警" : "热安全达标"), badgeCls: activeTemp >= 45 ? "danger" : "safe",
+      meta: thermalOn ? "Epigraph 热安全" : "无热约束模式",
       detail: `在高峰/尖峰时段放电套利，当前方案最高电芯温度 ${activeTemp.toFixed(2)}°C（降额线 45.0°C / 停机线 55.0°C）。`,
       order: ins.dis.start, range: [ins.dis.start, ins.dis.end],
       question: `请解释 ${fmtHour(hours[ins.dis.start])}–${fmtHour(hours[ins.dis.end])} 峰段放电功率与热约束限制情况？`,
@@ -438,15 +450,17 @@ function renderDashboard(root, d) {
     </div>
 
     ${alerts.length ? `
-      <div id="dash-alerts" style="margin-bottom:16px;display:flex;flex-direction:column;gap:8px;">
-        ${alerts.map((a) => `
-          <div class="notice-banner warn">
+      <div id="dash-alerts" style="margin-bottom:12px;display:flex;flex-direction:column;gap:7px;">
+        ${alerts.map((a) => {
+          const isDanger = /危险|硬停机|停机|≥\s*60|>=\s*60|超过\s*55/.test(a);
+          return `<div class="notice-banner ${isDanger ? "danger" : "warn"}" style="padding:8px 12px;">
             <div class="notice-banner-main">
               <span class="notice-banner-ico">${ico("alertFilled")}</span>
               <span>${esc(a)}</span>
             </div>
             <button type="button" class="ask-ai-btn" data-ask="${esc("请解释这条告警的原因与处置建议：" + a)}">${ico("bot")}<span>问 AI</span></button>
-          </div>`).join("")}
+          </div>`;
+        }).join("")}
       </div>` : ""}
 
     <!-- Section 1: Kombai Tidewell 3 KPI Cards (1 Dark Hero + 2 Light/Slate) -->
@@ -457,7 +471,7 @@ function renderDashboard(root, d) {
             <div class="kpi-label carbon-label">日净收益（套利 + DR − 衰减）</div>
             <div class="kpi-value num" style="margin-top:8px;">${fmtMoney(activeNet)}</div>
           </div>
-          <div class="kpi-icon-box safe" style="background:rgba(16,185,129,0.16);border-color:rgba(52,211,153,0.3);color:#34d399;">${ico("trend")}</div>
+          <div class="kpi-icon-box safe">${ico("trend")}</div>
         </div>
         <div class="kpi-foot">
           <span class="status-pill ${deltaPillCls} num">${esc(deltaTagText)}</span>
@@ -476,7 +490,7 @@ function renderDashboard(root, d) {
         <div class="kpi-bar-mini"><div class="kpi-bar-fill" style="width:${tempPct.toFixed(1)}%;background:${tInfo.bar}"></div></div>
         <div class="kpi-foot" style="flex-wrap:wrap;gap:4px 8px;">
           <span class="status-pill ${tInfo.pill}">${activeTemp >= 45 ? ico("alertFilled") : ico("shield")} ${tInfo.label}</span>
-          <span class="num" style="font-size:11.5px;color:var(--label-2);">停机红线 55.0°C · ${activeTemp >= 45 ? `超45°C ${Math.abs(Number(tempMargin))}°C` : `距55°C 余 ${stopMargin}°C`}</span>
+          <span class="num" style="font-size:11px;color:var(--label-2);">${activeTemp >= 55 ? `55°C线 超+${Math.abs(Number(stopMargin)).toFixed(1)}°C` : activeTemp >= 45 ? `45°C线 超+${Math.abs(Number(tempMargin)).toFixed(1)}°C` : `55°C线 余 ${stopMargin}°C`}</span>
         </div>
       </div>
 
@@ -486,11 +500,11 @@ function renderDashboard(root, d) {
             <div class="kpi-label carbon-label"><span class="term-tip" title="等效循环（EFC）：折算为 100% 满充放的完整循环次数。">等效循环次数</span></div>
             <div class="kpi-value num" style="margin-top:8px;">${activeCyc.toFixed(4)}<span class="kpi-unit">次/日</span></div>
           </div>
-          <div class="kpi-icon-box info">${ico("bars")}</div>
+          <div class="kpi-icon-box ${activeCyc > 2 ? "warn" : "info"}">${ico(activeCyc > 2 ? "alertFilled" : "bars")}</div>
         </div>
-        <div class="kpi-bar-mini"><div class="kpi-bar-fill" style="width:${Math.min(100, Math.max(8, activeCyc / 2 * 100)).toFixed(1)}%;background:var(--charge)"></div></div>
+        <div class="kpi-bar-mini"><div class="kpi-bar-fill" style="width:${Math.min(100, Math.max(8, activeCyc / 2 * 100)).toFixed(1)}%;background:${activeCyc > 2 ? "var(--ts-warning-bg)" : "var(--charge)"}"></div></div>
         <div class="kpi-foot">
-          <span class="status-pill info num">日预算 2.00 次</span>
+          <span class="status-pill ${activeCyc > 2 ? "warn" : "info"} num">${activeCyc > 2 ? `超预算 ${activeCyc.toFixed(2)}/2.00` : "日预算 2.00 次"}</span>
           <span class="num" style="font-size:11.5px;color:var(--label-2);">日衰减折算 -${fmtMoney(Math.abs(activeDeg))}</span>
         </div>
       </div>
@@ -516,7 +530,7 @@ function renderDashboard(root, d) {
               <span class="status-pill ${it.badgeCls}" style="flex-shrink:0;">${esc(it.badge)}</span>
             </button>`).join("")}
         </div>
-        <div class="agent-detail-box" id="dash-agent-detail">
+        <div class="agent-detail-box" id="dash-agent-detail" style="margin-top:10px;">
           <div class="agent-detail-head">
             <span class="agent-detail-title" id="dad-title">${esc(insList[0].title)}</span>
             <span class="agent-detail-meta" id="dad-meta">${esc(insList[0].meta)}</span>
@@ -544,13 +558,13 @@ function renderDashboard(root, d) {
             </div>
           </div>
         </div>
-        <div class="chart" id="ov-sched24" style="height:316px;"></div>
-        <div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--hairline);display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:11.5px;color:var(--label-2);">
+        <div class="chart" id="ov-sched24" style="height:278px;"></div>
+        <div style="margin-top:8px;padding-top:8px;border-top:1px solid var(--hairline);display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:11.5px;color:var(--label-2);">
           <div class="legend-row" id="dash-chart-legend">
             <span class="legend-item"><span class="legend-dot" style="background:var(--discharge)"></span>放电套利</span>
             <span class="legend-item"><span class="legend-dot" style="background:var(--charge)"></span>低谷充电</span>
-            <span class="legend-item"><span class="legend-dot" style="background:var(--ts-warning-bg)"></span>分时电价</span>
-            <span class="legend-item"><span class="legend-dot" style="background:var(--label-2)"></span>SOC (%)</span>
+            <span class="legend-item"><span class="legend-dash-price"></span>分时电价</span>
+            <span class="legend-item"><span class="legend-line-soc"></span>SOC (%)</span>
           </div>
           <span class="num" id="dash-chart-hint" style="color:var(--label-3);">${scenario === "baseline" ? "注：基准功率曲线未单列，显示优化曲线供对照" : "单击柱条定位明细"}</span>
         </div>
@@ -1027,7 +1041,7 @@ function renderScheduling(root, d) {
     <div class="floating-dirty-bar" id="sp-dirty-bar">
       <span>${ico("info")} 约束参数有未应用的修改</span>
       <div style="display:flex;gap:8px;">
-        <button type="button" class="btn btn-sm" id="sp-dirty-discard" style="background:#1e293b;color:#f8fafc;border-color:#475569;">放弃修改</button>
+        <button type="button" class="btn btn-sm" id="sp-dirty-discard">放弃修改</button>
         <button type="button" class="pill-btn emerald btn-compact" id="sp-dirty-apply">应用并重算</button>
       </div>
     </div>

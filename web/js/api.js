@@ -332,6 +332,7 @@ function fmtMoney(v) {
 /* 统一温度安全分级（总览、侧栏、热管理三处唯一口径） */
 function tempBadgeInfo(tempC) {
   const t = Number(tempC || 0);
+  if (t >= 55) return { pill: "danger", label: "超过 55℃ 停机线", sbLabel: "超温停机", bar: "var(--thermal)", cls: "delta-neg" };
   if (t >= 45) return { pill: "danger", label: "超过 45℃ 降额线", sbLabel: "已降额", bar: "var(--thermal)", cls: "delta-neg" };
   if (t > 43.5) return { pill: "warn", label: `距 45℃ 降额线 ${(45 - t).toFixed(1)}℃`, sbLabel: "近降额线", bar: "var(--ts-warning-bg)", cls: "delta-warn" };
   return { pill: "safe", label: "低于 45℃ 降额线", sbLabel: "热安全", bar: "var(--discharge)", cls: "delta-pos" };
