@@ -1,4 +1,5 @@
 """路由模块：engine_market（通过 build_router(srv) 延迟绑定服务上下文，保持零循环依赖）。"""
+import math
 import re
 import time
 from dataclasses import replace
@@ -6,9 +7,10 @@ from typing import Any, Literal, Optional
 
 import numpy as np
 import pandas as pd
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+from schemas import validate_iso_day
 
 from src.utils.config import CONFIG
 from src.utils.logger import get_logger
@@ -39,6 +41,13 @@ class BillingReconcileReq(BaseModel):
     dr_penalty_yuan: float = Field(default=0.0, ge=0.0)
     hvac_cost_yuan: float = Field(default=0.0, ge=0.0)
 
+    @field_validator("dr_subsidy_yuan", "dr_penalty_yuan", "hvac_cost_yuan")
+    @classmethod
+    def _v_finite_nonneg(cls, v: float) -> float:
+        if not math.isfinite(v) or v < 0.0:
+            raise ValueError("金额参数须为非负有限数值")
+        return v
+
 
 # ================= v3.2 收益叠加与碳感知 Pareto =================
 class MarketStackReq(BaseModel):
@@ -50,10 +59,20 @@ class MarketStackReq(BaseModel):
     enable_carbon: bool = False
     carbon_price_yuan_per_kg: float = Field(default=0.5, ge=0.0, le=50.0)
 
+    @field_validator("date")
+    @classmethod
+    def _v_date(cls, v: Optional[str]) -> Optional[str]:
+        return validate_iso_day(v)
+
 
 class CarbonParetoReq(BaseModel):
     date: Optional[str] = None
     lambdas: list[float] = Field(default_factory=lambda: [0.0, 0.2, 0.5, 1.0, 2.0, 5.0])
+
+    @field_validator("date")
+    @classmethod
+    def _v_date(cls, v: Optional[str]) -> Optional[str]:
+        return validate_iso_day(v)
 
 
 # ================= v3.3 多站点资产与 VPP FlexEnvelope 聚合 =================
@@ -71,13 +90,34 @@ class VPPSiteItem(BaseModel):
     temp_c: float = 30.0
     cell_v_diff_mv: float = 20.0
     rack_fault_bitmap: int = 0
-    marginal_deg_cost_yuan_per_kwh: float = 0.25
+    marginal_deg_cost_yuan_per_kwh: float = Field(default=0.25, ge=0.0)
+
+    @field_validator(
+        "rated_power_kw",
+        "rated_capacity_kwh",
+        "soc",
+        "temp_c",
+        "cell_v_diff_mv",
+        "marginal_deg_cost_yuan_per_kwh",
+    )
+    @classmethod
+    def _v_finite_site(cls, v: float) -> float:
+        if not math.isfinite(v):
+            raise ValueError("站点参数须为有限数值")
+        return v
 
 
 class VPPDispatchReq(BaseModel):
     target_kw: float
     sites: list[VPPSiteItem]
     dt_hours: float = Field(default=0.25, gt=0.0, le=4.0)
+
+    @field_validator("target_kw", "dt_hours")
+    @classmethod
+    def _v_finite_vpp(cls, v: float) -> float:
+        if not math.isfinite(v):
+            raise ValueError("调度参数须为有限数值")
+        return v
 
 
 
@@ -139,15 +179,17 @@ def build_router(srv: Any) -> APIRouter:
         return {"ok": True, **rep.to_dict()}
 
 
-    @router.post("/api/billing/reconcile", dependencies=[Depends(srv.require_permission("read_dashboard"))])
+    @router.post("/api/billing/reconcile", dependencies=[Depends(srv.require_permission("trigger_solve"))])
     def billing_reconcile(req: BillingReconcileReq):
         from src.engine.billing_reconciler import reconcile_month_bill
+        from src.utils.schedule_override import apply_operator_overrides_month
 
         s = srv._sess()
         with s.lock:
             df = s.df.copy()
             p = dict(s.params)
         month, sub = srv._resolve_month_df(df, req.month)
+        sub, applied_ov = apply_operator_overrides_month(sub, srv._get_ts_store(), month, site_id="default")
         dem_mode = req.demand_mode or CONFIG.demand.mode
         cfg = replace(
             CONFIG,
@@ -172,25 +214,40 @@ def build_router(srv: Any) -> APIRouter:
             )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
-        return {"ok": True, **rep.to_dict()}
+        return {
+            "ok": True,
+            **rep.to_dict(),
+            "applied_operator_override_count": len(applied_ov),
+            "applied_operator_override": applied_ov,
+        }
 
 
-    @router.get("/api/export/bill", dependencies=[Depends(srv.require_permission("export_report"))])
+    @router.get("/api/export/bill", dependencies=[Depends(srv.require_permission("trigger_solve"))])
     def export_bill(
         month: Optional[str] = None,
         demand_mode: Optional[Literal["none", "capacity", "contract", "actual"]] = None,
         optimize_demand: bool = False,
-        hvac_cost_yuan: float = 0.0,
-        dr_subsidy_yuan: float = 0.0,
-        dr_penalty_yuan: float = 0.0,
+        hvac_cost_yuan: float = Query(default=0.0, ge=0.0),
+        dr_subsidy_yuan: float = Query(default=0.0, ge=0.0),
+        dr_penalty_yuan: float = Query(default=0.0, ge=0.0),
     ):
         from src.engine.billing_reconciler import export_bill_excel, reconcile_month_bill
+        from src.utils.schedule_override import apply_operator_overrides_month
+
+        for _k, _v in (
+            ("hvac_cost_yuan", hvac_cost_yuan),
+            ("dr_subsidy_yuan", dr_subsidy_yuan),
+            ("dr_penalty_yuan", dr_penalty_yuan),
+        ):
+            if not math.isfinite(_v) or _v < 0.0:
+                raise HTTPException(422, f"{_k} 须为非负有限数值")
 
         s = srv._sess()
         with s.lock:
             df = s.df.copy()
             p = dict(s.params)
         target, sub = srv._resolve_month_df(df, month)
+        sub, _applied_ov = apply_operator_overrides_month(sub, srv._get_ts_store(), target, site_id="default")
         cfg = replace(
             CONFIG,
             battery=replace(

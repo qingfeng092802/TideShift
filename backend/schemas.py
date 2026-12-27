@@ -2,9 +2,24 @@
 from __future__ import annotations
 
 import math
+import re
+from datetime import datetime
 from typing import Literal, Optional
 
 from pydantic import BaseModel, field_validator, model_validator
+
+
+def validate_iso_day(v: Optional[str]) -> Optional[str]:
+    """校验调度日为纯 YYYY-MM-DD 格式且为真实存在日期。"""
+    if v is None:
+        return None
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", v):
+        raise ValueError(f"date 必须是 YYYY-MM-DD 格式的调度日，收到 {v!r}")
+    try:
+        datetime.strptime(v, "%Y-%m-%d")
+    except ValueError as exc:
+        raise ValueError(f"date 不是有效日期: {v!r}") from exc
+    return v
 
 
 class ParamsReq(BaseModel):

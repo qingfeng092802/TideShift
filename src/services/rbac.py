@@ -4,16 +4,17 @@ from __future__ import annotations
 
 from typing import Dict, FrozenSet, Literal
 
-Role = Literal["viewer", "operator", "admin"]
+Role = Literal["viewer", "operator", "admin", "edge"]
 
 ROLE_PERMISSIONS: Dict[str, FrozenSet[str]] = {
     "viewer": frozenset({"read_dashboard", "export_report", "ask_chat"}),
+    "edge": frozenset({"read_edge_plan"}),
     "operator": frozenset({
-        "read_dashboard", "export_report", "ask_chat",
+        "read_dashboard", "export_report", "ask_chat", "read_edge_plan",
         "trigger_solve", "trigger_dr", "update_params", "upload_data", "run_search",
     }),
     "admin": frozenset({
-        "read_dashboard", "export_report", "ask_chat",
+        "read_dashboard", "export_report", "ask_chat", "read_edge_plan",
         "trigger_solve", "trigger_dr", "update_params", "upload_data", "run_search",
         "approve_search", "manage_providers", "toggle_ems_write", "manage_users",
     }),

@@ -241,7 +241,7 @@ def _node_exe():
 
 
 @pytest.mark.skipif(_node_exe() is None, reason="未安装 node，跳过 JS 语法解析")
-@pytest.mark.parametrize("name", ["app.js", "charts.js", "pages.js", "api.js"])
+@pytest.mark.parametrize("name", ["app.js", "charts.js", "pages.js", "api.js", "markdown.js"])
 def test_js_parses(name):
     """每个前端脚本都必须能被 JS 引擎解析。"""
     import subprocess

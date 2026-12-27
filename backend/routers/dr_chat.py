@@ -6,6 +6,7 @@ import math
 import os
 import re
 import time
+import urllib.parse as _uparse
 import urllib.request as _ureq
 from datetime import datetime
 from typing import Any, Optional
@@ -54,8 +55,17 @@ class ProviderSaveReq(BaseModel):
     state: ProviderStateSchema
 
 
+class ProviderTestPayload(BaseModel):
+    id: Optional[str] = Field(default=None, max_length=64)
+    name: str = Field(default="", max_length=128)
+    base_url: str = Field(default="", max_length=512)
+    api_key: str = Field(default="", max_length=512)
+    api_format: str = Field(default="OpenAI 兼容 (/v1/chat/completions)", max_length=128)
+    models: list[str] = Field(default_factory=list, max_length=32)
+
+
 class ProviderTestReq(BaseModel):
-    provider: dict
+    provider: ProviderTestPayload
 
 
 # ---------------- 对话 ----------------
@@ -165,24 +175,41 @@ def build_router(srv: Any) -> APIRouter:
     def test_provider(req: ProviderTestReq):
         """= 原 _test_llm_connection：最小连通性测试。"""
         provider = req.provider
-        stored = next((p.get("api_key", "") for p in srv._sess().mp_state.get("providers", [])
-                       if p.get("id") == provider.get("id")), "")  # 脱敏回传时空 Key 回退存储值
-        key = provider.get("api_key") or stored or os.getenv("DEEPSEEK_API_KEY", "")
-        if not key:
-            return {"ok": False, "msg": "未配置 API Key"}
-        base = normalize_llm_base_url(provider.get("base_url") or "")
+        base = normalize_llm_base_url(provider.base_url or "")
         if not base:
             return {"ok": False, "msg": "Base URL 为空"}
+        stored_entry = next(
+            (p for p in srv._sess().mp_state.get("providers", []) if provider.id and p.get("id") == provider.id),
+            None,
+        )
+        stored_key = ""
+        if not provider.api_key and stored_entry is not None:
+            s_base = normalize_llm_base_url(str(stored_entry.get("base_url") or ""))
+            u_req = _uparse.urlsplit(base)
+            u_st = _uparse.urlsplit(s_base)
+            if (
+                s_base
+                and u_req.scheme.lower() == u_st.scheme.lower()
+                and (u_req.hostname or "").lower() == (u_st.hostname or "").lower()
+                and (u_req.port or (443 if u_req.scheme.lower() == "https" else 80))
+                == (u_st.port or (443 if u_st.scheme.lower() == "https" else 80))
+            ):
+                stored_key = str(stored_entry.get("api_key", ""))
+            else:
+                return {"ok": False, "msg": "目标 Base URL 与已存供应商不同源，拒绝复用存储 API Key"}
         try:
             assert_safe_llm_url(base)  # SSRF 防护（公共模块 src/utils/url_guard）
         except SSRFBlockedError as e:
             return {"ok": False, "msg": str(e)}
-        model = provider["models"][0] if provider.get("models") else "deepseek-chat"
+        key = provider.api_key or stored_key or os.getenv("DEEPSEEK_API_KEY", "")
+        if not key:
+            return {"ok": False, "msg": "未配置 API Key"}
+        model = provider.models[0] if provider.models else "deepseek-chat"
         t0 = time.time()
         try:
             body = json.dumps({"model": model, "max_tokens": 5,
                                "messages": [{"role": "user", "content": "ping"}]}).encode()
-            if "Anthropic" in provider.get("api_format", ""):
+            if "Anthropic" in (provider.api_format or ""):
                 request = _ureq.Request(base + "/messages", data=body, method="POST",
                                         headers={"content-type": "application/json", "x-api-key": key,
                                                  "anthropic-version": "2023-06-01"})

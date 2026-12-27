@@ -10,11 +10,11 @@ function chartPalette() {
     ambient: "#60a5fa", load: "#60a5fa", loadAct: "#cbd5e1",
     text: "#94a3b8", label3: "#94a3b8", title: "#f1f5f9",
     grid: "rgba(148,163,184,0.14)", axis: "rgba(148,163,184,0.24)",
-    peakBand: "rgba(245,158,11,0.08)", valleyBand: "rgba(59,130,246,0.07)",
+    peakBand: "rgba(251,191,36,0.048)", valleyBand: "rgba(56,189,248,0.055)",
     valleyLabel: "#7dd3fc",
-    tooltipBg: "rgba(15,23,42,0.92)", tooltipBorder: "#334155",
-    tooltipRim: "inset 0 1px 0 rgba(255,255,255,0.08)",
-    tooltipShadow: "0 16px 36px -8px rgba(0,0,0,0.72)",
+    tooltipBg: "rgba(17,24,39,0.97)", tooltipBorder: "#2d4059",
+    tooltipRim: "inset 0 1px 0 rgba(255,255,255,0.06)",
+    tooltipShadow: "0 14px 32px -8px rgba(0,0,0,0.65)",
     cardSolid: "#111827",
     seq: ["#10b981", "#3b82f6", "#f59e0b", "#f43f5e", "#a78bfa"],
   } : {
@@ -26,11 +26,11 @@ function chartPalette() {
     ambient: "#2563eb", load: "#0f172a", loadAct: "#64748b",
     text: "#475569", label3: "#526074", title: "#0f172a",
     grid: "rgba(148,163,184,0.24)", axis: "rgba(148,163,184,0.38)",
-    peakBand: "rgba(245,158,11,0.07)", valleyBand: "rgba(37,99,235,0.05)",
+    peakBand: "rgba(245,158,11,0.055)", valleyBand: "rgba(37,99,235,0.042)",
     valleyLabel: "#1d4ed8",
-    tooltipBg: "rgba(255,255,255,0.95)", tooltipBorder: "#e2e8f0",
+    tooltipBg: "rgba(255,255,255,0.98)", tooltipBorder: "#cbd5e1",
     tooltipRim: "inset 0 1px 0 rgba(255,255,255,0.9)",
-    tooltipShadow: "0 14px 32px -10px rgba(15,23,42,0.18), 0 2px 6px rgba(15,23,42,0.06)",
+    tooltipShadow: "0 12px 28px -8px rgba(15,23,42,0.16), 0 2px 6px rgba(15,23,42,0.05)",
     cardSolid: "#ffffff",
     seq: ["#10b981", "#2563eb", "#d97706", "#e11d48", "#6366f1"],
   };
@@ -56,9 +56,9 @@ function glassTooltip(overrides = {}) {
       fontSize: 12,
       fontFamily: "'IBM Plex Sans',-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',sans-serif",
     },
+    transitionDuration: 0.08,
     extraCssText:
-      `backdrop-filter:blur(24px) saturate(200%);-webkit-backdrop-filter:blur(24px) saturate(200%);` +
-      `border-radius:15px;box-shadow:${p.tooltipShadow},${p.tooltipRim};font-variant-numeric:tabular-nums;min-width:176px;`,
+      `border-radius:12px;box-shadow:${p.tooltipShadow},${p.tooltipRim};font-variant-numeric:tabular-nums;min-width:176px;`,
     axisPointer: {
       type: "line",
       lineStyle: { color: p.label3, width: 1, type: [2, 3] },
@@ -181,14 +181,16 @@ function _nearestHourIdx(hoursRaw, targetHour) {
   return best;
 }
 function _hourTickInterval(n) {
-  if (n >= 80) return 15; // 96点：每4小时整点刻度 00:00, 04:00, 08:00, 12:00, 16:00, 20:00
-  if (n >= 40) return 7;
+  const isNarrow = typeof window !== "undefined" && window.innerWidth < 520;
+  if (n >= 80) return isNarrow ? 23 : 15; // 窄屏每6小时，桌面每4小时整点刻度
+  if (n >= 40) return isNarrow ? 11 : 7;
   return Math.max(0, Math.floor(n / 6) - 1);
 }
 function _niceSymLimit(maxAbs) {
   if (maxAbs <= 500) return 600;
   if (maxAbs <= 1000) return 1000;
-  return Math.ceil(maxAbs / 500) * 500;
+  if (maxAbs <= 1200) return 1200;
+  return Math.ceil(maxAbs / 400) * 400;
 }
 function _movingSmooth(arr, passes = 2) {
   if (!Array.isArray(arr) || arr.length < 5) return arr;
@@ -240,9 +242,10 @@ function tariffMarkAreas(prices, highlightRange) {
       segs.push({ kind, s: i, e: j, span: j - i + 1, price: Number(prices[i]) });
       i = j + 1;
     }
+    const isNarrow = typeof window !== "undefined" && window.innerWidth < 520;
     segs.forEach((g) => {
       const isPeak = g.kind === "peak";
-      const showLbl = g.span >= Math.max(6, Math.floor(prices.length * 0.08));
+      const showLbl = !isNarrow && g.span >= Math.max(6, Math.floor(prices.length * 0.08));
       areas.push([
         {
           xAxis: g.s,
@@ -339,7 +342,7 @@ function chartSched24(el, d, highlightRange = null, opts = {}) {
       symbol: "circle",
       symbolSize: 5,
       showSymbol: false,
-      lineStyle: { color: p.soc, width: 2, cap: "round" },
+      lineStyle: { color: p.soc, width: 1.7, cap: "round", opacity: 0.9 },
       itemStyle: { color: p.soc, borderColor: p.cardSolid, borderWidth: 1.5 },
     },
   ];

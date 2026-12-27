@@ -223,7 +223,7 @@ class StorageOptimizationAgent:
         terminal_soc: Optional[float] | str = "cyclic",
         soc_weighted_degradation: bool = True,
         time_limit_s: int = 120,
-        mip_gap: float = 0.01,
+        mip_gap: Optional[float] = None,
         *,
         load_profile_kw: Optional[np.ndarray] = None,
         demand_cap_kw: Optional[float] = None,
@@ -277,8 +277,15 @@ class StorageOptimizationAgent:
             dr_baseline_kw=dr_baseline_kw,
             hvac_kw=hvac_kw,
             time_limit_s=time_limit_s,
-            mip_gap=mip_gap,
+            mip_gap=0.01 if mip_gap is None else float(mip_gap),
         )
+        if mip_gap is not None:
+            eff_gap = float(mip_gap)
+        elif inp.use_microgrid and inp.load_arr is not None:
+            base_bill = float(np.sum(np.abs(inp.load_arr) * np.abs(inp.price) * self.battery_cfg.time_step_hours))
+            eff_gap = min(0.01, max(0.0001, 1.0 / base_bill)) if base_bill > 100.0 else 0.01
+        else:
+            eff_gap = 0.01
 
         if highspy is not None:
             charge_p, discharge_p, soc_val, deg_obj, solver_status, time_limit_hit, extras = (
@@ -288,7 +295,7 @@ class StorageOptimizationAgent:
                     include_degradation_cost=include_degradation_cost,
                     soc_weighted_degradation=soc_weighted_degradation,
                     time_limit_s=float(time_limit_s),
-                    mip_gap=float(mip_gap),
+                    mip_gap=eff_gap,
                 )
             )
         else:  # pragma: no cover
@@ -300,7 +307,7 @@ class StorageOptimizationAgent:
                     include_degradation_cost=include_degradation_cost,
                     soc_weighted_degradation=soc_weighted_degradation,
                     time_limit_s=int(time_limit_s),
-                    mip_gap=float(mip_gap),
+                    mip_gap=eff_gap,
                 )
             )
 
@@ -312,7 +319,7 @@ class StorageOptimizationAgent:
             deg_obj=deg_obj,
             solver_status=solver_status,
             time_limit_hit=time_limit_hit,
-            mip_gap=float(mip_gap),
+            mip_gap=eff_gap,
             extras=extras,
         )
 

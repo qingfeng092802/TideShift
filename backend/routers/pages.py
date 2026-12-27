@@ -1,6 +1,4 @@
 """路由模块：pages（通过 build_router(srv) 延迟绑定服务上下文，保持零循环依赖）。"""
-import re
-from datetime import datetime
 from typing import Any, Optional
 
 import numpy as np
@@ -8,6 +6,7 @@ import pandas as pd
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, field_validator
+from schemas import validate_iso_day
 
 from src import __version__
 from src.utils.config import CONFIG
@@ -33,16 +32,7 @@ class SolveReq(BaseModel):
         （跨条目投毒）。前端只可能传数据集里的真实日期，收紧成 ISO 日期
         不影响任何正常路径，`tests/test_price_calendar.py` 另有正则守卫。
         """
-        if v is None:
-            return None
-        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", v):
-            raise ValueError(f"date 必须是 YYYY-MM-DD 格式的调度日，收到 {v!r}")
-        try:
-            # 正则只保证形状，这里再确认它是一个真实存在的日期（拒绝 2024-13-45）
-            datetime.strptime(v, "%Y-%m-%d")
-        except ValueError as exc:
-            raise ValueError(f"date 不是有效日期: {v!r}") from exc
-        return v
+        return validate_iso_day(v)
 
 
 

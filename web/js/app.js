@@ -564,7 +564,9 @@ const App = {
       if (e.status === 409) {
         sec.innerHTML = ""; // 等待求解 veil
       } else {
-        sec.innerHTML = `<div class="empty-state"><div class="ico">${ico("warn")}</div><div class="t">页面数据加载失败</div><div class="d">${esc(e.message)}</div><div style="margin-top:10px;"><button class="btn btn-sm" onclick="location.reload()">重试</button></div></div>`;
+        sec.innerHTML = `<div class="empty-state"><div class="ico">${ico("warn")}</div><div class="t">页面数据加载失败</div><div class="d">${esc(e.message)}</div><div style="margin-top:10px;"><button type="button" class="btn btn-sm" id="page-retry-btn">重试</button></div></div>`;
+        const retryBtn = sec.querySelector("#page-retry-btn");
+        if (retryBtn) retryBtn.addEventListener("click", () => this.showPage(id));
         console.error("[renderPage]", e);
       }
     }
@@ -748,6 +750,8 @@ window.__showLogin = function () {
   if ($("#login-veil")) return;
   const dlg = document.createElement("dialog");
   dlg.id = "login-veil";
+  dlg.setAttribute("aria-label", "系统登录");
+  dlg.setAttribute("closedby", "none");
   dlg.innerHTML = `
     <div class="login-logo">${ico("bolt")}</div>
     <div class="login-title">储能调度系统</div>
@@ -757,7 +761,13 @@ window.__showLogin = function () {
     <button class="btn btn-primary" id="login-btn" style="width:100%;margin-top:12px;">登 录</button>
     <div id="login-msg" class="caption" style="margin-top:8px;color:var(--danger,#ff6b6b);"></div>`;
   document.body.appendChild(dlg);
-  dlg.addEventListener("cancel", (e) => e.preventDefault()); // 未登录不允许 Esc 关闭登录层
+  let _loginAllowClose = false;
+  dlg.addEventListener("cancel", (e) => { e.preventDefault(); e.stopPropagation(); }); // 未登录不允许 Esc 关闭登录层
+  dlg.addEventListener("close", () => {
+    if (!_loginAllowClose && dlg.isConnected && !dlg.open) {
+      setTimeout(() => { if (!_loginAllowClose && dlg.isConnected && !dlg.open) { try { dlg.showModal(); } catch {} } }, 0);
+    }
+  });
   dlg.showModal();
   let loginInFlight = false;
   const btn = $("#login-btn");
@@ -773,7 +783,7 @@ window.__showLogin = function () {
       const r = await fetch("/api/auth/login", {
         method: "POST",
         credentials: "same-origin",
-        headers: { "Content-Type": "application/json", "X-Auth-Mode": "cookie" },
+        headers: { "Content-Type": "application/json", "X-Auth-Mode": "cookie", "X-Requested-With": "TideShift" },
         body: JSON.stringify({ username: u, password: p }),
       });
       const d = await r.json();
@@ -787,7 +797,7 @@ window.__showLogin = function () {
           const cr = await fetch("/api/auth/change-password", {
             method: "POST",
             credentials: "same-origin",
-            headers: { "Content-Type": "application/json" },
+            headers: { "Content-Type": "application/json", "X-Requested-With": "TideShift" },
             body: JSON.stringify({ old_password: p, new_password: np }),
           });
           changed = cr.ok;
@@ -795,9 +805,10 @@ window.__showLogin = function () {
         }
         // 没改成就不能 reload：带着一个全接口 403 的 token 回首页只会白屏。
         // 交给改密浮层，它有自己的重试与"退出登录"活口。
-        if (!changed) { navigated = true; dlg.remove(); window.__requireChangePassword(p); return; }
+        if (!changed) { navigated = true; _loginAllowClose = true; dlg.remove(); window.__requireChangePassword(p); return; }
       }
       navigated = true;
+      _loginAllowClose = true;
       dlg.remove();
       location.reload();
     } catch (e) {
@@ -829,6 +840,8 @@ window.__requireChangePassword = function (prefillOld) {
   if (document.getElementById("pwd-veil")) return;
   const dlg = document.createElement("dialog");
   dlg.id = "pwd-veil";
+  dlg.setAttribute("aria-label", "修改初始口令");
+  dlg.setAttribute("closedby", "none");
   dlg.innerHTML = `
     <div class="login-logo">${ico("lock")}</div>
     <div class="login-title">请先修改初始口令</div>
@@ -841,7 +854,13 @@ window.__requireChangePassword = function (prefillOld) {
     </div>
     <div id="pw-msg" class="caption" style="margin-top:8px;color:var(--danger,#ff6b6b);"></div>`;
   document.body.appendChild(dlg);
-  dlg.addEventListener("cancel", (e) => e.preventDefault());   // Esc 不给关，关掉就是白屏
+  let _pwdAllowClose = false;
+  dlg.addEventListener("cancel", (e) => { e.preventDefault(); e.stopPropagation(); });   // Esc 不给关，关掉就是白屏
+  dlg.addEventListener("close", () => {
+    if (!_pwdAllowClose && dlg.isConnected && !dlg.open) {
+      setTimeout(() => { if (!_pwdAllowClose && dlg.isConnected && !dlg.open) { try { dlg.showModal(); } catch {} } }, 0);
+    }
+  });
   if (prefillOld) dlg.querySelector("#pw-old").value = prefillOld;
   dlg.showModal();
   const msg = dlg.querySelector("#pw-msg");
@@ -855,14 +874,15 @@ window.__requireChangePassword = function (prefillOld) {
       const r = await fetch("/api/auth/change-password", {
         method: "POST",
         credentials: "same-origin",
-        headers: { "Content-Type": "application/json", ...authHeaders() },
+        headers: { "Content-Type": "application/json", "X-Requested-With": "TideShift", ...authHeaders() },
         body: JSON.stringify({ old_password: o, new_password: n }),
       });
       const d = await r.json().catch(() => ({}));
       if (r.status === 401) {          // token 过期：回到登录层，别卡在改密框里
-        authLogout(); dlg.remove(); window.__showLogin(); return;
+        authLogout(); _pwdAllowClose = true; dlg.remove(); window.__showLogin(); return;
       }
       if (!r.ok) { msg.textContent = d.detail || `修改失败（HTTP ${r.status}）`; return; }
+      _pwdAllowClose = true;
       dlg.remove();
       location.reload();               // 只有真改成功才重载，否则又是白屏一趟
     } catch (e) {
@@ -871,8 +891,12 @@ window.__requireChangePassword = function (prefillOld) {
   };
   dlg.querySelector("#pw-btn").addEventListener("click", submit);
   dlg.querySelector("#pw-out").addEventListener("click", () => {
-    fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" }).catch(() => {});
-    authLogout(); dlg.remove(); window.__showLogin();
+    fetch("/api/auth/logout", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "X-Requested-With": "TideShift" },
+    }).catch(() => {});
+    authLogout(); _pwdAllowClose = true; dlg.remove(); window.__showLogin();
   });
   dlg.addEventListener("keydown", (ev) => { if (ev.key === "Enter") submit(); });
   setTimeout(() => dlg.querySelector(prefillOld ? "#pw-new" : "#pw-old").focus(), 50);
@@ -881,6 +905,12 @@ window.__requireChangePassword = function (prefillOld) {
 /* 清理历史遗留 localStorage JWT；实际会话状态由 HttpOnly Cookie 与 /api/bootstrap 401 判定 */
 (function () {
   localStorage.removeItem(AUTH_TOKEN_KEY);
+  document.addEventListener("change", (ev) => {
+    const t = ev.target;
+    if (t && t.matches && t.matches('input[type="checkbox"][role="switch"]')) {
+      t.setAttribute("aria-checked", t.checked ? "true" : "false");
+    }
+  });
 })();
 
 Object.assign(App, {
@@ -1041,7 +1071,7 @@ Object.assign(App, {
       const r = await fetch("/api/chat/stream", {
         method: "POST",
         credentials: "same-origin",
-        headers: { "Content-Type": "application/json", ...authHeaders() },
+        headers: { "Content-Type": "application/json", "X-Requested-With": "TideShift", ...authHeaders() },
         body: JSON.stringify({ message: q }),
       });
       if (r.status === 401) {

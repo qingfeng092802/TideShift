@@ -75,6 +75,12 @@ def _persist_solve_result(
             if isinstance(viz, dict) and viz.get("load_forecast") is not None:
                 fc = (f"forecast:{run_id}", [float(x) for x in viz["load_forecast"]])
             applied_ov = viz.get("applied_operator_override", []) if isinstance(viz, dict) else []
+            targets_kw = None
+            if isinstance(viz, dict) and viz.get("charge_power") is not None and viz.get("discharge_power") is not None:
+                ch_arr = list(viz["charge_power"])[:96]
+                dis_arr = list(viz["discharge_power"])[:96]
+                if len(ch_arr) == len(dis_arr) and len(ch_arr) > 0:
+                    targets_kw = [round(float(d) - float(c), 3) for d, c in zip(dis_arr, ch_arr, strict=True)]
             summary = {
                 "actor": actor,
                 "cache_hit": bool(cache_hit),
@@ -85,6 +91,8 @@ def _persist_solve_result(
                 "equivalent_cycles": float(getattr(report, "equivalent_cycles", 0.0)),
                 "applied_operator_override": applied_ov,
             }
+            if targets_kw is not None:
+                summary["targets_kw"] = targets_kw
             _PERSIST_SITE_DAY(
                 site_id="default",
                 day_df=day_df,
@@ -124,7 +132,11 @@ def _cache_key_payload(s: "AppState", *, include_degradation: Optional[bool] = N
     for sig in _active_manual_dr_for_date(s, s.selected_date):
         dr.append((str(sig.start_time), str(sig.end_time), getattr(sig, "target_reduction_kw", 0),
                    getattr(sig, "subsidy_per_kwh", 0), getattr(sig, "dr_type", "")))
+    from src.utils.schedule_override import operator_override_digest
+
     bat = CONFIG.battery
+    ovr_store = _GET_TS_STORE() if _GET_TS_STORE is not None else None
+    ovr_sig = operator_override_digest(ovr_store, str(s.selected_date), site_id="default")
     return "|".join([
         str(s.selected_date),
         f"pv{PRICE_RULE_VERSION}",
@@ -144,6 +156,7 @@ def _cache_key_payload(s: "AppState", *, include_degradation: Optional[bool] = N
         "1" if p.get("optimize_demand_charge", False) else "0",
         f"{p.get('month_to_date_peak_kw', 0.0)}",
         str(p.get("dr_settlement_mode", "delta_power")),
+        f"ovr{ovr_sig}",
         s.data_fingerprint(),
     ])
 
@@ -394,9 +407,28 @@ def start_solve(force_recompute: bool = False, *, actor: str = "session"):
                 s.dr_overlap_warning = warn
                 s._SOLVED_KEYS.add(ck)
                 _cap_solved_keys(s)
-                _persist_solve_result(s, report, viz, ck, actor=actor, cache_hit=False)
-                s.update_progress(running=False, percent=100,
-                                  label="全部智能体执行完毕", done=True, warning=warn)
+                persisted, persist_error = _persist_solve_result(s, report, viz, ck, actor=actor, cache_hit=False)
+                if not persisted:
+                    s.update_progress(
+                        running=False,
+                        percent=0,
+                        label="结果持久化失败",
+                        done=False,
+                        persisted=False,
+                        persist_error=persist_error,
+                        error=f"结果持久化失败：{persist_error}",
+                        warning=warn,
+                    )
+                else:
+                    s.update_progress(
+                        running=False,
+                        percent=100,
+                        label="全部智能体执行完毕",
+                        done=True,
+                        persisted=True,
+                        persist_error=None,
+                        warning=warn,
+                    )
             _log.info("求解完成 key=%s 用时=%.2fs", ck[:8], time.time() - t0)
         except Exception as e:
             _log.error("求解失败 key=%s: %s", ck[:8], e, exc_info=True)

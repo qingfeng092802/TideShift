@@ -65,6 +65,30 @@ def main() -> int:
             print(f"[{status}] {name:5s} {fg_k} ({fg}) on {bg_k} ({bg}) = {ratio:.2f}:1 (>= {threshold})")
             if ratio < threshold:
                 failures.append((name, fg_k, bg_k, ratio))
+
+    # 扩展校验：深色 .pill-btn.emerald 对比度与 pages.js 禁止文字误用 var(--accent)
+    m_em = re.search(
+        r'html\[data-theme="dark"\]\s+\.pill-btn\.emerald\s*\{[^}]*background:\s*(#[0-9a-fA-F]{6})',
+        css,
+    )
+    if m_em:
+        em_bg = m_em.group(1).lower()
+        em_ratio = contrast_ratio("#ffffff", em_bg)
+        em_ok = em_ratio >= 4.5
+        print(
+            f"[{'PASS' if em_ok else 'FAIL'}] dark  #ffffff on .pill-btn.emerald ({em_bg}) = {em_ratio:.2f}:1 (>= 4.5)"
+        )
+        if not em_ok:
+            failures.append(("dark", ".pill-btn.emerald", em_bg, em_ratio))
+
+    pages_js = CSS_PATH.parents[1] / "js" / "pages.js"
+    if pages_js.exists():
+        bad_accent = re.findall(r"color:\s*var\(--accent\)", pages_js.read_text(encoding="utf-8"))
+        if bad_accent:
+            print(f"[FAIL] pages.js 发现 {len(bad_accent)} 处文字误用 color:var(--accent)", file=sys.stderr)
+            return 1
+        print("[PASS] pages.js 0 处文字误用 color:var(--accent)")
+
     if failures:
         print(f"\n对比度校验失败：{len(failures)} 项未达 WCAG AA", file=sys.stderr)
         return 1

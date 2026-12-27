@@ -1,4 +1,5 @@
 """路由模块：engine_core（通过 build_router(srv) 延迟绑定服务上下文，保持零循环依赖）。"""
+import math
 import os
 import time
 import uuid
@@ -8,7 +9,8 @@ from typing import Any, Callable, Dict, List, Literal, Optional
 import numpy as np
 import pandas as pd
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+from schemas import validate_iso_day
 
 from src.data import upload_adapter as _upload_adapter
 from src.utils.config import CONFIG
@@ -28,10 +30,20 @@ class MPCBacktestReq(BaseModel):
     include_strategies: bool = False
     dr_events: Optional[List[Dict[str, Any]]] = None
 
+    @field_validator("date")
+    @classmethod
+    def _v_date(cls, v: Optional[str]) -> Optional[str]:
+        return validate_iso_day(v)
+
 
 class QuantileForecastReq(BaseModel):
     date: Optional[str] = None
     val_days: int = Field(default=3, ge=1, le=7)
+
+    @field_validator("date")
+    @classmethod
+    def _v_date(cls, v: Optional[str]) -> Optional[str]:
+        return validate_iso_day(v)
 
 
 # ================= v3.0 物理对比 / 参数寻优 / 光储充微网 =================
@@ -44,6 +56,11 @@ class PhysicsCompareReq(BaseModel):
     enable_calendar_aging: bool = True
     enable_self_discharge: bool = False
 
+    @field_validator("date")
+    @classmethod
+    def _v_date(cls, v: Optional[str]) -> Optional[str]:
+        return validate_iso_day(v)
+
 
 class SearchRunReq(BaseModel):
     date: Optional[str] = None
@@ -51,6 +68,11 @@ class SearchRunReq(BaseModel):
     search_steps: Literal[24, 48, 96] = 24
     verify_steps: Literal[24, 48, 96] = 96
     deadline_s: float = Field(default=60.0, ge=5.0, le=120.0)
+
+    @field_validator("date")
+    @classmethod
+    def _v_date(cls, v: Optional[str]) -> Optional[str]:
+        return validate_iso_day(v)
 
 
 class SearchApproveReq(BaseModel):
@@ -77,6 +99,11 @@ class MicrogridSimReq(BaseModel):
     transformer_limit_kw: Optional[float] = Field(default=None, gt=0.0, le=50000.0)
     optimize_demand: bool = False
     deferrable_loads: list[DeferrableLoadItem] = Field(default_factory=list)
+
+    @field_validator("date")
+    @classmethod
+    def _v_date(cls, v: Optional[str]) -> Optional[str]:
+        return validate_iso_day(v)
 
 
 
@@ -417,13 +444,24 @@ def build_router(srv: Any) -> APIRouter:
             "rated_power_kw": ("rated_power", float),
             "rated_power": ("rated_power", float),
         }
-        applied = {}
+        applied: dict[str, float] = {}
         s = srv._sess()
         with s.lock:
             for k, v in (req.params or {}).items():
                 if k in allowed_map:
+                    if isinstance(v, bool):
+                        raise HTTPException(422, f"采纳参数 {k} 不能为布尔值")
+                    try:
+                        raw_num = float(v)
+                    except (TypeError, ValueError) as exc:
+                        raise HTTPException(422, f"采纳参数 {k} 须为有效数值") from exc
+                    if not math.isfinite(raw_num):
+                        raise HTTPException(422, f"采纳参数 {k} 须为有限数值")
                     pk, conv = allowed_map[k]
-                    applied[pk] = conv(v)
+                    val = conv(raw_num)
+                    if pk == "rated_power" and not (50.0 <= val <= 10000.0):
+                        raise HTTPException(422, f"采纳参数 rated_power 须位于 [50, 10000] kW，收到 {val}")
+                    applied[pk] = val
             merged_min = applied.get("soc_min", s.params["soc_min"])
             merged_max = applied.get("soc_max", s.params["soc_max"])
             if not (0.0 <= merged_min < merged_max <= 100.0):
