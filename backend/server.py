@@ -12,6 +12,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # 项目根
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))                  # backend/
 
+import math
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -20,6 +21,7 @@ from typing import Any
 import auth as auth_mod
 import errors as errors_mod
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from middleware import (
@@ -378,6 +380,23 @@ app = FastAPI(
 )
 
 
+def _json_safe(val: Any) -> Any:
+    if isinstance(val, float) and not math.isfinite(val):
+        return str(val)
+    if isinstance(val, dict):
+        return {k: _json_safe(v) for k, v in val.items()}
+    if isinstance(val, (list, tuple)):
+        return [_json_safe(v) for v in val]
+    if isinstance(val, Exception):
+        return str(val)
+    return val
+
+
+@app.exception_handler(RequestValidationError)
+async def _safe_validation_error_handler(_request: Request, exc: RequestValidationError):
+    return JSONResponse(status_code=422, content={"detail": _json_safe(exc.errors())})
+
+
 @app.middleware("http")
 async def _jwt_auth_middleware(request: Request, call_next):
     path = request.url.path
@@ -393,7 +412,7 @@ async def _jwt_auth_middleware(request: Request, call_next):
             and auth_mod.hmac.compare_digest(edge_tok_hdr.encode("utf-8"), edge_tok_cfg.encode("utf-8"))
         ):
             request.state.user = "edge-machine"
-            request.state.role = "viewer"
+            request.state.role = "edge"
             response = await call_next(request)
             for k, v in _SECURITY_HEADERS.items():
                 response.headers.setdefault(k, v)

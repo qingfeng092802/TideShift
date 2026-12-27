@@ -67,6 +67,8 @@ def build_router(srv: Any) -> APIRouter:
             requires_confirmation=False,
         )
         store = srv._get_ts_store()
-        return persist_operator_override(store, draft, site_id=req.site_id, actor=actor)
+        res = persist_operator_override(store, draft, site_id=req.site_id, actor=actor)
+        srv._sess().clear_solve_state()
+        return res
 
     return router

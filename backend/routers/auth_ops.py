@@ -170,7 +170,7 @@ def build_router(srv: Any) -> APIRouter:
         连 `meta` 一起返回：追溯页要按当前脱敏级别解释"为什么这里看不到问题原文"，
         级别与环形容量都由环境变量决定，不能在前端另写一份默认值。
         """
-        return {"runs": trace.recent(max(1, min(int(limit or 20), 50))),
+        return {"runs": trace.recent(max(1, min(int(limit or 20), 64))),
                 "meta": trace.status()}
 
 
@@ -209,7 +209,10 @@ def build_router(srv: Any) -> APIRouter:
             ok, audit_count = srv._get_ts_store().verify_audit_chain()
             df, _ = srv._shared_base_data()
             ready = bool(ok and len(df) > 0)
-            return {"ok": ready, "version": __version__, "audit_chain_ok": ok, "audit_count": audit_count}
+            return JSONResponse(
+                {"ok": ready, "version": __version__, "audit_chain_ok": ok, "audit_count": audit_count},
+                status_code=200 if ready else 503,
+            )
         except Exception as exc:
             _log.warning("readyz 检查失败: %s", exc)
             return JSONResponse(

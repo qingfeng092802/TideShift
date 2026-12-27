@@ -2,6 +2,7 @@
 """运维自然语言排班/检修语义转结构化草案解析器（规则优先，绝不直控 PCS）。"""
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import asdict, dataclass
 from datetime import date, timedelta
@@ -202,6 +203,79 @@ def apply_operator_overrides(
         return df, []
 
     out_df = df.copy()
+    applied = []
+    ts_iso_series = pd.to_datetime(out_df["timestamp"]).map(lambda t: t.isoformat())
+    for idx, ts_iso in ts_iso_series.items():
+        if ts_iso in by_ts:
+            b = by_ts[ts_iso]
+            scale = float(b["value"])
+            out_df.at[idx, "load_kw"] = float(out_df.at[idx, "load_kw"]) * scale
+            applied.append({
+                "event_time": ts_iso,
+                "load_scale": scale,
+                "belief_time": b["belief_time"],
+                "source": b["source"],
+            })
+    return out_df, applied
+
+
+def operator_override_digest(
+    store,
+    target_date: str,
+    *,
+    site_id: str = "default",
+    as_of: Optional[str] = None,
+) -> str:
+    """计算目标日当前有效 operator_override 信念的稳定 SHA-256 摘要前 16 位。"""
+    import pandas as pd
+
+    if store is None or not target_date:
+        return "none"
+    sensor_id = f"{site_id}:operator_override"
+    cutoff = as_of or pd.Timestamp.now().isoformat()
+    beliefs = store.query_beliefs_as_of(sensor_id, as_of=cutoff, source="operator_override")
+    if not beliefs:
+        return "none"
+    prefix = str(target_date)
+    items = [
+        (pd.Timestamp(b["event_time"]).isoformat(), round(float(b["value"]), 6), str(b["belief_time"]))
+        for b in beliefs
+        if pd.Timestamp(b["event_time"]).isoformat().startswith(prefix)
+    ]
+    if not items:
+        return "none"
+    items.sort()
+    raw = "|".join(f"{et}:{sc}:{bt}" for et, sc, bt in items)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def apply_operator_overrides_month(
+    df_month,
+    store,
+    month: str,
+    *,
+    site_id: str = "default",
+    as_of: Optional[str] = None,
+):
+    """将整月各日期有效的 operator_override 信念按槽位乘到负荷曲线，返回 (df, applied_list)。"""
+    import pandas as pd
+
+    if store is None or df_month is None or df_month.empty:
+        return df_month, []
+    sensor_id = f"{site_id}:operator_override"
+    cutoff = as_of or pd.Timestamp.now().isoformat()
+    beliefs = store.query_beliefs_as_of(sensor_id, as_of=cutoff, source="operator_override")
+    if not beliefs:
+        return df_month, []
+    prefix = str(month)
+    by_ts = {}
+    for b in beliefs:
+        et = pd.Timestamp(b["event_time"]).isoformat()
+        if et.startswith(prefix):
+            by_ts[et] = b
+    if not by_ts:
+        return df_month, []
+    out_df = df_month.copy()
     applied = []
     ts_iso_series = pd.to_datetime(out_df["timestamp"]).map(lambda t: t.isoformat())
     for idx, ts_iso in ts_iso_series.items():
