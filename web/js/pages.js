@@ -474,7 +474,7 @@ function renderDashboard(root, d) {
           <div class="kpi-icon-box ${tInfo.pill}">${ico(activeTemp >= 45 ? "alertFilled" : "thermometer")}</div>
         </div>
         <div class="kpi-bar-mini"><div class="kpi-bar-fill" style="width:${tempPct.toFixed(1)}%;background:${tInfo.bar}"></div></div>
-        <div class="kpi-foot">
+        <div class="kpi-foot" style="flex-wrap:wrap;gap:4px 8px;">
           <span class="status-pill ${tInfo.pill}">${activeTemp >= 45 ? ico("alertFilled") : ico("shield")} ${tInfo.label}</span>
           <span class="num" style="font-size:11.5px;color:var(--label-2);">停机红线 55.0°C · ${activeTemp >= 45 ? `超45°C ${Math.abs(Number(tempMargin))}°C` : `距55°C 余 ${stopMargin}°C`}</span>
         </div>
@@ -1279,7 +1279,7 @@ function renderScheduling(root, d) {
       const hvacPill = `<span class="status-pill info num">HVAC 辅耗 +${Number(r.rc2.hvac_energy_kwh).toFixed(1)} kWh</span>`;
       out.innerHTML = `<div style="margin-bottom:8px;">${dtPill}${hvacPill}</div>`
         + `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;">`
-        + `<div><span style="color:var(--text-3);">叠加净收益</span><br><b class="num" style="color:var(--accent);">${fmtM(r.stacked_net_yuan)}</b></div>`
+        + `<div><span style="color:var(--text-3);">叠加净收益</span><br><b class="num" style="color:var(--accent-text);">${fmtM(r.stacked_net_yuan)}</b></div>`
         + `<div><span style="color:var(--text-3);">套利 / 纯套利基线</span><br><b class="num">${fmtM(r.arbitrage_yuan)} / ${fmtM(r.base_net_yuan)}</b></div>`
         + `<div><span style="color:var(--text-3);">调频 / 上 / 下备用</span><br><b class="num">${fmtM(r.reg_rev_yuan)} / ${fmtM(r.up_rev_yuan)} / ${fmtM(r.down_rev_yuan)}</b></div>`
         + `<div><span style="color:var(--text-3);">衰减(常规/调频预留)</span><br><b class="num">${fmtM(r.degradation_yuan)} / ${fmtM(r.reg_deg_yuan)}</b></div>`
@@ -1362,11 +1362,11 @@ function renderForecast(root, d) {
       <div class="body" style="display:block;padding-top:16px;">
         <div class="grid grid-2" style="gap:12px 18px;">
           <div class="field"><label for="xgb-depth">最大树深度 (3-12)</label><input type="number" id="xgb-depth" aria-label="最大树深度" min="3" max="12" step="1" required value="${State.boot.params.xgb_max_depth}"></div>
-          <div class="field"><label for="xgb-tc">启用温度物理修正</label><label class="switch"><input type="checkbox" id="xgb-tc" aria-label="启用温度物理修正" ${State.boot.params.xgb_temp_corr ? "checked" : ""}><span class="track"></span></label></div>
+          <div class="field"><label for="xgb-tc">启用温度物理修正</label><label class="switch"><input type="checkbox" role="switch" aria-checked="${State.boot.params.xgb_temp_corr ? "true" : "false"}" id="xgb-tc" aria-label="启用温度物理修正" ${State.boot.params.xgb_temp_corr ? "checked" : ""}><span class="track"></span></label></div>
           <div class="field"><label for="xgb-lr">学习率 (0.01-0.5)</label><input type="number" id="xgb-lr" aria-label="学习率" min="0.01" max="0.5" step="0.01" required value="${State.boot.params.xgb_lr}"></div>
-          <div class="field"><label for="xgb-floor">启用工艺负荷保底</label><label class="switch"><input type="checkbox" id="xgb-floor" aria-label="启用工艺负荷保底" ${State.boot.params.xgb_floor ? "checked" : ""}><span class="track"></span></label></div>
+          <div class="field"><label for="xgb-floor">启用工艺负荷保底</label><label class="switch"><input type="checkbox" role="switch" aria-checked="${State.boot.params.xgb_floor ? "true" : "false"}" id="xgb-floor" aria-label="启用工艺负荷保底" ${State.boot.params.xgb_floor ? "checked" : ""}><span class="track"></span></label></div>
           <div class="field"><label for="xgb-n">估计器数量 (50-500)</label><input type="number" id="xgb-n" aria-label="估计器数量" min="50" max="500" step="10" required value="${State.boot.params.xgb_n_est}"></div>
-          <div class="field"><label for="xgb-rec">启用递归预测</label><label class="switch"><input type="checkbox" id="xgb-rec" aria-label="启用递归预测" ${State.boot.params.xgb_recursive ? "checked" : ""}><span class="track"></span></label></div>
+          <div class="field"><label for="xgb-rec">启用递归预测</label><label class="switch"><input type="checkbox" role="switch" aria-checked="${State.boot.params.xgb_recursive ? "true" : "false"}" id="xgb-rec" aria-label="启用递归预测" ${State.boot.params.xgb_recursive ? "checked" : ""}><span class="track"></span></label></div>
         </div>
         <div style="margin-top:12px;display:flex;justify-content:flex-end;">
           <button type="button" class="btn btn-sm" id="xgb-reset-def">${ico("refresh")} 恢复安全默认超参</button>
@@ -1414,8 +1414,8 @@ function renderForecast(root, d) {
         <div class="panel-card" style="margin-top:12px;">
           <div class="panel-title">${ico("thermometer")} 传热学物理修正</div>
           <div class="metric-row"><span class="metric-label">商业冷负荷</span><span class="metric-value" style="color:var(--blue);">+4-6%/℃</span></div>
-          <div class="metric-row"><span class="metric-label">工业制冷负荷</span><span class="metric-value" style="color:var(--accent);">+2-3%/℃</span></div>
-          <div class="metric-row"><span class="metric-label">工艺保底</span><span class="metric-value" style="color:var(--accent);">最低负荷约束</span></div>
+          <div class="metric-row"><span class="metric-label">工业制冷负荷</span><span class="metric-value" style="color:var(--accent-text);">+2-3%/℃</span></div>
+          <div class="metric-row"><span class="metric-label">工艺保底</span><span class="metric-value" style="color:var(--accent-text);">最低负荷约束</span></div>
         </div>
       </div>
     </div>
@@ -1425,10 +1425,10 @@ function renderForecast(root, d) {
       <div class="chart-card"><div class="chart-title">误差分布（MAPE）</div><div class="chart" id="fc-hist" style="height:210px;"></div></div>
       <div class="panel-card" style="display:flex;flex-direction:column;justify-content:center;text-align:center;">
         <div class="panel-title" style="text-align:center;">${ico("thermometer")} 物理修正效果</div>
-        <div style="font-size:26px;color:var(--accent);font-weight:700;font-family:var(--font-num);">${physStr}</div>
+        <div style="font-size:26px;color:var(--accent-text);font-weight:700;font-family:var(--font-num);">${physStr}</div>
         <div style="font-size:10px;color:var(--text-3);">准确率提升</div>
         <div class="metric-row" style="margin-top:10px;border:none;"><span class="metric-label">纯AI拟合</span><span class="metric-value" style="color:var(--danger);">MAPE ${k.mape_raw.toFixed(1)}%</span></div>
-        <div class="metric-row" style="border:none;"><span class="metric-label">+物理修正</span><span class="metric-value" style="color:var(--accent);">MAPE ${k.mape.toFixed(1)}%</span></div>
+        <div class="metric-row" style="border:none;"><span class="metric-label">+物理修正</span><span class="metric-value" style="color:var(--accent-text);">MAPE ${k.mape.toFixed(1)}%</span></div>
       </div>
       <div class="chart-card"><div class="chart-title">日期类型负荷形态</div><div class="chart" id="fc-profile" style="height:210px;"></div></div>
     </div>
@@ -1509,10 +1509,12 @@ function renderForecast(root, d) {
   const resetXgb = $("#xgb-reset-def", root);
   if (resetXgb) resetXgb.addEventListener("click", () => {
     $("#xgb-depth", root).value = 6;
-    $("#xgb-lr", root).value = 0.08;
-    $("#xgb-n", root).value = 240;
+    $("#xgb-lr", root).value = 0.1;
+    $("#xgb-n", root).value = 200;
     $("#xgb-tc", root).checked = true;
     $("#xgb-floor", root).checked = true;
+    $("#xgb-rec", root).checked = true;
+    ["#xgb-tc", "#xgb-floor", "#xgb-rec"].forEach((s) => { const el = $(s, root); if (el) el.setAttribute("aria-checked", "true"); });
     toast("已填回安全默认超参，点击「重新预测」生效");
   });
   let fcChartInst = chartLoad($("#fc-main", root), d, false, "eng", "all");
@@ -1535,9 +1537,9 @@ function renderForecast(root, d) {
   // 无实际负荷时后端返回 synthetic=true（空直方图）——明确显示"暂无数据"而非编造分布
   const histEl = $("#fc-hist", root);
   if (d.error_hist_synthetic) {
-    const box = histEl.closest ? histEl.closest(".panel-card") : null;
-    if (box && box.querySelector(".panel-title")) {
-      box.querySelector(".panel-title").insertAdjacentHTML("beforeend",
+    const box = histEl.closest ? histEl.closest(".chart-card") : null;
+    if (box && box.querySelector(".chart-title")) {
+      box.querySelector(".chart-title").insertAdjacentHTML("beforeend",
         ` <span class="status-tag st-warn">暂无实际数据</span>`);
     }
   } else {
@@ -1695,7 +1697,7 @@ function renderThermal(root, d) {
         <div class="metric-row"><span class="metric-label">热阻 R_th</span><span class="metric-value">${thermalVal("resistance_k_w", " K/W")}</span></div>
         <div class="metric-row"><span class="metric-label">内阻 R</span><span class="metric-value">${thermalVal("internal_resistance_mohm", " mΩ")}</span></div>
         <div class="metric-row"><span class="metric-label">环境温度</span><span class="metric-value">${d.ambient_mean.toFixed(1)}℃</span></div>
-        <div class="metric-row"><span class="metric-label">降额阈值</span><span class="metric-value" style="color:var(--accent);">${thermalVal("temp_normal_max", "℃")}</span></div>
+        <div class="metric-row"><span class="metric-label">降额阈值</span><span class="metric-value" style="color:var(--accent-text);">${thermalVal("temp_normal_max", "℃")}</span></div>
         <div class="metric-row"><span class="metric-label">停止阈值</span><span class="metric-value" style="color:var(--danger);">${thermalVal("temp_safe_max", "℃")}</span></div>
       </div>
       <div class="chart-card"><div class="chart" id="th-decay" style="height:230px;"></div></div>
@@ -1893,7 +1895,7 @@ function renderDemandResponse(root, d) {
               <span class="status-tag ${x.accepted ? "st-ok" : "st-danger"}">${x.accepted ? ico("check") + " 接受" : ico("cross") + " 拒绝"}</span></div>
             <div class="metric-row" style="border:none;padding:3px 0;"><span class="metric-label">时段</span><span class="metric-value">${esc(x.time)}</span></div>
             <div class="metric-row" style="border:none;padding:3px 0;"><span class="metric-label">目标/实际</span><span class="metric-value">${x.target.toFixed(0)}/${x.actual.toFixed(0)}kW</span></div>
-            <div class="metric-row" style="border:none;padding:3px 0;"><span class="metric-label">补贴/净收益</span><span class="metric-value" style="color:var(--accent);">¥${x.subsidy.toFixed(2)}/¥${x.net.toFixed(2)}</span></div>
+            <div class="metric-row" style="border:none;padding:3px 0;"><span class="metric-label">补贴/净收益</span><span class="metric-value" style="color:var(--accent-text);">¥${x.subsidy.toFixed(2)}/¥${x.net.toFixed(2)}</span></div>
             <div class="dr-progress"><div style="width:${rate.toFixed(0)}%;"></div></div>
             <div class="dr-progress-label"><span>完成率</span><span>${rate.toFixed(0)}%</span></div>
           </div>`;
@@ -2197,7 +2199,7 @@ const fmtPath = (f) => { const m = /\(([^)]+)\)/.exec(String(f || "")); return m
                   const enabled = (edit.enabled_models || edit.models || []).includes(m);
                   return `<div class="mp-model-row">
                     <span>${ico("box")} ${esc(m)}</span>
-                    <label class="switch"><input type="checkbox" data-model="${esc(m)}" aria-label="启用模型 ${esc(m)}" ${enabled ? "checked" : ""}><span class="track"></span></label></div>`;
+                    <label class="switch"><input type="checkbox" role="switch" aria-checked="${enabled ? "true" : "false"}" data-model="${esc(m)}" aria-label="启用模型 ${esc(m)}" ${enabled ? "checked" : ""}><span class="track"></span></label></div>`;
                 }).join("")}
               </div>
               <div style="display:flex;gap:8px;margin-top:10px;align-items:center;">
@@ -2213,7 +2215,7 @@ const fmtPath = (f) => { const m = /\(([^)]+)\)/.exec(String(f || "")); return m
                   <div class="range-box"><input type="range" id="lp-temp" aria-label="推理温度" min="0" max="1" step="0.05" value="${lp.temperature}"></div>
                 </div>
                 <div class="field" style="width:128px;"><label for="lp-tok">最大 Tokens</label><input type="number" id="lp-tok" aria-label="最大 Tokens" min="128" max="8192" step="128" value="${lp.max_tokens}"></div>
-                <label class="switch-inline" for="lp-stream" title="开启后逐字流式返回"><span>流式</span><label class="switch"><input type="checkbox" id="lp-stream" aria-label="流式输出" ${lp.stream ? "checked" : ""}><span class="track"></span></label></label>
+                <label class="switch-inline" for="lp-stream" title="开启后逐字流式返回"><span>流式</span><label class="switch"><input type="checkbox" role="switch" aria-checked="${lp.stream ? "true" : "false"}" id="lp-stream" aria-label="流式输出" ${lp.stream ? "checked" : ""}><span class="track"></span></label></label>
                 <button class="btn btn-sm" id="lp-save">${ico("save")} 保存</button>
               </div>
             </div>
@@ -2277,19 +2279,19 @@ const fmtPath = (f) => { const m = /\(([^)]+)\)/.exec(String(f || "")); return m
             <div class="pref-grid" style="margin-top:12px;">
               <div class="pref-tile">
                 <label class="pt" for="pref-sys">跟随系统</label>
-                <label class="switch"><input type="checkbox" id="pref-sys" aria-label="跟随系统主题"><span class="track"></span></label>
+                <label class="switch"><input type="checkbox" role="switch" aria-checked="false" id="pref-sys" aria-label="跟随系统主题"><span class="track"></span></label>
               </div>
               <div class="pref-tile">
                 <label class="pt" for="pref-anim">界面动画</label>
-                <label class="switch"><input type="checkbox" id="pref-anim" aria-label="界面动画"><span class="track"></span></label>
+                <label class="switch"><input type="checkbox" role="switch" aria-checked="true" id="pref-anim" aria-label="界面动画"><span class="track"></span></label>
               </div>
               <div class="pref-tile">
                 <label class="pt" for="pref-sb">侧栏默认收起</label>
-                <label class="switch"><input type="checkbox" id="pref-sb" aria-label="侧栏默认收起"><span class="track"></span></label>
+                <label class="switch"><input type="checkbox" role="switch" aria-checked="false" id="pref-sb" aria-label="侧栏默认收起"><span class="track"></span></label>
               </div>
               <div class="pref-tile">
                 <label class="pt" for="pref-compact">紧凑模式</label>
-                <label class="switch"><input type="checkbox" id="pref-compact" aria-label="紧凑模式"><span class="track"></span></label>
+                <label class="switch"><input type="checkbox" role="switch" aria-checked="false" id="pref-compact" aria-label="紧凑模式"><span class="track"></span></label>
               </div>
             </div>
           </div>
@@ -2726,7 +2728,7 @@ async function renderTraces(root) {
     <div class="empty-state"><div class="ico">${ico("clock")}</div><div class="t">加载中…</div></div>`;
   let data;
   try {
-    data = await API.get("/api/traces?limit=50");
+    data = await API.get("/api/traces?limit=64");
   } catch (e) {
     if (seq !== _traceSeq) return;
     if (e && e.status === 401) return;
@@ -2802,7 +2804,7 @@ async function renderTraces(root) {
         </tr>`).join("")}</tbody>
     </table></div>` : `
     <div class="empty-state"><div class="ico">${ico("archive")}</div><div class="t">还没有运行记录</div>
-      <div class="d">去「数据总览」点一次重新调度，或打开右侧对话问一句，回来这里就有了。</div></div>`}
+      <div class="d">去「数据总览」点一次运行调度，或打开右侧对话问一句，回来这里就有了。</div></div>`}
 
     <div id="tr-detail"></div>
     </div>
@@ -3048,29 +3050,59 @@ async function renderTraces(root) {
       const res = await API.post("/api/schedule-override/parse", { text });
       const d = res.draft || {};
       const draftJson = JSON.stringify(d, null, 2);
+      const isQuarter = (h) => Number.isFinite(h) && Math.abs(h * 4 - Math.round(h * 4)) < 1e-6;
+      const shVal = Number.isFinite(Number(d.start_hour)) ? Number(d.start_hour) : 0;
+      const ehVal = Number.isFinite(Number(d.end_hour)) ? Number(d.end_hour) : 0;
+      const scVal = Number.isFinite(Number(d.load_scale)) ? Number(d.load_scale) : 1;
       if (ovrStatus) { ovrStatus.className = "status-pill warn"; ovrStatus.textContent = "草案待确认"; }
-      box.innerHTML = `<div style="display:flex;flex-wrap:wrap;gap:12px;align-items:center;padding:9px 11px;`
+      box.innerHTML = `<div style="display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end;padding:10px 12px;`
         + `border:1px solid var(--warning-border);border-radius:10px;background:var(--warning-soft);">`
-        + `<span>日期：<b>${esc(String(d.date || ""))}</b></span>`
-        + `<span>时段：<b class="num">${esc(String(d.start_hour))} - ${esc(String(d.end_hour))} h</b></span>`
-        + `<span>负荷系数：<b class="num">${Number(d.load_scale).toFixed(2)}</b></span>`
-        + `<span>原因：<b>${esc(String(d.reason || ""))}</b></span>`
+        + `<label style="display:flex;flex-direction:column;gap:3px;font-size:11.5px;">日期<input id="v4-ovr-date" type="date" class="input" style="height:30px;padding:0 6px;" value="${esc(String(d.date || ""))}"></label>`
+        + `<label style="display:flex;flex-direction:column;gap:3px;font-size:11.5px;">开始(h)<input id="v4-ovr-sh" type="number" class="input" min="0" max="24" step="0.25" style="width:76px;height:30px;padding:0 6px;" value="${shVal}"></label>`
+        + `<label style="display:flex;flex-direction:column;gap:3px;font-size:11.5px;">结束(h)<input id="v4-ovr-eh" type="number" class="input" min="0" max="24" step="0.25" style="width:76px;height:30px;padding:0 6px;" value="${ehVal}"></label>`
+        + `<label style="display:flex;flex-direction:column;gap:3px;font-size:11.5px;">负荷系数(0-3)<input id="v4-ovr-scale" type="number" class="input" min="0" max="3" step="0.05" style="width:88px;height:30px;padding:0 6px;" value="${scVal.toFixed(2)}"></label>`
+        + `<label style="display:flex;flex-direction:column;gap:3px;font-size:11.5px;">原因<input id="v4-ovr-reason" type="text" class="input" style="width:120px;height:30px;padding:0 6px;" value="${esc(String(d.reason || "operator_schedule"))}"></label>`
         + `<button type="button" class="btn btn-sm" id="v4-ovr-copy">${ico("copy")}<span>复制 JSON</span></button>`
         + `<button class="btn btn-sm btn-primary" id="v4-ovr-confirm">${ico("check")} 确认写入</button>`
         + `</div>`
+        + `<div id="v4-ovr-err" style="margin-top:6px;font-size:12px;color:var(--danger);"></div>`
         + `<pre class="logbox" style="margin-top:8px;">${esc(draftJson)}</pre>`;
+      const ovrErr = $("#v4-ovr-err", root);
+      const validateOvr = () => {
+        const dt = String($("#v4-ovr-date", root)?.value || "").trim();
+        const sh = Number($("#v4-ovr-sh", root)?.value);
+        const eh = Number($("#v4-ovr-eh", root)?.value);
+        const sc = Number($("#v4-ovr-scale", root)?.value);
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(dt)) return "日期必须为 YYYY-MM-DD 格式";
+        if (!Number.isFinite(sh) || !Number.isFinite(eh) || sh < 0 || eh > 24) return "开始/结束时刻须在 0~24 小时内";
+        if (eh <= sh) return "end_hour 必须大于 start_hour（不支持逆序或跨日时段）";
+        if (!isQuarter(sh) || !isQuarter(eh)) return "start_hour 与 end_hour 必须对齐 15 分钟刻点（0.25 小时步长）";
+        if (!Number.isFinite(sc) || sc < 0 || sc > 3.0) return "load_scale 须位于 [0, 3.0] 区间";
+        return "";
+      };
+      if (ovrErr) ovrErr.textContent = validateOvr();
+      ["#v4-ovr-date", "#v4-ovr-sh", "#v4-ovr-eh", "#v4-ovr-scale"].forEach((sel) => {
+        const el = $(sel, root);
+        if (el) el.addEventListener("input", () => { if (ovrErr) ovrErr.textContent = validateOvr(); });
+      });
       const copyBtn = $("#v4-ovr-copy", root);
       if (copyBtn) copyBtn.addEventListener("click", () => copyTextWithFeedback(draftJson, copyBtn));
       const confirmBtn = $("#v4-ovr-confirm", root);
       if (confirmBtn) confirmBtn.addEventListener("click", async () => {
+        const vMsg = validateOvr();
+        if (vMsg) {
+          if (ovrErr) ovrErr.textContent = vMsg;
+          toast("校验未通过：" + vMsg, "err");
+          return;
+        }
         confirmBtn.disabled = true;
         try {
           const cr = await API.post("/api/schedule-override/confirm", {
-            date: d.date,
-            start_hour: d.start_hour,
-            end_hour: d.end_hour,
-            load_scale: d.load_scale,
-            reason: d.reason,
+            date: String($("#v4-ovr-date", root).value).trim(),
+            start_hour: Number($("#v4-ovr-sh", root).value),
+            end_hour: Number($("#v4-ovr-eh", root).value),
+            load_scale: Number($("#v4-ovr-scale", root).value),
+            reason: String($("#v4-ovr-reason", root).value || d.reason || "operator_schedule").trim(),
             raw_text: d.raw_text || text,
           });
           if (ovrStatus) { ovrStatus.className = "status-pill safe"; ovrStatus.textContent = "已写入 beliefs"; }
@@ -3361,7 +3393,7 @@ function renderSizingAndBilling(root) {
         sensWrap.style.display = "block";
         const sRows = sm.npv_grid.map((row, ri) => (
           `<tr><td>CAPEX ×${sm.capex_scales[ri]}</td>`
-          + row.map((v) => `<td class="r num" style="color:${v >= 0 ? "var(--accent)" : "var(--danger)"};">${fmtY(v)}</td>`).join("")
+          + row.map((v) => `<td class="r num" style="color:${v >= 0 ? "var(--accent-text)" : "var(--danger)"};">${fmtY(v)}</td>`).join("")
           + `</tr>`
         )).join("");
         sensWrap.innerHTML = `<div style="font-size:12px;font-weight:600;margin-bottom:4px;">3×3 敏感度矩阵（最优方案 NPV）</div>`

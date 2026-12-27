@@ -537,8 +537,8 @@ html[data-theme="dark"] .pill-btn.hero-btn { background: #1e293b; color: #f8fafc
 html[data-theme="dark"] .pill-btn.hero-btn:hover { background: #334155; }
 .pill-btn.emerald { background: #047857; color: #ffffff; }
 .pill-btn.emerald:hover { background: #065f46; }
-html[data-theme="dark"] .pill-btn.emerald { background: #059669; }
-html[data-theme="dark"] .pill-btn.emerald:hover { background: #10b981; }
+html[data-theme="dark"] .pill-btn.emerald { background: #047857; }
+html[data-theme="dark"] .pill-btn.emerald:hover { background: #065f46; }
 
 /* 非阻塞 2.5px 渐变重算进度条 */
 .inline-progress {
@@ -876,7 +876,7 @@ html[data-theme="dark"] .filter-pill.active { background: #2563eb; border-color:
 html[data-theme="dark"] .ledger-card.cash { border-left-color: #60a5fa; }
 .ledger-card.econ { border-left-color: #10b981; }
 .ledger-title { font-size: 12px; font-weight: 600; color: var(--label-2); letter-spacing: 0.01em; }
-.ledger-value { font-family: var(--ts-font-mono); font-size: 26px; font-weight: 600; color: var(--label-1); margin-top: 6px; letter-spacing: -0.02em; }
+.ledger-value { font-family: var(--ts-font-mono); font-variant-numeric: tabular-nums lining-nums; font-size: 26px; font-weight: 600; color: var(--label-1); margin-top: 6px; letter-spacing: -0.02em; }
 .ledger-card.econ .ledger-value { color: var(--energy-discharge); }
 .ledger-desc { font-size: 12px; color: var(--label-2); margin-top: 6px; line-height: 1.5; }
 .ledger-bridge {
@@ -1482,12 +1482,13 @@ dialog.cmd-palette { width: min(560px, 94vw); margin-top: 12vh; }
   gap: 10px; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--hairline);
 }
 .mp-name-url { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr); gap: 10px; }
-.mp-model-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 8px; }
+.mp-model-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 8px; }
 .mp-model-row {
   display: flex; justify-content: space-between; align-items: center; gap: 8px;
   padding: 7px 10px; border-radius: 8px; background: var(--bg-grouped);
   border: 1px solid var(--hairline); font-size: 12px; color: var(--label-1);
 }
+.mp-model-row > .switch { flex-shrink: 0; }
 .mp-model-row > span { display: inline-flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mp-infer-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; }
 .range-box { height: 36px; display: flex; align-items: center; }
@@ -1683,4 +1684,10 @@ html.compact .kpi-card, html.compact .card, html.compact .panel-card { padding: 
   dialog .fmt-grid { grid-template-columns: 1fr !important; }
   .large-title, .page-title { font-size: 21px; }
   .vpp-env-row { grid-template-columns: 124px 1fr 86px; }
+  .toolbar-left, .toolbar-right { gap: 4px; }
+  .compact-title { max-width: 140px; flex-shrink: 0; }
+  #btn-cmdk, #btn-chat span { display: none; }
+  #btn-chat { padding: 5px 9px; }
+  .table-wrap { box-shadow: inset -10px 0 10px -10px rgba(0, 0, 0, 0.18); }
+  .table-wrap::after { content: "左右滑动查看更多列"; display: block; font-size: 11px; color: var(--label-3); padding: 4px 10px 6px; text-align: right; }
 }

@@ -164,6 +164,18 @@ const _FIELD_LABEL_CN = {
   soc_min: "最低 SOC",
   soc_max: "最高 SOC",
   rated_power: "额定功率",
+  text: "排班/检修说明",
+  date: "日期",
+  month: "月份",
+  start_hour: "开始时刻",
+  end_hour: "结束时刻",
+  load_scale: "负荷系数",
+  reason: "原因",
+  hvac_cost_yuan: "HVAC 辅机成本",
+  dr_subsidy_yuan: "DR 补贴",
+  dr_penalty_yuan: "DR 罚金",
+  models: "模型列表",
+  api_format: "接口格式",
 };
 function _format422Detail(detailList) {
   if (!Array.isArray(detailList) || !detailList.length) return "";
@@ -200,8 +212,13 @@ function _format422Detail(detailList) {
   return parts.join("；");
 }
 async function _safeFetch(url, opts) {
+  const options = { credentials: "same-origin", ...(opts || {}) };
+  const method = String(options.method || "GET").toUpperCase();
+  if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
+    options.headers = { "X-Requested-With": "TideShift", ...(options.headers || {}) };
+  }
   try {
-    return await fetch(url, { credentials: "same-origin", ...(opts || {}) });
+    return await fetch(url, options);
   } catch (err) {
     console.debug("[API network error]", url, err);
     const e = new Error("网络连接失败，请检查网络或服务状态后重试");

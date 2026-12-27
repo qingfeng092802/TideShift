@@ -181,8 +181,9 @@ function _nearestHourIdx(hoursRaw, targetHour) {
   return best;
 }
 function _hourTickInterval(n) {
-  if (n >= 80) return 15; // 96点：每4小时整点刻度 00:00, 04:00, 08:00, 12:00, 16:00, 20:00
-  if (n >= 40) return 7;
+  const isNarrow = typeof window !== "undefined" && window.innerWidth < 520;
+  if (n >= 80) return isNarrow ? 23 : 15; // 窄屏每6小时，桌面每4小时整点刻度
+  if (n >= 40) return isNarrow ? 11 : 7;
   return Math.max(0, Math.floor(n / 6) - 1);
 }
 function _niceSymLimit(maxAbs) {
@@ -240,9 +241,10 @@ function tariffMarkAreas(prices, highlightRange) {
       segs.push({ kind, s: i, e: j, span: j - i + 1, price: Number(prices[i]) });
       i = j + 1;
     }
+    const isNarrow = typeof window !== "undefined" && window.innerWidth < 520;
     segs.forEach((g) => {
       const isPeak = g.kind === "peak";
-      const showLbl = g.span >= Math.max(6, Math.floor(prices.length * 0.08));
+      const showLbl = !isNarrow && g.span >= Math.max(6, Math.floor(prices.length * 0.08));
       areas.push([
         {
           xAxis: g.s,
