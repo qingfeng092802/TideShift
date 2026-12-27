@@ -17,6 +17,7 @@ from src.adapters.ems_protocol import (
     apply_safety_interlocks,
     write_enabled_from_env,
 )
+from src.adapters.sunspec_modbus import call_modbus
 from src.utils.config import BatteryConfig
 from src.utils.logger import get_logger
 
@@ -102,7 +103,7 @@ class ModbusTCPAdapter(EMSAdapter):
 
         def _rd(key: str) -> float:
             spec = pm[key]
-            resp = cli.read_holding_registers(spec.address, count=1, slave=self.unit_id)
+            resp = call_modbus(cli.read_holding_registers, spec.address, count=1, unit_id=self.unit_id)
             if resp.isError():
                 raise RuntimeError(f"Modbus 读取失败：{key} @ {spec.address}")
             return decode_register(resp.registers[0], spec)
@@ -176,10 +177,10 @@ class ModbusTCPAdapter(EMSAdapter):
             cli = self._ensure_client()
             spec = self.point_map["setpoint_kw"]
             reg_val = encode_register(applied, spec)
-            resp = cli.write_register(spec.address, reg_val, slave=self.unit_id)
+            resp = call_modbus(cli.write_register, spec.address, reg_val, unit_id=self.unit_id)
             if resp.isError():
                 raise RuntimeError(f"Modbus 写寄存器失败 @ {spec.address}")
-            rb = cli.read_holding_registers(spec.address, count=1, slave=self.unit_id)
+            rb = call_modbus(cli.read_holding_registers, spec.address, count=1, unit_id=self.unit_id)
             if rb.isError() or not getattr(rb, "registers", None):
                 written = False
                 reasons.append(f"写后回读失败 @ {spec.address}，判定写入未生效")

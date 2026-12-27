@@ -75,8 +75,8 @@ class NaiveBaselineForecaster:
         cutoff = forecast_dt.normalize()
         hist = historical_data[historical_data["timestamp"] < cutoff].sort_values("timestamp")
         if len(hist) == 0:
-            fallback_mean = float(historical_data["load_kw"].mean()) if len(historical_data) else 0.0
-            return np.full(POINTS_PER_DAY, fallback_mean, dtype=float)
+            # 严格因果隔离：预测日前无历史数据时禁止读取未过滤的当日/未来负荷均值
+            return np.zeros(POINTS_PER_DAY, dtype=float)
 
         hist_dates = hist["timestamp"].dt.normalize()
         recent_days = sorted(hist_dates.unique())[-self.lookback_days:]

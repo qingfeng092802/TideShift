@@ -13,6 +13,8 @@ import json
 import os
 import threading
 import time
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -284,6 +286,33 @@ def create_status_server(
     return ThreadingHTTPServer((bind_host, int(port)), _Handler)
 
 
+def pull_latest_edge_plan(
+    api_base_url: str,
+    *,
+    edge_token: str,
+    signing_secret: str,
+    edge_store: EdgeStore,
+    site_id: str = "default",
+    timeout_s: float = 5.0,
+) -> tuple[bool, str]:
+    """从管理区只读拉取最新 HMAC-SHA256 签名计划并验签写入 EdgeStore。"""
+    base = str(api_base_url or "").strip().rstrip("/")
+    if not base or not signing_secret:
+        return False, "缺少 api_base_url 或 signing_secret"
+    qs = urllib.parse.urlencode({"site_id": site_id})
+    url = f"{base}/api/edge/plans/latest?{qs}"
+    headers = {"Accept": "application/json"}
+    if edge_token:
+        headers["X-Edge-Token"] = edge_token
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    with urllib.request.urlopen(req, timeout=float(timeout_s)) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    plan = data.get("plan")
+    if not plan:
+        return False, str(data.get("status") or "NO_VALID_PLAN")
+    return edge_store.ingest_signed_plan(plan, signing_secret)
+
+
 def run_edge_loop(
     runtime: EdgeRuntime,
     *,
@@ -336,9 +365,33 @@ def main() -> None:  # pragma: no cover
 
     srv = create_status_server(runtime, port=metrics_port)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
+    stop_ev = threading.Event()
+    plan_url = (os.getenv("EDGE_PLAN_API_URL") or "").strip()
+    plan_tok = (os.getenv("EDGE_PLAN_API_TOKEN") or "").strip()
+    plan_sec = (os.getenv("EDGE_PLAN_SIGNING_SECRET") or "").strip()
+    if plan_url and plan_sec:
+        poll_s = max(5.0, float(os.getenv("EDGE_PLAN_POLL_INTERVAL_S", "30.0")))
+        site_id = os.getenv("EDGE_SITE_ID", "default")
+
+        def _plan_poll_loop() -> None:
+            while not stop_ev.is_set():
+                try:
+                    pull_latest_edge_plan(
+                        plan_url,
+                        edge_token=plan_tok,
+                        signing_secret=plan_sec,
+                        edge_store=store,
+                        site_id=site_id,
+                    )
+                except Exception:
+                    pass
+                stop_ev.wait(poll_s)
+
+        threading.Thread(target=_plan_poll_loop, daemon=True, name="edge-plan-poller").start()
     try:
-        run_edge_loop(runtime)
+        run_edge_loop(runtime, stop_event=stop_ev)
     except KeyboardInterrupt:
+        stop_ev.set()
         try:
             adapter.release_control()
         finally:

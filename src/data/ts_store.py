@@ -254,6 +254,16 @@ class TSStore:
                     now,
                 ),
             )
+            meta_key = f"edge_plan_rev:{site_id}"
+            rev_row = self._conn.execute(
+                "SELECT value FROM schema_meta WHERE key = ?",
+                (meta_key,),
+            ).fetchone()
+            nxt_rev = (int(rev_row[0]) if rev_row else 0) + 1
+            self._conn.execute(
+                "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)",
+                (meta_key, str(nxt_rev)),
+            )
             self._conn.commit()
 
     def append_shadow_rows(self, run_id: str, records: Sequence[Dict[str, Any]]) -> int:
@@ -300,6 +310,33 @@ class TSStore:
             )
             self._conn.commit()
         return entry_hash
+
+    def latest_dispatch_run(self, site_id: str = "default") -> Optional[Dict[str, Any]]:
+        """读取指定站点最近一次调度运行记录。"""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT run_id, date, report_json, created_at FROM dispatch_runs "
+                "WHERE site_id=? ORDER BY rowid DESC LIMIT 1",
+                (site_id,),
+            ).fetchone()
+        if not row:
+            return None
+        return {
+            "run_id": str(row[0]),
+            "date": str(row[1]),
+            "report_json": str(row[2] or "{}"),
+            "created_at": str(row[3] or ""),
+        }
+
+    def current_edge_plan_revision(self, site_id: str = "default") -> int:
+        """只读读取当前边缘计划 revision（幂等零写入，仅在新 dispatch_run 入库时递增）。"""
+        meta_key = f"edge_plan_rev:{site_id}"
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value FROM schema_meta WHERE key = ?",
+                (meta_key,),
+            ).fetchone()
+        return max(1, int(row[0])) if row else 1
 
     def verify_audit_chain(self) -> tuple[bool, int]:
         """校验整条链式审计哈希，返回 (是否完整, 记录条数)。"""

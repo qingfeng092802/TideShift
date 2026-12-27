@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import json
 import os
-import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 from fastapi.responses import JSONResponse
 
 from src.engine.edge_store import sign_edge_plan
@@ -17,7 +16,7 @@ from src.engine.edge_store import sign_edge_plan
 def build_router(srv: Any) -> APIRouter:
     router = APIRouter()
 
-    @router.get("/api/edge/plans/latest")
+    @router.get("/api/edge/plans/latest", dependencies=[Depends(srv.require_permission("read_edge_plan"))])
     def edge_plan_latest(site_id: str = "default"):
         secret = (os.getenv("EDGE_PLAN_SIGNING_SECRET") or "").strip()
         if not secret:
@@ -27,26 +26,13 @@ def build_router(srv: Any) -> APIRouter:
             )
 
         store = srv._get_ts_store()
-        con = sqlite3.connect(store.db_path)
-        try:
-            row = con.execute(
-                "SELECT run_id, date, report_json, created_at FROM dispatch_runs "
-                "WHERE site_id=? ORDER BY rowid DESC LIMIT 1",
-                (site_id,),
-            ).fetchone()
-            rev_row = con.execute(
-                "SELECT COUNT(*) FROM dispatch_runs WHERE site_id=?",
-                (site_id,),
-            ).fetchone()
-        finally:
-            con.close()
-
-        if not row:
+        latest = store.latest_dispatch_run(site_id)
+        if not latest:
             return {"ok": True, "plan": None, "status": "NO_VALID_PLAN"}
 
-        run_id, _date, report_json, _created_at = row
-        revision = max(1, int(rev_row[0] or 1))
-        report_data = json.loads(str(report_json or "{}"))
+        run_id = latest["run_id"]
+        revision = store.current_edge_plan_revision(site_id)
+        report_data = json.loads(str(latest["report_json"] or "{}"))
         raw_targets = report_data.get("targets_kw")
         if not isinstance(raw_targets, list) or not raw_targets:
             # 若运行摘要未附带逐槽数组，仅下发安全 0.0 kW 占位（严禁捏造未求解功率曲线）
