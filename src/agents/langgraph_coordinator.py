@@ -38,6 +38,9 @@ class SchedulingState(TypedDict, total=False):
     use_ml_forecast: bool
     include_thermal: bool
     include_degradation: bool
+    xgb_temp_corr: Optional[bool]
+    xgb_floor: Optional[bool]
+    xgb_recursive: Optional[bool]
 
     price_profile: np.ndarray
     ambient_temp_profile: np.ndarray
@@ -101,7 +104,15 @@ def init_node(state: SchedulingState) -> Dict:
 def load_forecast_node(state: SchedulingState) -> Dict:
     """节点2：负荷预测Agent（XGBoost + 物理修正）。"""
     log.info("\n[LangGraph] ▶ load_forecast_node：负荷预测Agent")
-    agent = LoadForecastAgent(active_config(), xgb_params=state.get("xgb_params"))
+    use_temp_corr = bool(state.get("xgb_temp_corr", True))
+    use_floor = bool(state.get("xgb_floor", True))
+    use_recursive = bool(state.get("xgb_recursive", True))
+    agent = LoadForecastAgent(
+        active_config(),
+        xgb_params=state.get("xgb_params"),
+        apply_floor=use_floor,
+        recursive=use_recursive,
+    )
     date = state["date"]
     historical_data = state["historical_data"]
     use_ml = state.get("use_ml_forecast", True)
@@ -109,9 +120,9 @@ def load_forecast_node(state: SchedulingState) -> Dict:
     try:
         with trace.span("forecast", ml=use_ml):
             forecast = (
-                agent.predict(historical_data, date, apply_physical_correction=True)
+                agent.predict(historical_data, date, apply_physical_correction=use_temp_corr)
                 if use_ml
-                else agent.predict_simple(historical_data, date, apply_physical_correction=True)
+                else agent.predict_simple(historical_data, date, apply_physical_correction=use_temp_corr)
             )
         alerts: List[str] = []
         if forecast.mape > 15:
@@ -320,6 +331,9 @@ class LangGraphCoordinator:
         include_thermal: bool = True,
         include_degradation: bool = True,
         xgb_params: Optional[Dict] = None,
+        xgb_temp_corr: bool = True,
+        xgb_floor: bool = True,
+        xgb_recursive: bool = True,
         baseline: Optional[object] = None,
         enable_explanation: bool = True,
         progress_cb: Optional[Callable[..., None]] = None,
@@ -333,6 +347,9 @@ class LangGraphCoordinator:
             "include_thermal": include_thermal,
             "include_degradation": include_degradation,
             "xgb_params": xgb_params,
+            "xgb_temp_corr": bool(xgb_temp_corr),
+            "xgb_floor": bool(xgb_floor),
+            "xgb_recursive": bool(xgb_recursive),
             "baseline_result": baseline,
             "enable_explanation": enable_explanation,
             "llm_credentials": llm_credentials,

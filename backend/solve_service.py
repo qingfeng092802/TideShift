@@ -336,14 +336,23 @@ def _do_solve(cache_key: str):
                 date=_date, historical_data=_df, dr_signals=dr_signals,
                 use_ml_forecast=p["use_ml_forecast"], include_thermal=p["include_thermal"],
                 include_degradation=p["include_degradation"], xgb_params=xgb_params,
+                xgb_temp_corr=bool(p.get("xgb_temp_corr", True)),
+                xgb_floor=bool(p.get("xgb_floor", True)),
+                xgb_recursive=bool(p.get("xgb_recursive", True)),
                 baseline=baseline, progress_cb=lambda node: _on_stage(node),
                 llm_credentials=llm_creds)
         else:
-            coordinator = CoordinatorAgent(config=_solve_cfg, xgb_params=xgb_params)
+            coordinator = CoordinatorAgent(
+                config=_solve_cfg,
+                xgb_params=xgb_params,
+                xgb_floor=bool(p.get("xgb_floor", True)),
+                xgb_recursive=bool(p.get("xgb_recursive", True)),
+            )
             report = coordinator.run_daily_scheduling(
                 date=_date, historical_data=_df, dr_signals=dr_signals,
                 use_ml_forecast=p["use_ml_forecast"], include_thermal=p["include_thermal"],
-                include_degradation=p["include_degradation"])
+                include_degradation=p["include_degradation"],
+                xgb_temp_corr=bool(p.get("xgb_temp_corr", True)))
     viz = coordinator.get_visualization_data()
     if isinstance(viz, dict):
         viz["applied_operator_override"] = applied_override
