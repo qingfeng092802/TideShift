@@ -51,9 +51,11 @@ class SystemState:
 class CoordinatorAgent:
     """调度协调Agent（纯 Python 编排，与 LangGraphCoordinator 共用 scheduling_pipeline）"""
 
-    def __init__(self, config=None, xgb_params=None):
+    def __init__(self, config=None, xgb_params=None, *, xgb_floor: bool = True, xgb_recursive: bool = True):
         self.cfg = config or active_config()
-        self.load_agent = LoadForecastAgent(self.cfg, xgb_params=xgb_params)
+        self.load_agent = LoadForecastAgent(
+            self.cfg, xgb_params=xgb_params, apply_floor=xgb_floor, recursive=xgb_recursive
+        )
         self.storage_agent = StorageOptimizationAgent(self.cfg)
         self.dr_agent = DemandResponseAgent(self.cfg)
         self.state = SystemState()
@@ -66,6 +68,7 @@ class CoordinatorAgent:
         use_ml_forecast: bool = True,
         include_thermal: bool = True,
         include_degradation: bool = True,
+        xgb_temp_corr: bool = True,
     ) -> DailyReport:
         """执行日调度全流程（预测 → MILP 调度 → 串联 DR → 汇总）。"""
         log.info(f"\n{'='*60}\n[调度协调Agent] 开始日调度：{date}\n{'='*60}")
@@ -93,9 +96,11 @@ class CoordinatorAgent:
         try:
             with trace.span("forecast", ml=use_ml_forecast):
                 forecast = (
-                    self.load_agent.predict(historical_data, date, apply_physical_correction=True)
+                    self.load_agent.predict(historical_data, date, apply_physical_correction=bool(xgb_temp_corr))
                     if use_ml_forecast
-                    else self.load_agent.predict_simple(historical_data, date, apply_physical_correction=True)
+                    else self.load_agent.predict_simple(
+                        historical_data, date, apply_physical_correction=bool(xgb_temp_corr)
+                    )
                 )
             self.state.forecast_result = forecast
             self.state.load_profile = forecast.forecast_load_kw

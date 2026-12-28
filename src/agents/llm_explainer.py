@@ -287,6 +287,44 @@ class DecisionDigest:
         vals += [55.0]  # 安全上限常量
         return vals
 
+    def ground_truth_numbers_by_unit(self) -> Dict[str, List[float]]:
+        """按单位分桶的事实摘要真值，防止温度/百分比/金额跨单位误撞。"""
+        buckets: Dict[str, List[float]] = {
+            "price": [],
+            "yuan": [
+                float(self.arbitrage_revenue_yuan),
+                float(self.dr_subsidy_yuan),
+                float(self.degradation_cost_yuan),
+                float(self.net_revenue_yuan),
+                float(self.baseline_net_yuan),
+                float(self.baseline_net_without_dr_yuan),
+                float(self.net_without_dr_yuan),
+                float(self.annualized_yuan),
+            ],
+            "kwh": [
+                float(self.charge_energy_kwh),
+                float(self.discharge_energy_kwh),
+                float(self.energy_balance_error_kwh),
+            ],
+            "kw": [],
+            "temp": [
+                float(self.max_temp_c),
+                float(self.avg_temp_c),
+                float(self.temp_headroom_c),
+                55.0,
+            ],
+            "pct": [
+                float(self.improvement_pct),
+                float(self.forecast_mape),
+                float(self.terminal_soc) * 100.0,
+            ],
+            "cycles": [float(self.equivalent_cycles)],
+        }
+        for line in self.charge_windows + self.discharge_windows + self.dr_events + self.alerts:
+            for m in _UNIT_NUM_RE.finditer(line):
+                buckets[_norm_unit(m.group(2))].append(float(m.group(1)))
+        return buckets
+
 
 def build_digest(
     report,
@@ -383,21 +421,35 @@ class GroundingReport:
         return 1.0 if self.checked == 0 else self.grounded / self.checked
 
 
-_UNIT_NUM_RE = re.compile(r"(-?\d+(?:\.\d+)?)\s*(元/kWh|元|kWh|kW|℃|%|次)")
+_UNIT_NUM_RE = re.compile(r"(-?\d+(?:\.\d+)?)\s*(元/kWh|元|kWh|kW|℃|°C|%|次)")
+
+
+def _norm_unit(unit: str) -> str:
+    return {
+        "元/kWh": "price",
+        "元": "yuan",
+        "kWh": "kwh",
+        "kW": "kw",
+        "℃": "temp",
+        "°C": "temp",
+        "%": "pct",
+        "次": "cycles",
+    }[unit]
 
 
 def check_grounding(text: str, digest: DecisionDigest, rtol: float = 0.01, atol: float = 0.05) -> GroundingReport:
     """
-    把回答中"带单位"的数字抽出来，逐条回查事实摘要。
+    把回答中"带单位"的数字抽出来，按归一化单位分桶逐条回查事实摘要。
 
     只校验带单位的数字：像"3 条原因"这种计数词不参与，避免无意义误报。
     容差 = |v| * rtol + atol，容忍 LLM 的正常取整（如 1245.30 → 1245）。
     """
-    truth = digest.ground_truth_numbers()
+    buckets = digest.ground_truth_numbers_by_unit()
     rep = GroundingReport()
     for m in _UNIT_NUM_RE.finditer(text or ""):
         raw = m.group(0)
         val = float(m.group(1))
+        truth = buckets.get(_norm_unit(m.group(2)), [])
         rep.checked += 1
         hit = any(abs(val - t) <= (abs(t) * rtol + atol) for t in truth)
         if hit:

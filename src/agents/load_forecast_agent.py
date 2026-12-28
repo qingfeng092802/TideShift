@@ -12,7 +12,7 @@
 import math
 import os
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import Any, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -120,12 +120,14 @@ class NaiveBaselineForecaster:
 class LoadForecastAgent:
     """负荷预测Agent"""
 
-    def __init__(self, config=None, xgb_params=None):
+    def __init__(self, config=None, xgb_params=None, *, apply_floor: bool = True, recursive: bool = True):
         self.cfg = config or CONFIG
-        self.model = None
-        self.feature_columns = None
+        self.model: Any = None
+        self.feature_columns: Optional[List[str]] = None
         self.is_trained = False
         self.xgb_params = xgb_params or {}
+        self.apply_floor = bool(apply_floor)
+        self.recursive = bool(recursive)
         self._temp_slope: Optional[float] = None
         self._temp_intercept: Optional[float] = None
         self._temp_correction_fitted = False
@@ -498,12 +500,15 @@ class LoadForecastAgent:
                 feat_row[0, ci] = vals[col]
 
             pred = float(booster.inplace_predict(feat_row)[0])
-            lower = max(min_val * 0.8, mean_val * 0.5)
-            upper = min(max_val * 1.2, mean_val * 1.5)
-            pred = min(max(pred, lower), upper)
+            if self.apply_floor:
+                lower = max(min_val * 0.8, mean_val * 0.5)
+                upper = min(max_val * 1.2, mean_val * 1.5)
+                pred = min(max(pred, lower), upper)
+            else:
+                pred = max(0.0, pred)
 
             forecast_load[i] = pred
-            buf_load[end] = pred
+            buf_load[end] = pred if self.recursive else mean_val
             buf_temp[end] = ambient_temp[i]
 
         mape_without_correction = 0.0

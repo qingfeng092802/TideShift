@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import logging
 import math
 from dataclasses import dataclass
 from typing import Optional
@@ -38,6 +39,9 @@ class CBLSettlement:
     penalty_yuan: float          # 欠发考核罚金（元）
     net_dr_settlement_yuan: float  # 补贴 - 罚金（未扣电池衰减）
     passed_delivery_floor: bool  # 是否达到最低达标率门槛
+
+
+_log = logging.getLogger(__name__)
 
 
 def _is_weekend_series(ts: pd.Series) -> pd.Series:
@@ -80,12 +84,10 @@ def compute_cbl(
 
     hist = historical_data.loc[ts_col < target_day].copy()
     if hist.empty:
-        fallback = (
-            np.asarray(day_load_kw, dtype=float).copy()
-            if day_load_kw is not None and len(day_load_kw) == n
-            else np.zeros(n, dtype=float)
-        )
-        return CBLResult(fallback, fallback.copy(), 1.0, 0, "fallback_flat")
+        # 严格因果隔离：无历史数据时禁止回显当日实测负荷充当基线
+        _log.warning("compute_cbl: %s 之前无历史数据，返回全 0.0 基线（no_history）", target_day.date())
+        fallback = np.zeros(n, dtype=float)
+        return CBLResult(fallback, fallback.copy(), 1.0, 0, "no_history")
 
     hist["_ts"] = pd.to_datetime(hist["timestamp"])
     hist["_date"] = hist["_ts"].dt.normalize()
@@ -177,6 +179,16 @@ def settle_dr_cbl(
     cbl_w = np.asarray(cbl_kw, dtype=float)[idx]
     load_w = np.asarray(load_kw, dtype=float)[idx]
     pwr_w = np.asarray(adjusted_power_kw, dtype=float)[idx]
+    if not (np.isfinite(cbl_w).all() and np.isfinite(load_w).all() and np.isfinite(pwr_w).all()):
+        raise ValueError("DR CBL 结算窗口含 NaN/Inf（电表缺测或基线无效），拒绝静默归零计罚")
+    for name, scalar in (
+        ("target_reduction_kw", target_reduction_kw),
+        ("subsidy_per_kwh", subsidy_per_kwh),
+        ("dt_hours", dt_hours),
+        ("penalty_per_kwh", penalty_per_kwh),
+    ):
+        if not math.isfinite(float(scalar)):
+            raise ValueError(f"DR CBL 结算参数 {name} 须为有限数值")
 
     # 电网侧净负荷 = 实际用户负荷 - 储能放电（充电为负，自动增加净负荷）
     net_load_w = load_w - pwr_w

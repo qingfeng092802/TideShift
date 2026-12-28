@@ -1,4 +1,5 @@
 """路由模块：engine_market（通过 build_router(srv) 延迟绑定服务上下文，保持零循环依赖）。"""
+import json
 import math
 import re
 import time
@@ -67,12 +68,20 @@ class MarketStackReq(BaseModel):
 
 class CarbonParetoReq(BaseModel):
     date: Optional[str] = None
-    lambdas: list[float] = Field(default_factory=lambda: [0.0, 0.2, 0.5, 1.0, 2.0, 5.0])
+    lambdas: list[float] = Field(default_factory=lambda: [0.0, 0.2, 0.5, 1.0, 2.0, 5.0], max_length=20)
 
     @field_validator("date")
     @classmethod
     def _v_date(cls, v: Optional[str]) -> Optional[str]:
         return validate_iso_day(v)
+
+    @field_validator("lambdas")
+    @classmethod
+    def _v_lambdas(cls, v: list[float]) -> list[float]:
+        for x in v:
+            if not math.isfinite(x) or x < 0.0:
+                raise ValueError("lambdas 元素须为非负有限数值")
+        return v
 
 
 # ================= v3.3 多站点资产与 VPP FlexEnvelope 聚合 =================
@@ -80,6 +89,15 @@ class SiteRegisterReq(BaseModel):
     site_id: str = Field(..., min_length=1, max_length=64)
     name: str = Field(..., min_length=1, max_length=128)
     config: dict = Field(default_factory=dict)
+
+    @field_validator("config")
+    @classmethod
+    def _v_config(cls, v: dict) -> dict:
+        if len(v) > 32:
+            raise ValueError("config 键数量不得超过 32")
+        if len(json.dumps(v, ensure_ascii=False)) > 4096:
+            raise ValueError("config 序列化大小不得超过 4096 字符")
+        return v
 
 
 class VPPSiteItem(BaseModel):
